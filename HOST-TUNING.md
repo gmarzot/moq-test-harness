@@ -16,22 +16,16 @@ Tune relay and load-generator hosts alike. **Measured:** an untuned client box c
 
 ## The reference setup
 
-Sections 1–7 are written for this setup, on relays and load generators alike. §8 covers what
-changes elsewhere.
+Sections 1–7 assume this setup on relays and load generators alike; §8 covers other platforms.
 
-- **An SR-IOV cloud VM:** on OCI, an E5, E6 or A-series Flex shape with the SR-IOV (VFIO)
-  network type; on AWS, any instance with ENA, which is SR-IOV already. **Measured:**
-  paravirtualized NIC work shows up as steal in the guest and costs relay capacity; SR-IOV
+- **An OCI E5 or E6 Flex VM with the SR-IOV (VFIO) network type.** Not the default: set it at
+  launch (a deployment's `network_type`) or in the instance's launch options, which restarts it.
+  `ethtool -i <if>` then reports a VF driver such as `mlx5_core`, not `virtio_net`.
+  **Measured:** paravirtualized NIC work shows up as steal and costs relay capacity; SR-IOV
   removed it.
-  - OCI launches these shapes paravirtualized by default. Set the type at launch (a
-    deployment's `network_type`) or edit the instance's launch options; the edit restarts the
-    instance and needs its secondary VNICs and block volumes detached first.
-  - The shape and the image must both support it. OCI's launch-options page says Arm images do
-    not; **Measured:** our A2 and A4 launches got a VF anyway. Check after launch:
-    `ethtool -i <if>` reports a VF driver such as `mlx5_core`, not `virtio_net`.
 - **Containers on the host network** (compose `network_mode: host`, Kubernetes
-  `hostNetwork: true`). The container shares the host's network namespace, so the kernel and
-  device settings below are the container's too, and nothing NATs the relay's port.
+  `hostNetwork: true`): the host's kernel and device settings are the container's, and nothing
+  NATs the relay's port.
 
 Some settings apply only under a condition, and some exclude each other:
 
@@ -130,7 +124,8 @@ All manual.
     leaves. Queue interrupts stay spread, one queue per core. Suits small hosts, and relays
     whose busy-thread count varies.
   - **Dedicated:** the relay on a CPU set (`cpuset`, `taskset`, systemd `CPUAffinity`,
-    Kubernetes' static CPU manager). The NIC's queue interrupts, RPS if on, monitoring, log
+    Kubernetes' static CPU manager), counted in vCPUs: an E5 or E6 OCPU is one core with two
+    hardware threads, and both threads of a core belong in the same set. The NIC's queue interrupts, RPS if on, monitoring, log
     shippers and dashboards go on the remaining cores, and RFS stays off. Suits a relay with a
     fixed number of busy threads and cores to spare. If the interrupt cores saturate (`%soft`
     in `mpstat`), use the shared layout.
@@ -223,7 +218,7 @@ over several hosts (guide §10). Everything in §1 and §2 applies, plus:
 
 ## 5. Cloud platform
 
-- **Bandwidth comes with cores.** OCI's E5 flex shapes sell 1 Gbps per OCPU; AWS "up to"
+- **Bandwidth comes with cores.** OCI's E5 and E6 Flex shapes sell 1 Gbps per OCPU; AWS "up to"
   bandwidth is a burst over a lower baseline. Check the shape's published figure (`oci compute
   shape list`, `aws ec2 describe-instance-types`) and measure the path (README, "The one rule").
 - **Packets per second binds before bandwidth** on this workload. OCI publishes no PPS limits. On
