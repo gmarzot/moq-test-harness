@@ -23,8 +23,18 @@ local_relay_cmd() {
   local cfg=$1 threads=$2
   case $cfg in
     myrelay) echo "RUST_LOG=warn TOKIO_WORKER_THREADS=$threads myrelay/my-relay --bind 0.0.0.0:4533 --tls-cert bench/cert.pem --tls-key bench/key.pem" ;;
+    myimage) image_relay_cmd "${IMAGE[myimage]}" my-relay --bind 0.0.0.0:4533 --tls-cert bench/cert.pem --tls-key bench/key.pem ;;
   esac
 }
+
+# A relay from a container image: relay-deploy.sh pulls IMAGE[<relay>] and
+# image_relay_cmd runs it on the host network, with ~/Projects as its working
+# directory (so bench/cert.pem resolves) and RELAY_CPUS as its cpuset. PROC is
+# the relay's process name inside the container.
+PROC[myimage]=my-relay
+PATHS[myimage]=/
+LABEL[myimage]=myimage/quinn
+IMAGE[myimage]=registry.example.com/my-relay:1.0
 
 # Optional: an installer for a relay that needs more than a binary copied in,
 # such as a build on the relay host itself (the hosts run Ubuntu 22.04, glibc

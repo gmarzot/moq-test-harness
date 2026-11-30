@@ -16,6 +16,7 @@
 #
 # TOOLS picks the optional load generators (none for neither).
 #   aiomoqt   aiomoqt from PyPI ($AIOMOQT_VERSION): adaptive_bench, load_sim, ...
+#             or an image the hosts pull and run it from: AIOMOQT_IMAGE=<ref>
 #             or a local build: AIOMOQT_WHEEL=path/to/aiomoqt-*.whl
 #             or git refs built on each host: AIOMOQT_SRC=<ref> [AIOPQUIC_SRC=<ref>]
 #             (AIOMOQT_SRC=1 takes the dev heads origin/gmarzot-0.15.0 and -0.8.0)
@@ -135,12 +136,27 @@ has aiomoqt && for H in "$RELAY" "${LOADHOSTS[@]}"; do
     $SSH "$RUSER@$H" "$native_cmd" || exit 1
   fi
   $SSH "$RUSER@$H" "$HOSTOS
-    WANT=$AIOMOQT_VERSION SPEC=$AIOMOQT_SPEC PQ_REF=$AIOPQUIC_SRC MOQ_REF=$AIOMOQT_SRC PYV=$AIOMOQT_PYTHON"'; set -e
+    WANT=$AIOMOQT_VERSION SPEC=$AIOMOQT_SPEC PQ_REF=$AIOPQUIC_SRC MOQ_REF=$AIOMOQT_SRC PYV=$AIOMOQT_PYTHON IMG=$AIOMOQT_IMAGE"'; set -e
+    mkdir -p ~/Projects/bench
+    [ -f ~/Projects/bench/cert.pem ] || openssl req -x509 -newkey ec \
+      -pkeyopt ec_paramgen_curve:prime256v1 -keyout ~/Projects/bench/key.pem \
+      -out ~/Projects/bench/cert.pem -days 30 -nodes -subj "/CN=localhost" \
+      -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" 2>/dev/null
+    if [ -n "$IMG" ]; then
+      command -v docker >/dev/null || pkg_install docker
+      sudo docker pull -q "$IMG" >/dev/null
+      echo "  $(hostname): aiomoqt $(sudo docker run --rm "$IMG" python -c "import importlib.metadata as m;print(m.version(\"aiomoqt\"))" 2>/dev/null || echo MISSING) in $IMG"
+      exit 0
+    fi
+    # uv from its installer, else from PyPI; the venv on a Python uv fetches, else on python3.12.
     export PATH=$HOME/.local/bin:$PATH
     command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh 2>/dev/null | sh >/dev/null 2>&1
-    export PATH=$HOME/.local/bin:$PATH
-    mkdir -p ~/Projects/bench
+    command -v uv >/dev/null || { pkg_install python3-pip; python3 -m pip install -q --user uv >/dev/null 2>&1; }
     PY=~/Projects/aiomoqt/.venv/bin/python
+    mkvenv() {
+      [ -x $PY ] || uv venv -q --python $PYV ~/Projects/aiomoqt/.venv 2>/dev/null ||
+        { pkg_install python3.12; uv venv -q --python python3.12 ~/Projects/aiomoqt/.venv; }
+    }
     HAVE=$($PY -c "import importlib.metadata as m;print(m.version(\"aiomoqt\"))" 2>/dev/null || true)
     if [ -n "$MOQ_REF" ]; then
       K=~/Projects/src; mkdir -p $K
@@ -152,7 +168,7 @@ has aiomoqt && for H in "$RELAY" "${LOADHOSTS[@]}"; do
       git -C $K/aiopquic checkout -q -f --detach "$PQ_REF"
       git -C $K/aiopquic submodule update -q --init --recursive
       git -C $K/aiomoqt checkout -q -f --detach "$MOQ_REF"
-      [ -x $PY ] || uv venv --python $PYV ~/Projects/aiomoqt/.venv >/dev/null 2>&1
+      mkvenv
       uv pip install --python $PY -q pip cython==3.3.0 setuptools==84.2.1 setuptools-scm==10.3.4 \
         wheel build certifi sortedcontainers
       (cd $K/aiopquic && PATH=$(dirname $PY):$PATH VIRTUAL_ENV=$(dirname $(dirname $PY)) PYTHON=$PY \
@@ -161,15 +177,11 @@ has aiomoqt && for H in "$RELAY" "${LOADHOSTS[@]}"; do
       echo "  $(hostname): aiopquic $(git -C $K/aiopquic log --oneline -1 | cut -c1-50)"
       echo "  $(hostname): aiomoqt  $(git -C $K/aiomoqt log --oneline -1 | cut -c1-50)"
     elif [ "$HAVE" != "$WANT" ]; then
-      [ -x $PY ] || uv venv --python $PYV ~/Projects/aiomoqt/.venv >/dev/null 2>&1
+      mkvenv
       # A pre-release pin needs pre-release dependencies too (aiomoqt rc -> aiopquic rc).
       PRE=""; case $WANT in *rc*|*a[0-9]*|*b[0-9]*) PRE=--prerelease=allow ;; esac
       uv pip install --python $PY $PRE "$SPEC" >/dev/null 2>&1
     fi
-    [ -f ~/Projects/bench/cert.pem ] || openssl req -x509 -newkey ec \
-      -pkeyopt ec_paramgen_curve:prime256v1 -keyout ~/Projects/bench/key.pem \
-      -out ~/Projects/bench/cert.pem -days 30 -nodes -subj "/CN=localhost" \
-      -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" 2>/dev/null
     echo "  $(hostname): aiomoqt $($PY -c "import importlib.metadata as m;print(m.version(\"aiomoqt\"))" 2>/dev/null || echo MISSING)"'; } &
   aiomoqt_jobs+=("$!")
 done

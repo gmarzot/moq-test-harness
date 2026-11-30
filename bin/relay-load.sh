@@ -257,7 +257,13 @@ PER=$(( (SUBS + ${#SUBHOSTS[@]} - 1) / ${#SUBHOSTS[@]} ))
 # HOLD=SEC: adaptive steps and holds (--hold SEC --confirm CONFIRM) instead of ramping
 # JOIN_SEARCH=B0: the first sub host searches the largest join batch (--join-burst) over its SEARCHER_SUBS;
 #   the others hold PER subscribers as the relay's base load
-PY="${AIOMOQT_ENV:+$AIOMOQT_ENV }aiomoqt/.venv/bin/python -u"
+# AIOMOQT_IMAGE: the aiomoqt processes run in that image (lib/container.sh) instead of the venv
+if [[ -n $AIOMOQT_IMAGE ]]; then
+  [[ $TOOL != fixed ]] || { echo "fixed patches the host's aiomoqt; unset AIOMOQT_IMAGE" >&2; exit 2; }
+  PY="$(container_run tool "$AIOMOQT_IMAGE" $AIOMOQT_ENV) python -u"
+else
+  PY="${AIOMOQT_ENV:+$AIOMOQT_ENV }aiomoqt/.venv/bin/python -u"
+fi
 AIOMOQT_EXTRA=${AIOMOQT_EXTRA:-}   # e.g. "--max-queued-bytes N --max-inflight-bytes N"
 
 case $TOOL in
