@@ -296,7 +296,8 @@ class Deployment:
                  'adapter', 'image', 'admin_image', 'dials', 'command', 'node_metric'}
     RELAY_ONLY = {'adapter', 'admin_image', 'node_metric'}
     PEER_ONLY = {'dials', 'command'}
-    KEYS = {'provider', 'region', 'zone', 'arch', 'tag', 'network_type', 'nodes', 'host', 'fabric'}
+    KEYS = {'provider', 'region', 'zone', 'arch', 'tag', 'network_type', 'os', 'nodes', 'host', 'fabric'}
+    OS = ('ubuntu', 'oraclelinux')
 
     def __init__(self, name, data, account=None, where=None):
         self.name, self.account = name, account or {}
@@ -312,6 +313,11 @@ class Deployment:
         self.network_type = data.get('network_type')
         if self.network_type and self.provider != 'oci':
             raise ConfigError(f'{where}: network_type applies only to oci')
+        self.os = data.get('os')
+        if self.os and self.provider != 'oci':
+            raise ConfigError(f'{where}: os applies only to oci')
+        if self.os and self.os not in self.OS:
+            raise ConfigError(f'{where}: os must be one of {", ".join(self.OS)}')
         self.host = data.get('host')
         if self.provider == 'docker' and not self.host:
             raise ConfigError(f'{where}: a docker deployment needs host: "local" or the ssh target of a Docker host')
@@ -416,10 +422,21 @@ class Deployment:
             if probes:
                 out['probe_instance_type'] = probes[0]['instance']
         elif self.provider == 'oci':
-            # image_ocid_<arch> in the account settings overrides image_ocid for that arch.
+            # Account image keys, most specific first: image_ocid_<os>_<arch>, image_ocid_<os>,
+            # then for Ubuntu image_ocid_<arch> and image_ocid.
             images = {k: out.pop(k) for k in list(out) if k.startswith('image_ocid_')}
-            if f'image_ocid_{self.arch}' in images:
-                out['image_ocid'] = images[f'image_ocid_{self.arch}']
+            os_name = self.os or 'ubuntu'
+            arch = [f'_{self.arch}'] if self.arch else []
+            keys = [f'image_ocid_{os_name}{a}' for a in arch + ['']]
+            if os_name == 'ubuntu':
+                keys += [f'image_ocid{a}' for a in arch]
+            chosen = next((images[k] for k in keys if k in images), None)
+            if chosen:
+                out['image_ocid'] = chosen
+            elif os_name != 'ubuntu':
+                raise ConfigError(f'{self.name}: os = "{os_name}" needs {" or ".join(keys)} in the account settings')
+            if self.os:
+                out['os'] = self.os
             if self.zone:
                 out['availability_domain'] = self.zone
             if self.network_type:

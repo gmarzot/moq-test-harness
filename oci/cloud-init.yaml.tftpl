@@ -1,0 +1,39 @@
+#cloud-config
+write_files:
+  - path: /etc/sysctl.d/99-quic-relay-tuning.conf
+    content: |
+      net.core.rmem_max = 67108864
+      net.core.wmem_max = 67108864
+      net.core.rmem_default = 8388608
+      net.core.wmem_default = 8388608
+      net.ipv4.udp_mem = 1048576 1572864 2097152
+      net.ipv4.udp_rmem_min = 262144
+      net.ipv4.udp_wmem_min = 262144
+      net.core.netdev_max_backlog = 250000
+      net.core.netdev_budget = 1200
+      net.core.netdev_budget_usecs = 12000
+      net.core.optmem_max = 1048576
+  - path: /etc/security/limits.d/99-perf.conf
+    content: |
+      * soft nofile 1048576
+      * hard nofile 1048576
+      root soft nofile 1048576
+      root hard nofile 1048576
+runcmd:
+  - sysctl -p /etc/sysctl.d/99-quic-relay-tuning.conf
+  - ip link set dev ens3 txqueuelen 20000 || true
+%{ if os == "oraclelinux" ~}
+  # firewalld admits only SSH; the VCN security list is the real boundary here.
+  - systemctl disable --now firewalld || true
+  - dnf -y -q install iperf3 perf numactl rsync
+  - dnf -y -q install oracle-epel-release-el$(rpm -E %rhel) && dnf -y -q --enablerepo=ol$(rpm -E %rhel)_developer_EPEL install golang-github-prometheus-node-exporter || true
+  - systemctl enable --now node_exporter || systemctl enable --now prometheus-node-exporter || true
+%{ else ~}
+  # OCI images default to a restrictive iptables policy; the VCN security
+  # list is the real boundary here.
+  - iptables -F INPUT || true
+  - netfilter-persistent save || true
+  - apt-get update -q
+  - DEBIAN_FRONTEND=noninteractive apt-get install -y -q iperf3 linux-tools-common linux-tools-generic prometheus-node-exporter numactl
+  - systemctl enable --now prometheus-node-exporter || true
+%{ endif ~}

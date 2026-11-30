@@ -39,7 +39,7 @@ def build(outputs, deployment, environment, provider, user='ubuntu', region=None
         relays = [host(v('relay_public_ip'), v('relay_private_ip'), 'relay-01', next(counter, None))]
     first = dict(relays[0], name='relay')
     return {
-        'deployment': deployment, 'environment': environment, 'provider': provider, 'user': user,
+        'deployment': deployment, 'environment': environment, 'provider': provider, 'user': v('ssh_user', user),
         'ssh_key_file': outputs['ssh_key_file']['value'],
         'relay': first,
         'clients': pairs('client', 'client_public_ips', 'client_private_ips'),

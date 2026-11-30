@@ -126,6 +126,12 @@ valid for lifecycle API calls.
   shape needs an Arm image. On A2 and A4, one OCPU is 2 cores. With an Arm
   `image_ocid`, set `image_ocid_amd64` in `deployments/oci.local.toml` for x86
   deployments such as `oci-example`.
+- **Oracle Linux 9 is a deployment setting.** `os = "oraclelinux"` takes
+  `image_ocid_oraclelinux` (or `image_ocid_oraclelinux_<arch>`) from
+  `deployments/oci.local.toml`, never the Ubuntu image, and the hosts log in as
+  `opc`. OL9 has glibc 2.34 and GCC 11's libstdc++: aiopquic's manylinux_2_34
+  wheels install, but binaries built on newer distros may not load (moxygen's
+  release tools do not). HOST-TUNING.md §5 lists what else differs.
 - **OCPU = 1 physical core = 2 vCPU** on x86. Graviton has no SMT, so matching
   48 Graviton vCPU takes 48 OCPU, not 24.
 - **E5.Flex sells 1 Gbps per OCPU, capped at 40.** Cores buy bandwidth: the 8
@@ -145,7 +151,9 @@ valid for lifecycle API calls.
 It does the same thing on every host, so relay and clients can never be tuned
 differently by accident. It sets 64 MB socket buffers, udp_mem, netdev_budget
 1200, backlog 250000, nofile 1048576 and txqueuelen 20000. It also installs
-iperf3, `perf`, node_exporter and numactl. The per-device tuning that does not
+iperf3, `perf`, node_exporter and numactl. On Oracle Linux it disables firewalld
+where Ubuntu flushes iptables, and installs with dnf, node_exporter from Oracle's
+EPEL repository. The per-device tuning that does not
 survive a reboot is `testbed-tune.sh`'s job, and so is the MTU: OCI's DHCP gives VNICs
 9000, and `testbed-tune.sh` pins 1500 so nothing measured rides jumbo frames.
 

@@ -10,6 +10,7 @@
 # CHRONY_UPSTREAM sets the reference's upstream (default 169.254.169.123 on aws,
 # 169.254.169.254 on oci, none elsewhere). Hosts poll the reference every 4 s.
 # The settings live in /etc/chrony/conf.d/moqbench.conf and persist.
+# Ubuntu and Oracle Linux differ in chrony's config path and unit name.
 set -uo pipefail
 cd "$(dirname "$(readlink -f "$0")")/.."
 source ./lib/dotenv.sh
@@ -32,13 +33,14 @@ for h in "${RELAYS[@]}" "${CLIENTS[@]}" ${PROBES[@]+"${PROBES[@]}"}; do [[ $h ==
 
 # configure <host> <conf text>
 configure() {
-  $SSH "$RUSER@$1" "bash -s" <<CONF
+  { cat lib/hostos.sh; cat <<CONF; } | $SSH "$RUSER@$1" "bash -s"
 set -e
-command -v chronyc >/dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -q chrony >/dev/null
+command -v chronyc >/dev/null || pkg_install chrony
+main=/etc/chrony/chrony.conf; [ -f \$main ] || main=/etc/chrony.conf
 sudo mkdir -p /etc/chrony/conf.d
-grep -q '^confdir /etc/chrony/conf.d' /etc/chrony/chrony.conf || echo 'confdir /etc/chrony/conf.d' | sudo tee -a /etc/chrony/chrony.conf >/dev/null
+grep -q '^confdir /etc/chrony/conf.d' \$main || echo 'confdir /etc/chrony/conf.d' | sudo tee -a \$main >/dev/null
 printf '%s\n' "$2" | sudo tee /etc/chrony/conf.d/moqbench.conf >/dev/null
-sudo systemctl restart chrony
+sudo systemctl restart chronyd 2>/dev/null || sudo systemctl restart chrony
 sudo chronyc -a makestep >/dev/null 2>&1 || true
 CONF
 }
