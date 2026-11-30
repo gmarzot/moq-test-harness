@@ -89,7 +89,7 @@ and record the ceiling beside every number.
 | `bin/` | Every command. Run them as `./bin/<name>` from anywhere in the repo, or put `bin/` on your `PATH`; each finds the repo root itself. |
 | `bin/testbed.sh` | Create, resize, stop, start and destroy an environment's hosts, in whichever cloud the environment is defined for (`oci/testbed.sh` or `aws/testbed.sh`). |
 | `bin/testbed-provision.sh` | Install the load generators on every host and the relays under test (moqx by default). |
-| `bin/relay-deploy.sh` | Install one relay build on the relay host: moqx from its GitHub release, or any relay's binary built elsewhere. Checks it runs there, keeps the previous build, and records which one is installed for `versions.txt`. |
+| `bin/relay-deploy.sh` | Install one relay build on the relay host: moqx from its GitHub release, any relay's binary built elsewhere, or a relay's image. Checks it runs there, keeps the previous build, and records which one is installed for `versions.txt`. |
 | `bin/testbed-tune.sh` | Host network tuning: MTU 1500, per-queue `fq_codel`, receive spreading. Required after every boot. |
 | `bin/testbed-chrony.sh` | One local time source: the reference host serves chrony to every other host, itself synced to the provider's link-local time service. |
 | `bin/testbed-ssh.sh` | Log in to a host by role: `relay`, `client-01`, `probe-01`. |
@@ -100,6 +100,7 @@ and record the ceiling beside every number.
 | `bin/moqx-peering-build.sh` | Build the moqx relay image with moq-fabric on a fabric deployment's Docker host, at a ref, with optional local patches. |
 | `bin/laps-build.sh` | Build the LAPS relay image and its builder (lapsAdmin) image on a fabric deployment's Docker host, at a ref, with optional local patches. |
 | `bin/fabric-report.py` | Summarize fabric runs (`moqbench fabric run`). |
+| `bin/image-build.sh` | Build the aiomoqt image (relay and load tools, `build/aiomoqt.Dockerfile`) and optionally push it: "Running from container images". |
 | `lib/` | Helpers the commands use: `hosts.sh` (which hosts to drive), `run.sh` (one measured point) and `summarize.py`. |
 | `oci/` | The OCI testbed: Terraform module, `testbed.sh`, and `envs/` (shared env definitions, plus gitignored per-tester `*.local.tfvars` from the `.example` templates). |
 | `remote/` | Scripts that run on a host, fed over ssh by `bin/testbed-provision.sh`. |
@@ -175,6 +176,28 @@ AIOMOQT_EXTRA="-P 1 --cc-algo bbr --latency-threshold 500" \
 `SUBS` is the total ceiling across clients. Adaptive mode can back off before
 reaching it and ends on reaching the ceiling; the duration is a maximum,
 not a guaranteed hold at that population.
+
+## Running from container images
+
+Where a host cannot build or download what the default flow uses, relays and
+aiomoqt can run from images. Containers share the host's network (HOST-TUNING.md
+§6), so their results compare with host installs.
+
+- **aiomoqt.** `bin/image-build.sh` builds aiomoqt's relay and load tools on Oracle
+  Linux 9 with the harness's CPython build; `--push` pushes it to `IMAGE_REPO`.
+  With `AIOMOQT_IMAGE=<ref>` set (environment or `.env`), `testbed-provision.sh`
+  pulls it in place of installing aiomoqt, and `relay-load.sh` runs `adaptive`,
+  `loadsim` and the aiomoqt relay from it.
+- **Any relay.** In `relays.local.sh`, set `IMAGE[<relay>]` and launch it with
+  `image_relay_cmd` (see `relays.local.sh.example`); `relay-deploy.sh <relay>`
+  pulls it.
+- **Inputs from elsewhere.** `BASE_IMAGE`, `PIP_INDEX_URL`, `PYTHON_TARBALL` and
+  `WHEELS` point the image build at mirrors or files on hand. A private registry
+  needs `docker login` on the hosts that pull from it.
+
+`versions.txt` records each image's digest. Without uv's installer, provisioning
+installs uv from PyPI; without uv's Python downloads, it builds the venv on the
+distro's python3.12.
 
 ## Repository content boundary
 

@@ -7,6 +7,7 @@
 #   ./bin/relay-deploy.sh moqx moqx-linux-arm64.tar.gz  # a release or CI tarball on hand
 #   ./bin/relay-deploy.sh <relay> <binary>              # any relay: one binary built elsewhere
 #   ./bin/relay-deploy.sh <relay> [source]              # a relays.local.sh relay's own installer
+#   ./bin/relay-deploy.sh <relay>                       # IMAGE[<relay>] set: pull that image
 #
 # moqx comes from its GitHub releases: the generic Linux build for the relay
 # host's architecture (MOQX_ASSET names another asset), which bundles its
@@ -122,9 +123,20 @@ if pgrep -x moqx >/dev/null; then echo "  moqx is still running the previous bui
 INSTALL
 }
 
+# deploy_image <image>: the container runtime and the image on the relay host.
+deploy_image() {
+  $SSH "$RUSER@$RELAY" "$(<lib/hostos.sh)
+set -e
+command -v docker >/dev/null || pkg_install docker
+sudo docker pull -q '$1' >/dev/null
+echo \"  \$(hostname): \$(sudo docker image inspect --format '{{index .RepoDigests 0}}' '$1' 2>/dev/null || echo '$1')\""
+}
+
 deploy_one() {
 echo "== $CFG -> relay host $RELAY (${TESTBED:-hosts from the environment})"
-if [[ $CFG == moqdev ]]; then
+if [[ -n ${IMAGE[$CFG]:-} && -z $SOURCE ]]; then
+  deploy_image "${IMAGE[$CFG]}"
+elif [[ $CFG == moqdev ]]; then
   SOURCE=${SOURCE:-patches/bin/moqdev/moq-relay-dev}
   [[ -x $SOURCE ]] || { echo "Build first: ./bin/moqdev-build.sh (missing $SOURCE)" >&2; exit 2; }
   manifest=$(dirname "$SOURCE")/build.json

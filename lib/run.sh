@@ -11,6 +11,7 @@
 # ~/Projects. Hosts set up another way take RUSER and RROOT from the environment.
 RUSER=${RUSER:-ubuntu}
 RROOT=${RROOT:-/home/$RUSER/Projects}
+source ./lib/container.sh
 
 CSV_HEADER="config,threads,subs,mbps,obj_s,relay_proc_cores,relay_host_cores,mbps_per_core,lat_pctile_ms,obj_per_sub,resets,subs_held,relay_host_busy,relay_hot_core,client_busy_max,client_hot_core,status"
 
@@ -34,6 +35,13 @@ declare -A LABEL=(
   [quiche]=moq-dev/quiche
   [aiomoqt]=aiomoqt/picoquic
 )
+
+# Relays run from container images (lib/container.sh): a relays.local.sh entry sets
+# IMAGE[<relay>] to its reference, and its local_relay_cmd launches it through
+# image_relay_cmd. AIOMOQT_IMAGE runs aiomoqt, relay and load tools, from an image
+# (bin/image-build.sh) in place of the host's venv.
+declare -A IMAGE=()
+AIOMOQT_IMAGE=${AIOMOQT_IMAGE:-}
 
 # Line 1 is the host aggregate plus the named process; the rest are per-core.
 # Per-core matters because an average cannot show a single pegged core, and
@@ -65,11 +73,12 @@ detect_caps() {
 # passed in rather than referenced inside the quoted script: it is set here,
 # not on the remote host.
 record_versions() {
-  local out=$1 k bins=""
+  local out=$1 k bins="" images="${IMAGE[*]} $AIOMOQT_IMAGE"
   for k in "${!BIN[@]}"; do bins+=" $k=${BIN[$k]}"; done
   # Every relay build on the host: the label its deploy recorded, or "placed by
   # hand" when the binary is not the one recorded, and its sha either way.
-  $SSH "$RUSER"@"$RELAY" "cd $RROOT; BINS='$bins'"'
+  $SSH "$RUSER"@"$RELAY" "cd $RROOT; BINS='$bins' IMGS='$images' AIMG='$AIOMOQT_IMAGE'"'
+    PY=aiomoqt/.venv/bin/python; [ -z "$AIMG" ] || PY="sudo -n docker run --rm $AIMG python"
     for kv in $BINS; do
       p=${kv#*=}; [ -e "$p" ] || continue
       c=$(sha256sum "$p" | cut -d" " -f1); r=$(sed -n 1p "$p.rev" 2>/dev/null)
@@ -77,17 +86,21 @@ record_versions() {
       printf "%-15s %s sha %s\n" "${kv%%=*}:" "${r:--}" "${c:0:16}"
     done
     echo "moqx:      $(./moqx/moqx --version 2>/dev/null | head -1)"
-    echo "aiomoqt-relay: $(aiomoqt/.venv/bin/python -c "import importlib.metadata as m; print(m.version(\"aiomoqt\"), \"aiopquic\", m.version(\"aiopquic\"))" 2>/dev/null || echo -)"
+    for i in $IMGS; do
+      echo "image:     $(sudo -n docker image inspect --format "{{index .RepoDigests 0}}" "$i" 2>/dev/null || echo "$i (not pulled)")"
+    done
+    echo "aiomoqt-relay: $($PY -c "import importlib.metadata as m; print(m.version(\"aiomoqt\"), \"aiopquic\", m.version(\"aiopquic\"))" 2>/dev/null || echo -)"
     echo "moqtest_server: $(sha256sum moxygen/bin/moqtest_server 2>/dev/null | cut -c1-16)"
     echo "kernel:    $(uname -r)"
     echo "relay-mtu: $(cat /sys/class/net/$(ip -o -4 route show to default | cut -d" " -f5 | head -1)/mtu)"
     echo "relay-cpu: $(nproc) vcpu, $(lscpu | awk -F: "/Model name/{print \$2}" | xargs)"' \
     > "$out/versions.txt" 2>&1
-  $SSH "$RUSER"@"${CLIENTS[0]}" "cd $RROOT"'
+  $SSH "$RUSER"@"${CLIENTS[0]}" "cd $RROOT; AIMG='$AIOMOQT_IMAGE'"'
+    PY=aiomoqt/.venv/bin/python; [ -z "$AIMG" ] || PY="sudo -n docker run --rm $AIMG python"
     echo "moqperf_client: $(sha256sum moxygen/bin/moqperf_test_client 2>/dev/null | cut -c1-16)"
     echo "client-mtu:     $(cat /sys/class/net/$(ip -o -4 route show to default | cut -d" " -f5 | head -1)/mtu)"
     echo "moq-bench:      $(cat moq-bench/REVISION 2>/dev/null || echo -)"
-    echo "aiomoqt:        $(aiomoqt/.venv/bin/python -m aiomoqt.versions 2>/dev/null | head -3 | xargs)"' \
+    echo "aiomoqt:        $($PY -m aiomoqt.versions 2>/dev/null | head -3 | xargs)"' \
     >> "$out/versions.txt" 2>&1
   cat "$out/versions.txt" >&2
 }
@@ -97,14 +110,15 @@ record_versions() {
 # cannot be matched by name: their comm is "python", and a pkill -f pattern
 # would match the ssh command line running it.
 KILL_LOADGEN='[ -f /tmp/loadgen.pgids ] && while read -r g; do kill -TERM -- "-$g" 2>/dev/null; done < /tmp/loadgen.pgids; rm -f /tmp/loadgen.pgids
-pkill -x moqperf_test_client; pkill -x moqtest_server; pkill -x moqbench_pub; pkill -x moqbench_sub'
+pkill -x moqperf_test_client; pkill -x moqtest_server; pkill -x moqbench_pub; pkill -x moqbench_sub
+'"$CONTAINER_STOP_LOADGEN"
 
 # Every relay PROC names, built-in or from relays.local.sh, so a relay left
 # running from an earlier run can never hold the port into the next one.
 stop_all() {
   local p kill_relays=""
   for p in $(printf '%s\n' "${PROC[@]}" | sort -u); do kill_relays+="pkill -x $p; "; done
-  timeout 30 $SSH -n "$RUSER"@"$RELAY" "$kill_relays$KILL_LOADGEN; sleep 1" >/dev/null 2>&1
+  timeout 30 $SSH -n "$RUSER"@"$RELAY" "$kill_relays$CONTAINER_STOP_RELAY; $KILL_LOADGEN; sleep 1" >/dev/null 2>&1
   for C in "${CLIENTS[@]}" ${PROBES[@]+"${PROBES[@]}"}; do
     timeout 30 $SSH -n "$RUSER"@"$C" "$KILL_LOADGEN; rm -f /tmp/moqperf.prom; sleep 1" >/dev/null 2>&1 &
   done; wait
@@ -193,7 +207,10 @@ relay_cmd() {
       done
       echo "awk '/^  mvfst:/{print$inject; next} {print}' moqx/config.bench.yaml > /tmp/cfg.yaml && ${MOQX_MALLOC}MOQX_BIN=\$PWD/moqx/moqx MOQX_RESOLVED_CONFIG=/tmp/r.yaml LD_LIBRARY_PATH=$RROOT/moxygen/lib moqx/moqx-run.sh --config /tmp/cfg.yaml $tls $MOQX_JFLAG --no-cache $MOQX_PMTU_FLAG --bind :: --port 4533 --admin-port 4500 --threads $threads --cc $MOQX_CC --send-pkts $MOQX_SEND --recv-pkts $MOQX_RECV --relay-thread --local-forwarders --udp-buffer 33554432 --moqt-versions $MOQX_VERSIONS" ;;
     # The public relay's settings (aiomoqt deploy/aiomoqt-relay/relay.toml). threads is unused.
-    aiomoqt) echo "aiomoqt/.venv/bin/aiomoqt-relay --dual --bind 0.0.0.0 --port 4533 --cert bench/cert.pem --key bench/key.pem --draft 22,20,18,16,14 --watchdog 30 --cache-bytes 268435456${AIOMOQT_WORKERS:+ --workers $AIOMOQT_WORKERS} --cc-algo bbr" ;;
+    aiomoqt)
+      local args="--dual --bind 0.0.0.0 --port 4533 --cert bench/cert.pem --key bench/key.pem --draft 22,20,18,16,14 --watchdog 30 --cache-bytes 268435456${AIOMOQT_WORKERS:+ --workers $AIOMOQT_WORKERS} --cc-algo bbr"
+      if [[ -n $AIOMOQT_IMAGE ]]; then image_relay_cmd "$AIOMOQT_IMAGE" aiomoqt-relay "$args"
+      else echo "aiomoqt/.venv/bin/aiomoqt-relay $args"; fi ;;
     cf)     echo "RUST_LOG=warn TOKIO_WORKER_THREADS=$threads MOQ_UDP_BUFFER_BYTES=33554432 moq-rs/moq-relay-ietf --bind 0.0.0.0:4533 --tls-cert bench/cert.pem --tls-key bench/key.pem --coordinator-file /tmp/c.json" ;;
     quinn)  echo "RUST_LOG=warn TOKIO_WORKER_THREADS=$threads MOQ_UDP_BUFFER_BYTES=33554432 moq-dev/moq-relay-quinn --server-bind 0.0.0.0:4533 --tls-generate localhost,$RPRIV --auth-public '' --log-level warn --server-quic-max-streams $MAX_STREAMS --server-quic-congestion-control $DEV_CC" ;;
     quiche) echo "RUST_LOG=warn TOKIO_WORKER_THREADS=$threads MOQ_QUICHE_SHARDS=$threads MOQ_UDP_BUFFER_BYTES=33554432 moq-dev/moq-relay-quiche --server-bind 0.0.0.0:4533 --tls-generate localhost,$RPRIV --auth-public '' --log-level warn --server-quic-max-streams $MAX_STREAMS --server-quic-congestion-control $DEV_CC" ;;
