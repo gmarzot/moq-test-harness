@@ -119,6 +119,8 @@ and any QUIC stack doing path-MTU discovery, beyond what a real subscriber
 path carries. `testbed-tune.sh` sets it and adds a networkd drop-in so DHCP cannot
 raise it again; `bw-baseline.sh` refuses to run above 1500.
 
+What each setting does and why, for any relay or load generator, is in `HOST-TUNING.md`.
+
 What `testbed-tune.sh` fixes is everything that does not: txqueuelen (resets to 1000),
 qdisc (resets to `pfifo_fast`), RPS/RFS, NIC channel and ring counts.
 

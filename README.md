@@ -54,6 +54,7 @@ export MOQBENCH_CONFIG=~/my-moqbench-configs
 | file | what it is |
 |---|---|
 | **`BENCHMARKING-GUIDE.md`** | **Read first.** How to benchmark a MoQ relay and judge it production-ready: what to measure, test design, latency measurement in MoQT, fault injection, overload and migration, host tuning, and the kernel acceleration appendix. |
+| `HOST-TUNING.md` | Platform tuning for relay and load-generator hosts: kernel, NIC, CPU placement, load-generator density, cloud and container notes, and how to verify. |
 | `oci/README.md` | The OCI testbed: environments, credentials, adding your own tenancy, `./bin/testbed.sh` lifecycle, tenancy constraints, shapes. |
 | `aws/main.tf` | The AWS testbed, driven by the same `./bin/testbed.sh` (see [AWS testbed](#aws-testbed)). |
 | `MOQDEV.md` | Current moq-dev build, scaling configuration and deployment. |

@@ -671,72 +671,14 @@ before you rewrite a load generator that is not actually your problem.
 Apply to **both** relay and client hosts. Client-side tuning is skipped
 constantly and then shows up as "relay loss".
 
-### 11.1 Sysctls
+The settings, what applies each one, the load-generator side, cloud and
+container notes and the verification commands are in
+[`HOST-TUNING.md`](HOST-TUNING.md). The two that most often change a result:
 
-```bash
-sysctl -w net.core.rmem_max=134217728 net.core.wmem_max=134217728 \
-          net.core.rmem_default=33554432 net.core.wmem_default=33554432 \
-          net.core.netdev_max_backlog=250000 net.core.optmem_max=1048576 \
-          net.ipv4.udp_rmem_min=1048576 net.ipv4.udp_wmem_min=262144 \
-          net.core.somaxconn=65535
-```
-
-`netdev_max_backlog` defaults to 1000, which is drastically undersized at
-multi-Gbps. **Measured:** an untuned client box carried `RcvbufErrors`
-while the tuned relay beside it had none — the loss looked like the relay's.
-
-Many relays print their recommended sysctls at startup. Use those.
-
-### 11.2 Queue discipline
-
-Use **`fq_codel`**, not `fq`.
-
-`fq` classifies by socket. A relay serves every subscriber from one UDP socket,
-so under `fq` all subscribers collapse into a single flow with a shared packet
-limit. `fq_codel` hashes the 5-tuple and keeps them separate:
-
-```bash
-tc qdisc replace dev "$IF" root fq_codel limit 200000 flows 65536 quantum 1514
-```
-
-### 11.3 NIC and interrupts
-
-- **Rings** to hardware maximum: `ethtool -G "$IF" rx <max> tx <max>`. Check the
-  ceiling first — virtio NICs often cap at 256, which is not much headroom.
-- **Combined queues** to core count: `ethtool -L "$IF" combined <n>`.
-- **RSS/RPS/RFS** so receive processing spreads across cores. A single flow maps
-  to one RX queue and therefore one core, which caps single-connection receive
-  regardless of how many cores the box has.
-- **IRQ affinity** — pin NIC IRQs away from the relay's busiest cores.
-- **Offloads**: confirm GRO and GSO are on (`ethtool -k`). See Appendix A.
-
-### 11.4 Process and system limits
-
-```bash
-ulimit -n 1048576        # relays and load generators both need this
-```
-
-Set it in the unit file or wrapper, not just the interactive shell — a
-backgrounded process inherits whatever it was started with. `ulimit -n 65536`
-is not enough for several thousand subscribers with multiple streams each.
-
-Also: CPU governor to `performance`, and NUMA awareness on multi-socket hosts
-(pin the relay and its NIC IRQs to the same node).
-
-### 11.5 Verify, then verify again
-
-Tuning that is not verified afterwards is a guess:
-
-```bash
-sysctl -n net.core.rmem_max net.core.netdev_max_backlog net.ipv4.udp_rmem_min
-tc qdisc show dev "$IF"
-ethtool -g "$IF"; ethtool -k "$IF" | grep -E "generic-(receive|segmentation)"
-cat /proc/net/snmp | awk '/^Udp:/{n++; if(n==2) print}'
-```
-
-Diff the result against an untouched peer host. Non-persistent `sysctl -w` and
-`tc` settings vanish on reboot, so a box that was tuned last week may not be
-tuned now — and a box someone else tuned may carry settings you did not expect.
+- **`fq_codel`, not `fq`.** `fq` classifies by socket, and a relay serves every
+  subscriber from one UDP socket, so under `fq` they collapse into one flow.
+- **Verify after the fact.** Device and `tc` settings vanish on reboot or
+  resize, so a box tuned last week may not be tuned now.
 
 ## 12. Relay configuration
 
@@ -926,7 +868,7 @@ Capacity is one line of this list.
 - [ ] Path ceiling measured in both directions, recorded alongside results
 - [ ] Host loopback control measured on relay and client hosts
 - [ ] Clock discipline verified; offset recorded per run (§8.4)
-- [ ] Both hosts tuned and **verified after the fact** (§11.5)
+- [ ] Both hosts tuned and **verified after the fact** (`HOST-TUNING.md` §7)
 
 **Capacity**
 - [ ] Max healthy subscribers at a stated SLO, track shape, transport and draft
@@ -1078,7 +1020,7 @@ send, which for QUIC means it pairs with GSO batches rather than single packets.
 
 BBR and similar controllers depend on paced sending. `SO_MAX_PACING_RATE`, or
 the `fq` qdisc's pacing, or implementation-internal pacers. Note the tension
-with §11.2: `fq` paces but classifies by socket, which is wrong for a relay's
+with `HOST-TUNING.md` §2: `fq` paces but classifies by socket, which is wrong for a relay's
 single socket; implementation-level pacing plus `fq_codel` is usually the right
 combination.
 
@@ -1195,7 +1137,7 @@ Each of these cost us real time.
 ## Host and build
 
 - **`fq` collapses a relay's subscribers into one flow.** Use `fq_codel`
-  (§11.2).
+  (`HOST-TUNING.md` §2).
 - **`netem` left behind contaminates everyone's results.** An EXIT trap does
   not run when an outer `timeout` kills the script. Verify from a separate
   command and diff against a peer (§6.1).
