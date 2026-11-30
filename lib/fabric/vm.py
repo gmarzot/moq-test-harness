@@ -26,6 +26,7 @@ from fabric.docker import (ROOT, REMOTE_BIN, FabricError, Host, apply_link_delay
 
 NFT_TABLE = 'moqbench_fabric'
 DOCKER = 'sudo docker'
+HOSTOS = (ROOT / 'lib' / 'hostos.sh').read_text()
 
 
 def load_inventory(deployment):
@@ -198,14 +199,17 @@ class VMFabric:
         svc['volumes'] = svc.get('volumes', []) + [f'./nodes/{node}/{sub}:{path}'
                                                    for sub, path in adapter.shared_dirs(node).items()]
         cpus = self.nodes[node].get('cpus')
-        args = ['-d', '--name', self.relay(node), '--network', 'host', '--user', self.user, '--restart', 'no',
+        # label=disable: SELinux hosts would otherwise deny the bind mounts; a no-op elsewhere.
+        args = ['-d', '--name', self.relay(node), '--network', 'host', '--security-opt', 'label=disable',
+                '--user', self.user, '--restart', 'no',
                 '--ulimit', 'nofile=1048576:1048576', *(['--cpuset-cpus', str(cpus)] if cpus else []),
                 *run_args(svc, self.root)]
         cmd = f'{DOCKER} rm -f {self.relay(node)} >/dev/null 2>&1; {DOCKER} run {" ".join(args)}'
         side = adapter.sidecar(node, ctx)
         if side:
             cmd += (f' && {DOCKER} rm -f {self.sidecar(node)} >/dev/null 2>&1; {DOCKER} run -d --name '
-                    f'{self.sidecar(node)} --network host --restart no {" ".join(run_args(side, self.root))}')
+                    f'{self.sidecar(node)} --network host --security-opt label=disable --restart no '
+                    f'{" ".join(run_args(side, self.root))}')
         return cmd
 
     def images(self, node):
@@ -216,10 +220,8 @@ class VMFabric:
     def prepare(self, node):
         """Docker on the relay host, and the relay image already there."""
         host = self.hostfor(node)
-        host.sh('command -v docker >/dev/null || { sudo DEBIAN_FRONTEND=noninteractive apt-get '
-                '-o DPkg::Lock::Timeout=300 install -y -q docker.io >/dev/null; }; '
-                'command -v nft >/dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 '
-                'install -y -q nftables >/dev/null', timeout=900)
+        host.sh(HOSTOS + '\ncommand -v docker >/dev/null || pkg_install docker; '
+                'command -v nft >/dev/null || pkg_install nftables', timeout=900)
         for image in self.images(node):
             if host.sh(f'{DOCKER} image inspect {shlex.quote(image)} >/dev/null 2>&1', check=False).returncode:
                 raise FabricError(f'{node}: no image {image}; moqbench fabric deploy {self.dep.name}')
@@ -299,8 +301,7 @@ class VMFabric:
         return copied
 
     def prepare_docker(self, node):
-        self.hostfor(node).sh('command -v docker >/dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get '
-                              '-o DPkg::Lock::Timeout=300 install -y -q docker.io >/dev/null', timeout=900)
+        self.hostfor(node).sh(HOSTOS + '\ncommand -v docker >/dev/null || pkg_install docker', timeout=900)
 
     def wait_ready(self, limit_s):
         end = time.time() + limit_s

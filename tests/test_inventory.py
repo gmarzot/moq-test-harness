@@ -62,6 +62,10 @@ class Inventory(unittest.TestCase):
         self.assertEqual([(h['name'], h['id']) for h in [inv['relay']] + inv['clients']],
                          [('relay', 'ocid-relay'), ('client-01', 'ocid-c1'), ('client-02', 'ocid-c2')])
 
+    def test_login_user_comes_from_outputs(self):
+        code, inv = run(dict(OCI, **out(ssh_user='opc')), '--provider', 'oci')
+        self.assertEqual((code, inv['user']), (0, 'opc'))
+
     def test_aws_adds_region_and_arch_from_outputs(self):
         code, inv = run(AWS, '--provider', 'aws', '--region', 'ignored-1')
         self.assertEqual(code, 0)

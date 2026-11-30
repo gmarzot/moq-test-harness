@@ -7,6 +7,7 @@ tenancy_ocid        = "<tenancy OCID>"
 compartment_ocid    = "<compartment OCID>"
 image_ocid          = "<image OCID>"
 # image_ocid_amd64  = "<image OCID>"   # optional: replaces image_ocid on arch = "amd64" deployments
+# image_ocid_oraclelinux = "<image OCID>"  # for os = "oraclelinux" deployments; _<arch> suffix per arch
 ssh_key_file        = "~/.ssh/id_ed25519"
 allowed_cidrs       = ["<your egress IP>/32"]
 owner               = "<your name>"

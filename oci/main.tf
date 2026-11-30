@@ -166,10 +166,21 @@ variable "probe_shape" {
 variable "probe_ocpus" { default = 4 }
 variable "probe_memory_gb" { default = 8 }
 
-// Ubuntu 22.04 to match the existing toolchain (glibc 2.35 binaries).
+// Ubuntu 22.04 to match the existing toolchain (glibc 2.35 binaries), or Oracle
+// Linux 9 (glibc 2.34) with os = "oraclelinux".
 variable "image_ocid" {
   type        = string
-  description = "Canonical-Ubuntu-22.04 image OCID for your region"
+  description = "Image OCID for your region: Canonical-Ubuntu-22.04, or Oracle-Linux-9 with os = oraclelinux"
+}
+
+// The image's distribution: its login user and first-boot packages.
+variable "os" {
+  type    = string
+  default = "ubuntu"
+  validation {
+    condition     = contains(["ubuntu", "oraclelinux"], var.os)
+    error_message = "os must be ubuntu or oraclelinux."
+  }
 }
 
 locals {
@@ -310,40 +321,7 @@ resource "oci_core_subnet" "lab" {
 // Kernel + limits tuning applied at first boot, identical on every host, so the
 // relay and the load generators are never tuned differently by accident.
 locals {
-  cloud_init = base64encode(<<-EOT
-    #cloud-config
-    write_files:
-      - path: /etc/sysctl.d/99-quic-relay-tuning.conf
-        content: |
-          net.core.rmem_max = 67108864
-          net.core.wmem_max = 67108864
-          net.core.rmem_default = 8388608
-          net.core.wmem_default = 8388608
-          net.ipv4.udp_mem = 1048576 1572864 2097152
-          net.ipv4.udp_rmem_min = 262144
-          net.ipv4.udp_wmem_min = 262144
-          net.core.netdev_max_backlog = 250000
-          net.core.netdev_budget = 1200
-          net.core.netdev_budget_usecs = 12000
-          net.core.optmem_max = 1048576
-      - path: /etc/security/limits.d/99-perf.conf
-        content: |
-          * soft nofile 1048576
-          * hard nofile 1048576
-          root soft nofile 1048576
-          root hard nofile 1048576
-    runcmd:
-      - sysctl -p /etc/sysctl.d/99-quic-relay-tuning.conf
-      - ip link set dev ens3 txqueuelen 20000 || true
-      # OCI images default to a restrictive iptables policy; the VCN security
-      # list is the real boundary here.
-      - iptables -F INPUT || true
-      - netfilter-persistent save || true
-      - apt-get update -q
-      - DEBIAN_FRONTEND=noninteractive apt-get install -y -q iperf3 linux-tools-common linux-tools-generic prometheus-node-exporter numactl
-      - systemctl enable --now prometheus-node-exporter || true
-  EOT
-  )
+  cloud_init = base64encode(templatefile("${path.module}/cloud-init.yaml.tftpl", { os = var.os }))
 }
 
 moved {
@@ -490,6 +468,8 @@ output "client_private_ips" { value = oci_core_instance.client[*].private_ip }
 output "probe_public_ips" { value = oci_core_instance.probe[*].public_ip }
 output "probe_private_ips" { value = oci_core_instance.probe[*].private_ip }
 
+output "ssh_user" { value = var.os == "oraclelinux" ? "opc" : "ubuntu" }
+
 output "ssh_key_file" {
   description = "Private key the drivers use to reach the hosts."
   value       = pathexpand(var.ssh_key_file)
@@ -507,6 +487,6 @@ output "inventory" {
     relays  = oci_core_instance.relay[*].private_ip
     clients = oci_core_instance.client[*].private_ip
     probes  = oci_core_instance.probe[*].private_ip
-    ssh     = "ssh ubuntu@${oci_core_instance.relay[0].public_ip}"
+    ssh     = "ssh ${var.os == "oraclelinux" ? "opc" : "ubuntu"}@${oci_core_instance.relay[0].public_ip}"
   }
 }

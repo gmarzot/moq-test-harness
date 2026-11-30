@@ -80,7 +80,7 @@ Applied by tune. All of it reverts on reboot or resize.
 
 | setting | value | why |
 |---|---|---|
-| MTU | 1500, pinned by a networkd drop-in | OCI's DHCP offers 9000 and AWS VPCs 9001; jumbo frames inflate results beyond what a subscriber path carries |
+| MTU | 1500, pinned by a networkd drop-in (a NetworkManager hook on Oracle Linux) | OCI's DHCP offers 9000 and AWS VPCs 9001; jumbo frames inflate results beyond what a subscriber path carries |
 | combined queues | one per CPU, up to the NIC's maximum | a VF's maximum can sit below the vCPU count on large shapes |
 | rings | the NIC's maximum (`ethtool -G`) | |
 | qdisc | `mq`, one `fq_codel` per transmit queue | below |
@@ -234,6 +234,24 @@ over several hosts (guide §10). Everything in §1 and §2 applies, plus:
   `169.254.169.123`). **Measured:** `systemd-timesyncd` and `chronyd` together fought over a
   clock and skewed cross-host timing.
 - **Jumbo MTU** from DHCP: §2.
+
+### Ubuntu or Oracle Linux 9
+
+The harness runs on either; a deployment's `os` picks one (oci/README.md). What differs:
+
+| | Ubuntu | Oracle Linux 9 |
+|---|---|---|
+| login | `ubuntu` | `opc` |
+| packages | apt | dnf; Oracle's EPEL repository (node_exporter) ships disabled |
+| host firewall | iptables `INPUT` rules: flush them | firewalld admits SSH only: disable it |
+| MTU pin | systemd-networkd drop-in | NetworkManager dispatcher hook: the boot connection is regenerated in `/run`, so a connection MTU is lost |
+| time | chrony, `/etc/chrony/chrony.conf` | chronyd, `/etc/chrony.conf`, already on the link-local server |
+| tuning daemon | none | tuned with OCI profiles; their RPS/XPS and busy-polling changes apply only with attached iSCSI volumes |
+| access control | AppArmor | SELinux enforcing: container bind mounts need `--security-opt label=disable` or a `:z` relabel |
+| containers | Docker | Podman, with `podman-docker` for the `docker` CLI |
+| runtime | newer glibc and libstdc++ | glibc 2.34, GCC 11's libstdc++: binaries built on newer distros may not load; C++20 builds use a gcc-toolset |
+| kernel | GA or HWE | UEK |
+| `dtrace` | absent | present: builds that probe for it (picotls) turn on USDT probes and need headers; build them with `WITH_DTRACE=OFF` |
 
 ## 6. Containers on the host network
 

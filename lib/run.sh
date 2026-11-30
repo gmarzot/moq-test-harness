@@ -7,10 +7,10 @@
 # Per-subscriber bitrate is OTHER_OBJ * 8 / (OBJ_DELAY_MS/1000): the object
 # size and the inter-object delay together set the load per subscriber.
 
-# Remote identity and layout: cloud images use ubuntu with ~/Projects. Hosts set
-# up another way take RUSER and RROOT from the environment.
+# Remote identity and layout: the image's login user (from the inventory) with
+# ~/Projects. Hosts set up another way take RUSER and RROOT from the environment.
 RUSER=${RUSER:-ubuntu}
-RROOT=${RROOT:-/home/ubuntu/Projects}
+RROOT=${RROOT:-/home/$RUSER/Projects}
 
 CSV_HEADER="config,threads,subs,mbps,obj_s,relay_proc_cores,relay_host_cores,mbps_per_core,lat_pctile_ms,obj_per_sub,resets,subs_held,relay_host_busy,relay_hot_core,client_busy_max,client_hot_core,status"
 

@@ -90,6 +90,31 @@ class Deployments(unittest.TestCase):
         self.assertNotIn('image_ocid_amd64', x86)
         self.assertNotIn('image_ocid_amd64', arm)
 
+    def test_oracle_linux_takes_its_own_image(self):
+        n = [dict(name='r', instance='VM.A', roles=['relay', 'subscriber', 'publisher'])]
+        account = dict(image_ocid='ubuntu-image', image_ocid_amd64='ubuntu-x86',
+                       image_ocid_oraclelinux='ol-image', image_ocid_oraclelinux_arm64='ol-arm')
+        ol = config.Deployment('d', dict(provider='oci', os='oraclelinux', arch='amd64', nodes=n), account).tfvars()
+        ol_arm = config.Deployment('d', dict(provider='oci', os='oraclelinux', arch='arm64', nodes=n), account).tfvars()
+        ubuntu = config.Deployment('d', dict(provider='oci', arch='amd64', nodes=n), account).tfvars()
+        self.assertEqual((ol['image_ocid'], ol['os']), ('ol-image', 'oraclelinux'))
+        self.assertEqual(ol_arm['image_ocid'], 'ol-arm')
+        self.assertEqual(ubuntu['image_ocid'], 'ubuntu-x86')
+        self.assertNotIn('os', ubuntu)
+        self.assertFalse([k for k in ol if k.startswith('image_ocid_')])
+
+    def test_oracle_linux_never_falls_back_to_the_ubuntu_image(self):
+        n = [dict(name='r', instance='VM.A', roles=['relay', 'subscriber', 'publisher'])]
+        d = config.Deployment('d', dict(provider='oci', os='oraclelinux', nodes=n), dict(image_ocid='ubuntu-image'))
+        with self.assertRaisesRegex(config.ConfigError, 'image_ocid_oraclelinux'):
+            d.tfvars()
+
+    def test_os_is_checked_and_oci_only(self):
+        n = [dict(name='r', instance='VM.A', roles=['relay', 'subscriber', 'publisher'])]
+        for data in (dict(provider='oci', os='debian'), dict(provider='aws', os='oraclelinux')):
+            with self.assertRaises(config.ConfigError):
+                config.Deployment('d', dict(data, nodes=n))
+
     def test_network_type_reaches_oci_only(self):
         n = [dict(name='r', instance='VM.Standard.A2.Flex', roles=['relay', 'subscriber', 'publisher'])]
         self.assertEqual(config.Deployment('d', dict(provider='oci', network_type='VFIO', nodes=n)).tfvars()['network_type'], 'VFIO')

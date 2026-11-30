@@ -31,13 +31,12 @@ esac
 DEST=${BIN[$CFG]}
 
 echo "== $CFG: building $REPO $REF on the relay host $RELAY"
-rev=$($SSH "$RUSER@$RELAY" "bash -s -- '$REPO' '$REF' '$CARGO' '$OUT' '$RROOT/$DEST'" <<'BUILD'
+rev=$({ cat lib/hostos.sh; cat <<'BUILD'; } | $SSH "$RUSER@$RELAY" "bash -s -- '$REPO' '$REF' '$CARGO' '$OUT' '$RROOT/$DEST'"
 set -euo pipefail
 repo=$1 ref=$2 cargo_args=$3 out=$4 dest=$5
 log=/tmp/relay-build-$(basename "$repo" .git).log
 if ! command -v cmake >/dev/null || ! command -v clang >/dev/null; then
-  sudo NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -yq \
-    build-essential cmake clang pkg-config libssl-dev >"$log" 2>&1
+  pkg_install build clang >"$log" 2>&1
 fi
 [ -x ~/.cargo/bin/rustup ] || curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain none >>"$log" 2>&1
 src=~/build/$(basename "$repo" .git)

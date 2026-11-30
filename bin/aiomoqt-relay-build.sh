@@ -52,8 +52,9 @@ S=moqbench-build/stage-aiomoqt-relay
 push "$STAGE" "$S"
 
 echo "== $HOST: $PEER from $SPEC"
-run "set -euo pipefail; cd $S
-  command -v docker >/dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -q docker.io >/dev/null
+run "$(<"$ROOT/lib/hostos.sh")
+set -euo pipefail; cd $S
+  command -v docker >/dev/null || pkg_install docker
   $DOCKER image inspect $LAB >/dev/null 2>&1 || $DOCKER build -q -t $LAB --build-arg AIOMOQT=$AIOMOQT \
     --build-arg AIOPQUIC=$AIOPQUIC -f lab-node.Dockerfile . >/dev/null
   $DOCKER build -q -t $PEER --build-arg BASE=$LAB --build-arg SPEC='$SPEC' \
