@@ -89,7 +89,10 @@ All manual.
   with a queue per core, give each queue its own core and match the relay's I/O threads to them.
   Recheck after a resize.
 - **A CPU set for the relay** (`cpuset`, `taskset`, systemd `CPUAffinity`). Keep monitoring,
-  log shippers and dashboards off those cores.
+  log shippers and dashboards off those cores. On a host too small to give up a core, let the
+  relay use every core at the top CPU weight (cgroup `cpu.weight` 10000, Docker `--cpu-shares
+  262144`) and give side services and SSH sessions low weights (`systemctl set-property
+  user.slice CPUWeight=10`), so they get only what the relay leaves.
 - **CPU governor `performance`.** On multi-socket hosts keep the relay, its memory and its NIC's
   interrupts on one NUMA node.
 - **Allocator.** jemalloc with transparent huge pages (`MALLOC_CONF=thp:always`) helps
@@ -119,7 +122,8 @@ over several hosts (guide §10). Everything in §1 and §2 applies, plus:
 - **One UDP socket per emulated viewer** (manual check). QUIC can carry many connections over
   one socket by connection ID, and some client stacks do. Then every viewer shares one 5-tuple,
   and each hash on the path puts them in one place: the load balancer's flow hash, the relay
-  NIC's receive queue, the relay's `fq_codel` flow. Compare the tool's socket count
+  NIC's receive queue, the relay's `fq_codel` flow, and the worker thread of a relay that hashes
+  source ports to threads (mvfst-based relays do). Compare the tool's socket count
   (`ss -uanp`) with its session count. Share a socket only to emulate viewers behind one NAT on
   purpose.
 - **Source ports and addresses** (manual):
