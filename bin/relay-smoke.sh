@@ -15,12 +15,12 @@ SUBS=${SUBS:-50}; DUR=${DUR:-15}
 
 # NOTE: Linux truncates process names at 15 chars, so "moq-relay-quiche"
 # must be matched as "moq-relay-quich". This has bitten us twice.
-stop_all() { $SSH ubuntu@"$RELAY" "pkill -x moqx; pkill -x moq-relay-ietf; pkill -x moq-relay-dev; pkill -x moq-relay-quinn; pkill -x moq-relay-quich; pkill -x moqtest_server; sleep 1" >/dev/null 2>&1; }
+stop_all() { $SSH "$RUSER@$RELAY" "pkill -x moqx; pkill -x moq-relay-ietf; pkill -x moq-relay-dev; pkill -x moq-relay-quinn; pkill -x moq-relay-quich; pkill -x moqtest_server; sleep 1" >/dev/null 2>&1; }
 
 run_one() {
   local name=$1 start=$2 path=$3 extra=${4:-}
   stop_all
-  $SSH ubuntu@"$RELAY" "cd ~/Projects && ulimit -n 65536
+  $SSH "$RUSER@$RELAY" "cd ~/Projects && ulimit -n 65536
     $start >/tmp/relay.log 2>&1 &
     sleep 4
     LD_LIBRARY_PATH=\$HOME/Projects/moxygen/lib ~/Projects/moxygen/bin/moqtest_server \
@@ -28,7 +28,7 @@ run_one() {
       --include_timestamp_extension=true $extra >/tmp/pub.log 2>&1 &
     sleep 3; grep -q 'Successfully published' /tmp/pub.log || { echo '    publish FAILED'; tail -2 /tmp/pub.log; }" >/dev/null 2>&1
   local out
-  out=$($SSH ubuntu@"$CLIENT" "ulimit -n 65536
+  out=$($SSH "$RUSER@$CLIENT" "ulimit -n 65536
     LD_LIBRARY_PATH=\$HOME/Projects/moxygen/lib ~/Projects/moxygen/bin/moqperf_test_client \
       --relay_url https://$RPRIV:4533$path --transport quic --versions 16 --num_threads 2 \
       --subscriber_max $SUBS --subscriber_ramp $SUBS --duration $DUR ${5:-} \

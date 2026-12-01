@@ -16,6 +16,7 @@
 #
 # TOOLS picks the optional load generators (none for neither).
 #   aiomoqt   aiomoqt from PyPI ($AIOMOQT_VERSION): adaptive_bench, load_sim, ...
+#             or an image the hosts pull and run it from: AIOMOQT_IMAGE=<ref>
 #             or a local build: AIOMOQT_WHEEL=path/to/aiomoqt-*.whl
 #             or git refs built on each host: AIOMOQT_SRC=<ref> [AIOPQUIC_SRC=<ref>]
 #             (AIOMOQT_SRC=1 takes the dev heads origin/gmarzot-0.15.0 and -0.8.0)
@@ -39,12 +40,14 @@ cd "$(dirname "$(readlink -f "$0")")/.."
 source ./lib/dotenv.sh
 # Explicit hosts as arguments, relay first; otherwise the selected testbed.
 if [[ $# -ge 2 ]]; then export RELAY_HOST=$1 CLIENT_HOSTS="${*:2}"; fi
+# Read before hosts.sh, which sets RELAYS to the relay hosts.
+RELAY_LIST=${RELAYS:-moqx}
 source ./lib/hosts.sh
+HOSTOS=$(<lib/hostos.sh)
 SSH="ssh -i $KEY -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15"
 
 TOOLS=" ${TOOLS:-aiomoqt moqbench} "
-RELAYS=${RELAYS:-moqx}
-if [[ $RELAYS == 0 ]]; then RELAYS=none; fi
+if [[ $RELAY_LIST == 0 ]]; then RELAY_LIST=none; fi
 has() { [[ $TOOLS == *" $1 "* ]]; }
 LOADHOSTS=("${CLIENTS[@]}" ${PROBES[@]+"${PROBES[@]}"})
 # Clients pull the tooling from the relay. Same-region that is the private
@@ -101,21 +104,23 @@ case $MOQBENCH_DRAFT in
 esac
 
 echo "relay=$RELAY (priv ${RELAY_PRIV:-?})  clients=${CLIENTS[*]}  probes=${PROBES[*]:-none}"
-echo "relays: $RELAYS  tools:${TOOLS} prebuilt tree: ${SRC:-none}"
+echo "relays: $RELAY_LIST  tools:${TOOLS} prebuilt tree: ${SRC:-none}"
 
 # 0. The base packages cloud-init installs at first boot (iperf3, perf,
-#    numactl, node_exporter). A first boot that loses the dpkg lock race to
-#    the image's own apt run skips them silently, which surfaces much later as
-#    "iperf3 not installed"; install them wherever they are missing.
+#    numactl, node_exporter). A first boot that loses the package lock race to
+#    the image's own update run skips them silently, which surfaces much later
+#    as "iperf3 not installed"; install them wherever they are missing.
 for H in "${RELAYS[@]}" "${LOADHOSTS[@]}"; do
-  $SSH ubuntu@"$H" 'command -v iperf3 >/dev/null && exit 0
-    sudo cloud-init status --wait >/dev/null 2>&1
-    export DEBIAN_FRONTEND=noninteractive
-    sudo -E apt-get -o DPkg::Lock::Timeout=300 update -q >/dev/null &&
-    sudo -E apt-get -o DPkg::Lock::Timeout=300 install -y -q iperf3 numactl \
-      linux-tools-common linux-tools-generic prometheus-node-exporter >/dev/null &&
-    echo "  $(hostname): installed the base packages first boot missed" ||
-    echo "  $(hostname): FAILED to install base packages" >&2' &
+  $SSH "$RUSER@$H" "$HOSTOS"'
+    command -v iperf3 >/dev/null && command -v node_exporter prometheus-node-exporter >/dev/null && exit 0
+    if pkg_install iperf3 numactl perf rsync node-exporter; then
+      for u in prometheus-node-exporter node_exporter; do
+        systemctl cat $u >/dev/null 2>&1 && sudo systemctl enable --now $u >/dev/null 2>&1
+      done
+      echo "  $(hostname): installed the base packages first boot missed"
+    else
+      echo "  $(hostname): FAILED to install base packages" >&2
+    fi' &
 done; wait
 
 # 1. aiomoqt everywhere (host calibration + independent load path).
@@ -124,23 +129,38 @@ done; wait
 #    version changes, not just when the venv is missing.
 aiomoqt_jobs=()
 has aiomoqt && for H in "$RELAY" "${LOADHOSTS[@]}"; do
-  { [[ -z $AIOMOQT_WHEEL ]] || scp -q -i "$KEY" "$AIOMOQT_WHEEL" ubuntu@"$H":"$AIOMOQT_SPEC"
+  { [[ -z $AIOMOQT_WHEEL ]] || scp -q -i "$KEY" "$AIOMOQT_WHEEL" "$RUSER@$H":"$AIOMOQT_SPEC"
   if [[ -n $AIOMOQT_INSTALL_SCRIPT ]]; then
-    scp -q -i "$KEY" "$AIOMOQT_INSTALL_SCRIPT" ubuntu@"$H":/tmp/testbed-aiomoqt-install.sh
+    scp -q -i "$KEY" "$AIOMOQT_INSTALL_SCRIPT" "$RUSER@$H":/tmp/testbed-aiomoqt-install.sh
     printf -v native_cmd 'bash /tmp/testbed-aiomoqt-install.sh %q' "$AIOMOQT_SPEC"
-    $SSH ubuntu@"$H" "$native_cmd" || exit 1
+    $SSH "$RUSER@$H" "$native_cmd" || exit 1
   fi
-  $SSH ubuntu@"$H" "WANT=$AIOMOQT_VERSION SPEC=$AIOMOQT_SPEC PQ_REF=$AIOPQUIC_SRC MOQ_REF=$AIOMOQT_SRC PYV=$AIOMOQT_PYTHON"'; set -e
+  $SSH "$RUSER@$H" "$HOSTOS
+    WANT=$AIOMOQT_VERSION SPEC=$AIOMOQT_SPEC PQ_REF=$AIOPQUIC_SRC MOQ_REF=$AIOMOQT_SRC PYV=$AIOMOQT_PYTHON IMG=$AIOMOQT_IMAGE"'; set -e
+    mkdir -p ~/Projects/bench
+    [ -f ~/Projects/bench/cert.pem ] || openssl req -x509 -newkey ec \
+      -pkeyopt ec_paramgen_curve:prime256v1 -keyout ~/Projects/bench/key.pem \
+      -out ~/Projects/bench/cert.pem -days 30 -nodes -subj "/CN=localhost" \
+      -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" 2>/dev/null
+    if [ -n "$IMG" ]; then
+      command -v docker >/dev/null || pkg_install docker
+      sudo docker pull -q "$IMG" >/dev/null
+      echo "  $(hostname): aiomoqt $(sudo docker run --rm "$IMG" python -c "import importlib.metadata as m;print(m.version(\"aiomoqt\"))" 2>/dev/null || echo MISSING) in $IMG"
+      exit 0
+    fi
+    # uv from its installer, else from PyPI; the venv on a Python uv fetches, else on python3.12.
     export PATH=$HOME/.local/bin:$PATH
     command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh 2>/dev/null | sh >/dev/null 2>&1
-    export PATH=$HOME/.local/bin:$PATH
-    mkdir -p ~/Projects/bench
+    command -v uv >/dev/null || { pkg_install python3-pip; python3 -m pip install -q --user uv >/dev/null 2>&1; }
     PY=~/Projects/aiomoqt/.venv/bin/python
+    mkvenv() {
+      [ -x $PY ] || uv venv -q --python $PYV ~/Projects/aiomoqt/.venv 2>/dev/null ||
+        { pkg_install python3.12; uv venv -q --python python3.12 ~/Projects/aiomoqt/.venv; }
+    }
     HAVE=$($PY -c "import importlib.metadata as m;print(m.version(\"aiomoqt\"))" 2>/dev/null || true)
     if [ -n "$MOQ_REF" ]; then
       K=~/Projects/src; mkdir -p $K
-      sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -q \
-        build-essential cmake pkg-config libssl-dev git >/dev/null
+      pkg_install build
       for r in aiopquic aiomoqt; do
         [ -d $K/$r ] || git clone -q https://github.com/gmarzot/$r $K/$r
         git -C $K/$r fetch -q origin
@@ -148,7 +168,7 @@ has aiomoqt && for H in "$RELAY" "${LOADHOSTS[@]}"; do
       git -C $K/aiopquic checkout -q -f --detach "$PQ_REF"
       git -C $K/aiopquic submodule update -q --init --recursive
       git -C $K/aiomoqt checkout -q -f --detach "$MOQ_REF"
-      [ -x $PY ] || uv venv --python $PYV ~/Projects/aiomoqt/.venv >/dev/null 2>&1
+      mkvenv
       uv pip install --python $PY -q pip cython==3.3.0 setuptools==84.2.1 setuptools-scm==10.3.4 \
         wheel build certifi sortedcontainers
       (cd $K/aiopquic && PATH=$(dirname $PY):$PATH VIRTUAL_ENV=$(dirname $(dirname $PY)) PYTHON=$PY \
@@ -157,15 +177,11 @@ has aiomoqt && for H in "$RELAY" "${LOADHOSTS[@]}"; do
       echo "  $(hostname): aiopquic $(git -C $K/aiopquic log --oneline -1 | cut -c1-50)"
       echo "  $(hostname): aiomoqt  $(git -C $K/aiomoqt log --oneline -1 | cut -c1-50)"
     elif [ "$HAVE" != "$WANT" ]; then
-      [ -x $PY ] || uv venv --python $PYV ~/Projects/aiomoqt/.venv >/dev/null 2>&1
+      mkvenv
       # A pre-release pin needs pre-release dependencies too (aiomoqt rc -> aiopquic rc).
       PRE=""; case $WANT in *rc*|*a[0-9]*|*b[0-9]*) PRE=--prerelease=allow ;; esac
       uv pip install --python $PY $PRE "$SPEC" >/dev/null 2>&1
     fi
-    [ -f ~/Projects/bench/cert.pem ] || openssl req -x509 -newkey ec \
-      -pkeyopt ec_paramgen_curve:prime256v1 -keyout ~/Projects/bench/key.pem \
-      -out ~/Projects/bench/cert.pem -days 30 -nodes -subj "/CN=localhost" \
-      -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" 2>/dev/null
     echo "  $(hostname): aiomoqt $($PY -c "import importlib.metadata as m;print(m.version(\"aiomoqt\"))" 2>/dev/null || echo MISSING)"'; } &
   aiomoqt_jobs+=("$!")
 done
@@ -176,13 +192,13 @@ for pid in "${aiomoqt_jobs[@]}"; do wait "$pid" || aiomoqt_failed=1; done
 # 2. The prebuilt tree from $SRC, only when SRC is set: this authorizes the
 #    relay VM's key there.
 if [[ -n $SRC ]]; then
-$SSH ubuntu@"$RELAY" "set -e
+$SSH "$RUSER@$RELAY" "set -e
   [ -f ~/.ssh/xfer ] || ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/xfer
   cat ~/.ssh/xfer.pub" > /tmp/.oci_xfer.pub
 SRC_HOST=${SRC%%:*}; SRC_DIR=Projects; [[ $SRC == *:* ]] && SRC_DIR=${SRC#*:}
 ssh -i "$KEY" -o StrictHostKeyChecking=accept-new "$SRC_HOST" \
   "grep -qxF \"\$(cat)\" ~/.ssh/authorized_keys 2>/dev/null || cat >> ~/.ssh/authorized_keys" < /tmp/.oci_xfer.pub
-$SSH ubuntu@"$RELAY" "rsync -a -e 'ssh -i ~/.ssh/xfer -o StrictHostKeyChecking=accept-new' \
+$SSH "$RUSER@$RELAY" "rsync -a -e 'ssh -i ~/.ssh/xfer -o StrictHostKeyChecking=accept-new' \
   $SRC_HOST:$SRC_DIR/ ~/Projects/ && du -sh ~/Projects/* | sed 's|.*Projects/|  |'"
 
 # 3. Restore the locally patched artifacts. The rsync above pulls the source host's
@@ -192,26 +208,26 @@ $SSH ubuntu@"$RELAY" "rsync -a -e 'ssh -i ~/.ssh/xfer -o StrictHostKeyChecking=a
 #    as a relay difference rather than a stale binary.
 LOCAL_MOQTEST=${LOCAL_MOQTEST:-$HOME/Projects/moq/openmoq/moqx/.scratch/standalone-build/moxygen/moqtest/moqtest_server}
 if [[ -x $LOCAL_MOQTEST ]] && { $LOCAL_MOQTEST --help 2>&1 || true; } | grep -q announce_namespace; then
-  scp -q -i "$KEY" "$LOCAL_MOQTEST" ubuntu@"$RELAY":~/Projects/moxygen/bin/moqtest_server
+  scp -q -i "$KEY" "$LOCAL_MOQTEST" "$RUSER@$RELAY":~/Projects/moxygen/bin/moqtest_server
   echo "  pushed patched moqtest_server"
 else
   echo "  WARNING: no patched moqtest_server at $LOCAL_MOQTEST - moq-dev runs will get 0 subs" >&2
 fi
-$SSH ubuntu@"$RELAY" 'pkill -x moq-relay-quinn; pkill -x moq-relay-quich; pkill -x moqx; pkill -x moq-relay-ietf; sleep 1' >/dev/null 2>&1
+$SSH "$RUSER@$RELAY" 'pkill -x moq-relay-quinn; pkill -x moq-relay-quich; pkill -x moqx; pkill -x moq-relay-ietf; sleep 1' >/dev/null 2>&1
 for b in quinn quiche; do
   src=/tmp/moq-relay-$b.new
   [[ -f $src ]] || continue
-  scp -q -i "$KEY" "$src" ubuntu@"$RELAY":~/Projects/moq-dev/moq-relay-$b
-  $SSH ubuntu@"$RELAY" "chmod +x ~/Projects/moq-dev/moq-relay-$b"
+  scp -q -i "$KEY" "$src" "$RUSER@$RELAY":~/Projects/moq-dev/moq-relay-$b
+  $SSH "$RUSER@$RELAY" "chmod +x ~/Projects/moq-dev/moq-relay-$b"
   echo "  pushed patched moq-relay-$b"
 done
 else
   echo "  no SRC: no prebuilt tree (moqperf runs and relay-smoke.sh need one)"
   # moxygen's release test tools, for moqperf-ramp.
   for H in "$RELAY" "${LOADHOSTS[@]}"; do
-    $SSH ubuntu@"$H" "REPO=$MOXYGEN_REPO REL=$MOXYGEN_RELEASE"'; set -e
-      export DEBIAN_FRONTEND=noninteractive
-      sudo -E apt-get -o DPkg::Lock::Timeout=300 install -y -q libgflags2.2 libjemalloc2 >/dev/null
+    $SSH "$RUSER@$H" "$HOSTOS
+      REPO=$MOXYGEN_REPO REL=$MOXYGEN_RELEASE"'; set -e
+      pkg_install gflags jemalloc
       case $(uname -m) in aarch64) A=arm64 ;; x86_64) A=amd64 ;; *) echo "no moxygen build for $(uname -m)" >&2; exit 1 ;; esac
       D=~/Projects/moxygen; mkdir -p $D/bin
       [ "$(cat $D/bin/RELEASE 2>/dev/null)" = "$REL-$A" ] || {
@@ -228,20 +244,20 @@ else
 fi
 
 # 4. moq-bench, built once on the relay; step 5 copies it to every load host.
-has moqbench && $SSH ubuntu@"$RELAY" "bash -s -- $MOQBENCH_REV $LIBQUICR_REV" < remote/build-moqbench.sh
+has moqbench && cat lib/hostos.sh remote/build-moqbench.sh | $SSH "$RUSER@$RELAY" "bash -s -- $MOQBENCH_REV $LIBQUICR_REV"
 
 # 5. Every load host gets the load tools, pulled over the free private network.
 PULL=""
-[[ -n $SRC ]] && PULL+=" ubuntu@$RELAY_PRIV:~/Projects/moxygen ubuntu@$RELAY_PRIV:~/Projects/bench"
-has moqbench && PULL+=" ubuntu@$RELAY_PRIV:~/Projects/moq-bench"
+[[ -n $SRC ]] && PULL+=" $RUSER@$RELAY_PRIV:~/Projects/moxygen $RUSER@$RELAY_PRIV:~/Projects/bench"
+has moqbench && PULL+=" $RUSER@$RELAY_PRIV:~/Projects/moq-bench"
 if [[ -n $PULL ]]; then
-$SSH ubuntu@"$RELAY" "[ -f ~/.ssh/xfer ] || ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/xfer"
-PUB=$($SSH ubuntu@"$RELAY" 'cat ~/.ssh/xfer.pub')
-$SSH ubuntu@"$RELAY" "grep -qxF '$PUB' ~/.ssh/authorized_keys 2>/dev/null || echo '$PUB' >> ~/.ssh/authorized_keys"
-$SSH ubuntu@"$RELAY" 'cat ~/.ssh/xfer' > /tmp/.oci_xfer.key && chmod 600 /tmp/.oci_xfer.key
+$SSH "$RUSER@$RELAY" "[ -f ~/.ssh/xfer ] || ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/xfer"
+PUB=$($SSH "$RUSER@$RELAY" 'cat ~/.ssh/xfer.pub')
+$SSH "$RUSER@$RELAY" "grep -qxF '$PUB' ~/.ssh/authorized_keys 2>/dev/null || echo '$PUB' >> ~/.ssh/authorized_keys"
+$SSH "$RUSER@$RELAY" 'cat ~/.ssh/xfer' > /tmp/.oci_xfer.key && chmod 600 /tmp/.oci_xfer.key
 for C in "${LOADHOSTS[@]}"; do
-  scp -q -i "$KEY" /tmp/.oci_xfer.key ubuntu@"$C":~/.ssh/xfer
-  $SSH ubuntu@"$C" "chmod 600 ~/.ssh/xfer; mkdir -p ~/Projects
+  scp -q -i "$KEY" /tmp/.oci_xfer.key "$RUSER@$C":~/.ssh/xfer
+  $SSH "$RUSER@$C" "chmod 600 ~/.ssh/xfer; mkdir -p ~/Projects
     rsync -a -e 'ssh -i ~/.ssh/xfer -o StrictHostKeyChecking=accept-new' $PULL ~/Projects/
     echo \"  \$(hostname): \$(ls ~/Projects | tr '\\n' ' ')\"" &
 done; wait
@@ -250,7 +266,7 @@ fi
 
 # 6. The relays under test. One deployed from a binary built elsewhere takes
 #    the binary as an argument: ./bin/relay-deploy.sh <relay> <binary>.
-for R in $RELAYS; do
+for R in $RELAY_LIST; do
   [[ $R == none ]] || ./bin/relay-deploy.sh "$R"
 done
 

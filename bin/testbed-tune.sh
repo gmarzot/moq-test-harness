@@ -92,17 +92,22 @@ rps_mask() {
 }
 
 if [[ $MODE == apply || $MODE == mtu ]]; then
-  # Now, and at every later DHCP renewal and boot: networkd would otherwise
-  # re-apply the 9000 the lease offers. The drop-in sits beside whichever
-  # .network file networkd uses for this interface.
+  # Now, and at every later DHCP renewal and boot, which re-apply the lease's 9000:
+  # a networkd drop-in (Ubuntu), or a NetworkManager dispatcher hook (Oracle Linux,
+  # whose boot connection is regenerated in /run, so a connection MTU is lost).
   [[ $(cat /sys/class/net/"$IF"/mtu) == "$MTU" ]] || sudo ip link set dev "$IF" mtu "$MTU"
   NETFILE=$(networkctl status "$IF" 2>/dev/null | sed -n 's/.*Network File: *//p' | head -1)
+  NMCON=$(nmcli -g GENERAL.CONNECTION device show "$IF" 2>/dev/null)
   if [[ -n $NETFILE ]]; then
     sudo mkdir -p "/etc/systemd/network/$(basename "$NETFILE").d"
     printf '[Link]\nMTUBytes=%s\n\n[DHCPv4]\nUseMTU=false\n' "$MTU" |
       sudo tee "/etc/systemd/network/$(basename "$NETFILE").d/50-mtu.conf" >/dev/null
+  elif [[ -n $NMCON ]]; then
+    printf '#!/bin/sh\n[ "$1" = "%s" ] || exit 0\ncase "$2" in up|dhcp4-change) ip link set dev "$1" mtu %s ;; esac\n' \
+      "$IF" "$MTU" | sudo tee /etc/NetworkManager/dispatcher.d/50-moqbench-mtu >/dev/null
+    sudo chmod 755 /etc/NetworkManager/dispatcher.d/50-moqbench-mtu
   else
-    echo "$(hostname): no networkd file for $IF; MTU set until the next DHCP renewal or boot" >&2
+    echo "$(hostname): neither networkd nor NetworkManager manages $IF; MTU set until the next DHCP renewal or boot" >&2
   fi
 fi
 
