@@ -2,8 +2,9 @@
 
 Every lane reads the paced source from the src multicast group and delivers TS (or, for the LOC
 fallback, H.264) to the dst output groups, where the common taps and the analyser read it. SRT and
-RIST are one hop; MoQT lanes cross the emulated WAN between publisher and relay (first-mile) or
-between relay and subscriber (last-mile), and play their TS out on its PCR at fixed buffers.
+RIST are one hop; MoQT lanes cross the emulated WAN between publisher and relay (first-mile),
+between relay and subscriber (last-mile), or, with relay = "none", from the publisher straight to a
+listening subscriber, and play their TS out on its PCR at fixed buffers.
 """
 from dataclasses import dataclass, field
 import itertools
@@ -16,6 +17,13 @@ GROUP_IN = f'{sources.GROUP_IN}:{sources.PORT_IN}'
 OUT = topology.GROUP_OUT
 SRT_PORT, RIST_PORT, MOQT_PORT, ADMIN_PORT, INGEST_PORT, LOCAL_TS = 9000, 8193, 4433, 4500, 23106, 6010
 NAMESPACE = 'test/spts'
+REPAIR_HISTORY_S = 30    # seconds of the stream a repairing publisher keeps for FETCH
+SRT_PASSPHRASE = 'moqbench-contribution'
+# SRT encryption per variant: URI options added on both ends.
+SRT_CRYPTO = {'none': '', 'aes-ctr': f'&passphrase={SRT_PASSPHRASE}&pbkeylen=16',
+              'aes-gcm': f'&passphrase={SRT_PASSPHRASE}&pbkeylen=16&cryptomode=2'}
+# SRT FEC per variant (SRT's built-in packet filter), with ARQ for what it cannot repair.
+SRT_FEC = {'none': '', 'fec-10x5': '&packetfilter=fec,cols:10,rows:5,layout:staircase,arq:onreq'}
 PY = 'python3 /contrib/bin'
 
 
@@ -29,6 +37,7 @@ class Proc:
     env: dict = field(default_factory=dict)
     entrypoint: bool = True
     settle_s: float = 0.0
+    root: bool = False
 
 
 @dataclass
@@ -117,8 +126,8 @@ class Lane:
     def procs(self, ctx):
         raise NotImplementedError
 
-    def pending(self, features):
-        """Why the lane cannot run with these probed features, or None."""
+    def pending(self, features, variant=None):
+        """Why the lane cannot run this variant with these probed features, or None."""
         return None
 
     def label(self, variant):
@@ -127,20 +136,30 @@ class Lane:
 
 class Srt(Lane):
     name = 'srt'
+    needs = {'srt_aead': ('tools', 'cat /etc/contrib-tools-versions.txt', 'srt-aead: on')}
 
     def variants(self, test, profile):
-        return [dict(D=d) for d in test.budgets(profile.rtt_ms)]
+        return [dict(D=d, **({} if c == 'none' else {'crypto': c}), **({} if f == 'none' else {'fec': f}))
+                for d, c, f in itertools.product(test.budgets(profile.rtt_ms), test.srt_crypto, test.srt_fec)]
+
+    def pending(self, features, variant=None):
+        if (variant or {}).get('crypto') == 'aes-gcm' and not features.get('srt_aead'):
+            return 'the tools image has no SRT AES-GCM (rebuild contrib-tools)'
+        return None
 
     def procs(self, ctx):
         d, t = ctx.variant['D'], ctx.tier
         fc, buf = srt_buffers(d, ctx.rtt_ms, t.mux_bps)
         pps = int(t.pps)
+        fec = SRT_FEC[ctx.variant.get('fec', 'none')]
+        crypto = SRT_CRYPTO[ctx.variant.get('crypto', 'none')] + fec
+        ohead = 100 if fec else 50
         rx = (f'srt-live-transmit -chunk:1316 -s:{pps} -pf:json -statsout:/out/srt-rcv.json '
-              f'"srt://:{SRT_PORT}?mode=listener&latency={d}&lossmaxttl=32&fc={fc}&rcvbuf={buf}" '
+              f'"srt://:{SRT_PORT}?mode=listener&latency={d}&lossmaxttl=32&fc={fc}&rcvbuf={buf}{crypto}" '
               f'"udp://{OUT}:{topology.PORTS_OUT["out"]}?ttl=1"')
         tx = (f'srt-live-transmit -chunk:1316 -s:{pps} -pf:json -statsout:/out/srt-snd.json "udp://{GROUP_IN}" '
               f'"srt://{ctx.paths.dst_ip()}:{SRT_PORT}?mode=caller&latency={d}&maxbw=0&inputbw={t.mux_bps // 8}'
-              f'&oheadbw=50&lossmaxttl=32&fc={fc}&sndbuf={buf}&rcvbuf={buf}"')
+              f'&oheadbw={ohead}&lossmaxttl=32&fc={fc}&sndbuf={buf}&rcvbuf={buf}{crypto}"')
         return [Proc('srt-rcv', 'dst', 'tools', rx, 'receiver', settle_s=1),
                 Proc('srt-snd', 'src', 'tools', tx, 'sender', settle_s=2)]
 
@@ -173,9 +192,7 @@ def moqx_env(cc):
 
 def aiomoqt_relay_proc(ns, cc=None):
     """aiomoqt-relay on a self-signed certificate; the clients dial it insecure."""
-    cert = ('openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=relay -keyout /tmp/priv.key '
-            '-out /tmp/cert.pem 2>/dev/null && ')
-    cmd = (f'{cert}python -m aiomoqt.tools.moq_interop_relay --quic --port {MOQT_PORT} '
+    cmd = (f'{self_signed_tls()}python -m aiomoqt.tools.moq_interop_relay --quic --port {MOQT_PORT} '
            '--cert /tmp/cert.pem --key /tmp/priv.key')
     return Proc('relay', ns, 'aiomoqt', f'{cmd} --cc-algo {cc}' if cc else cmd, 'relay',
                 env=dict(AIOPQUIC_GSO='0'), settle_s=3)
@@ -186,8 +203,42 @@ def relay_variant(test):
     return {} if test.relay == 'moqx' else {'relay': test.relay}
 
 
+def relay_cc_variant(cc):
+    """The relay controller as a variant key; none without a relay."""
+    return {} if cc is None else {'relay_cc': cc}
+
+
+def per_budget(key, values, test, profile):
+    """Variant keys for a per-budget option: none, or each budget D ("budget") or D/2 ("half")."""
+    out = []
+    for v in values:
+        if v == 'none':
+            out.append({})
+        else:
+            out += [{key: b if v == 'budget' else b // 2} for b in test.budgets(profile.rtt_ms)]
+    return out
+
+
+def deadline_variants(test, profile):
+    """Publisher delivery timeouts as variant keys."""
+    return per_budget('deadline', test.pub_deadline, test, profile)
+
+
+def repair_variants(test, profile):
+    """sub_media FETCH repair budgets as variant keys."""
+    return per_budget('repair', test.sub_repair, test, profile)
+
+
+def self_signed_tls():
+    """Shell that writes a self-signed certificate to /tmp/cert.pem and /tmp/priv.key, ahead of a
+    listener's command."""
+    return ('openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=relay -keyout /tmp/priv.key '
+            '-out /tmp/cert.pem 2>/dev/null && ')
+
+
 class Moqt(Lane):
     relay = True
+    direct = False
 
     def taps(self, ctx):
         return outputs(ctx.playout_ms)
@@ -203,12 +254,18 @@ class Moqt(Lane):
 
     def relay_proc(self, ctx):
         ns = self.relay_ns(ctx)
+        if ctx.relay == 'none':
+            return None
         if ctx.relay == 'aiomoqt':
             return aiomoqt_relay_proc(ns, ctx.variant.get('relay_cc', 'bbr'))
         return Proc('relay', ns, 'moqx', '', 'relay', env=moqx_env(ctx.variant.get('relay_cc', 'bbr2')),
                     entrypoint=False, settle_s=3)
 
     def urls(self, ctx):
+        """(the URL the publisher dials, the subscriber's URL or listener flags); with no relay the
+        subscriber listens in dst and the publisher dials it across the WAN, as SRT's caller does."""
+        if ctx.relay == 'none':
+            return f'moqt://{ctx.paths.dst_ip()}:{MOQT_PORT}/', f'-Q -p {MOQT_PORT} --cert /tmp/cert.pem --key /tmp/priv.key'
         _, pub, sub = ctx.paths.relay_addresses(ctx.placement)
         return f'moqt://{pub}:{MOQT_PORT}/moq-relay', f'moqt://{sub}:{MOQT_PORT}/moq-relay'
 
@@ -259,12 +316,15 @@ class AiomoqtLoc(Moqt):
     name = 'moqt-aiomoqt-loc'
     codec = 'h264'
     needs = {'ts_udp': ('aiomoqt', f'{PUB_MEDIA} -h', 'udp://'),
-             'frame_log': ('aiomoqt', f'{SUB_MEDIA} -h', '--frame-log')}
+             'frame_log': ('aiomoqt', f'{SUB_MEDIA} -h', '--frame-log'),
+             'delivery_timeout': ('aiomoqt', f'{PUB_MEDIA} -h', '--delivery-timeout')}
     namespace = 'test/loc'
     pub_extra = ''
+    direct = True
 
     def variants(self, test, profile):
-        return [dict(relay_variant(test), pub_cc=p, relay_cc=r) for p, r in itertools.product(test.pub_cc, test.relay_cc)]
+        return [dict(relay_variant(test), pub_cc=p, **relay_cc_variant(r), **dl)
+                for p, r, dl in itertools.product(test.pub_cc, test.relay_cc, deadline_variants(test, profile))]
 
     def in_tap_hash(self, ctx):
         return 'vcl' if self.fallback(ctx) else 'loc'
@@ -278,14 +338,34 @@ class AiomoqtLoc(Moqt):
     def taps(self, ctx):
         return {}
 
+    def pending(self, features, variant=None):
+        if (variant or {}).get('deadline') and not features.get('delivery_timeout'):
+            return 'aiomoqt lacks pub_media --delivery-timeout'
+        return None
+
     def pub_cmd(self, ctx, url):
         src = f'--ts udp://@{GROUP_IN}' if ctx.features.get('ts_udp') else '--ts -'
-        cmd = (f'{PUB_MEDIA} {url} -k --draft 18 -N {self.namespace} {src}{self.pub_extra} '
-               f'--cc-algo {ctx.variant["pub_cc"]} --keepalive 10 -t 0 --stats-json')
+        mode = ' --pub-ns' if ctx.relay == 'none' else ''
+        cmd = (f'{PUB_MEDIA} {url} -k{mode} --draft 18 -N {self.namespace} {src}{self.pub_extra} '
+               f'--cc-algo {ctx.variant["pub_cc"]} --keepalive 10 --reconnect -t 0 --stats-json')
+        if ctx.variant.get('deadline'):
+            cmd += f' --delivery-timeout {ctx.variant["deadline"]}'
         return cmd if ctx.features.get('ts_udp') else f'{PY}/udp2pipe.py {GROUP_IN} | {cmd}'
 
-    def sub_cmd(self, url):
-        return f'{SUB_MEDIA} {url} -k --draft 18 -N {self.namespace} -t 0'
+    def sub_cmd(self, url, ctx=None):
+        """sub_media dialing `url`, or listening when `url` holds listener flags (relay = "none")."""
+        insecure = '' if ctx is not None and ctx.relay == 'none' else ' -k'
+        return f'{SUB_MEDIA} {url}{insecure} --draft 18 -N {self.namespace} -t 0'
+
+    def tls(self, ctx):
+        """The listener's certificate step ahead of a direct subscriber; nothing otherwise."""
+        return self_signed_tls() if ctx.relay == 'none' else ''
+
+    def sub_proc(self, ctx, cmd, env):
+        """sub_media's process; a direct subscriber listens, so it starts ahead of the publisher."""
+        if ctx.relay == 'none':
+            return Proc('aiomoqt-sub', 'dst', 'aiomoqt', cmd, 'receiver', env=env, settle_s=3)
+        return Proc('aiomoqt-sub', 'dst', 'aiomoqt', cmd, 'subscriber', env=env, settle_s=1)
 
     def procs(self, ctx):
         pub_url, sub_url = self.urls(ctx)
@@ -293,16 +373,15 @@ class AiomoqtLoc(Moqt):
         procs = [self.relay_proc(ctx), Proc('aiomoqt-pub', 'src', 'aiomoqt', self.pub_cmd(ctx, pub_url), 'sender',
                                             env=env, settle_s=2)]
         procs += self.receiver_procs(ctx, sub_url, env)
-        return procs
+        return [p for p in procs if p is not None]
 
     def receiver_procs(self, ctx, url, env):
         if self.fallback(ctx):
-            rx = again(f'{self.sub_cmd(url)} --out /tmp/media --pipe video', 'sub_media')
-            return [Proc('aiomoqt-sub', 'dst', 'aiomoqt', f'{{ {rx}; }} | {PY}/tstap.py --stdin raw --annexb --out /out',
-                         'subscriber', env=env, settle_s=1)]
-        rx = (f'{self.sub_cmd(url)} --analyze -i 5 --report /out/sub-analyze-{STAMP}.jsonl '
+            rx = again(f'{self.sub_cmd(url, ctx)} --out /tmp/media --pipe video', 'sub_media')
+            return [self.sub_proc(ctx, f'{self.tls(ctx)}{{ {rx}; }} | {PY}/tstap.py --stdin raw --annexb --out /out', env)]
+        rx = (f'{self.sub_cmd(url, ctx)} --analyze -i 5 --report /out/sub-analyze-{STAMP}.jsonl '
               f'--frame-log /out/frames-{STAMP}.jsonl')
-        return [Proc('aiomoqt-sub', 'dst', 'aiomoqt', again(rx, 'sub_media'), 'subscriber', env=env, settle_s=1)]
+        return [self.sub_proc(ctx, self.tls(ctx) + again(rx, 'sub_media'), env)]
 
 
 class AiomoqtMsfts(AiomoqtLoc):
@@ -311,18 +390,24 @@ class AiomoqtMsfts(AiomoqtLoc):
     name = 'moqt-aiomoqt-msfts'
     codec = 'ts'
     needs = {'ts_udp': AiomoqtLoc.needs['ts_udp'], 'ts_out': ('aiomoqt', f'{SUB_MEDIA} -h', '--ts-out'),
-             'msfts': ('aiomoqt', f'{PUB_MEDIA} -h', '--msfts')}
+             'msfts': ('aiomoqt', f'{PUB_MEDIA} -h', '--msfts'),
+             'delivery_timeout': AiomoqtLoc.needs['delivery_timeout'],
+             'repair': ('aiomoqt', f'{SUB_MEDIA} -h', '--repair')}
     namespace = 'test/msfts'
     pub_extra = ' --msfts --msfts-packets 7'
 
     def variants(self, test, profile):
-        return [dict(relay_variant(test), pub_cc=p, relay_cc=r, timing=t)
-                for p, r, t in itertools.product(test.pub_cc, test.relay_cc, test.pub_timing)]
+        return [dict(relay_variant(test), pub_cc=p, **relay_cc_variant(r), timing=t, **dl, **rp)
+                for p, r, t, dl, rp in itertools.product(test.pub_cc, test.relay_cc, test.pub_timing,
+                                                         deadline_variants(test, profile),
+                                                         repair_variants(test, profile))]
 
     def pub_cmd(self, ctx, url):
         cmd = super().pub_cmd(ctx, url)
         if ctx.variant.get('timing') == 'mapping':
             cmd = cmd.replace(self.pub_extra, self.pub_extra + ' --timestamp-mapping')
+        if ctx.variant.get('repair'):
+            cmd = cmd.replace(self.pub_extra, f'{self.pub_extra} --fetch-history {REPAIR_HISTORY_S * ctx.tier.mux_bps // 8}')
         return cmd
 
     def in_tap_hash(self, ctx):
@@ -334,14 +419,19 @@ class AiomoqtMsfts(AiomoqtLoc):
     def taps(self, ctx):
         return outputs(ctx.playout_ms)
 
-    def pending(self, features):
+    def pending(self, features, variant=None):
         missing = [f for f in ('ts_udp', 'msfts', 'ts_out') if not features.get(f)]
-        return f'aiomoqt lacks {", ".join(missing)} (pub_media --ts udp:// and --msfts, sub_media --ts-out)' if missing else None
+        if missing:
+            return f'aiomoqt lacks {", ".join(missing)} (pub_media --ts udp:// and --msfts, sub_media --ts-out)'
+        if (variant or {}).get('repair') and not features.get('repair'):
+            return 'aiomoqt lacks sub_media --repair'
+        return super().pending(features, variant)
 
     def receiver_procs(self, ctx, url, env):
-        rx = (f'{self.sub_cmd(url)} --ts-out udp://127.0.0.1:{LOCAL_TS} --analyze -i 5 '
+        repair = f' --repair {ctx.variant["repair"]}' if ctx.variant.get('repair') else ''
+        rx = (f'{self.sub_cmd(url, ctx)} --ts-out udp://127.0.0.1:{LOCAL_TS}{repair} --analyze -i 5 '
               f'--report /out/sub-analyze-{STAMP}.jsonl --arrival-log /out/arrival-{STAMP}.jsonl')
-        return [Proc('aiomoqt-sub', 'dst', 'aiomoqt', again(rx, 'sub_media'), 'subscriber', env=env, settle_s=1),
+        return [self.sub_proc(ctx, self.tls(ctx) + again(rx, 'sub_media'), env),
                 Proc('playout', 'dst', 'tools', playout_cmd(f'--udp 127.0.0.1:{LOCAL_TS}', ctx.playout_ms), 'receiver')]
 
 
@@ -350,6 +440,7 @@ class AiomoqtDual(AiomoqtMsfts):
     publisher sessions by Location."""
     name = 'moqt-aiomoqt-dual'
     needs = dict(AiomoqtMsfts.needs, relay=('aiomoqt', 'python -m aiomoqt.tools.moq_interop_relay -h', '--port'))
+    direct = False
 
     def cc_on_wan(self, placement):
         return {'pub_cc'}
