@@ -16,6 +16,8 @@ TX_HELPERS = ('remote/monitor/udpfan.py',)
 TAP_PORT0 = 6000      # receiver: lane i uses 127.0.0.1 ports TAP_PORT0 + 10 i ...
 GAP_MS = 200          # an output gap this long is errored
 SUB_LOG = '--log-level warning'
+# Receivers and playout run first; taps read kernel receive timestamps, so a late read costs them nothing.
+LANE_NICE, TAP_NICE, BACKGROUND_NICE = -5, 15, 10
 
 
 def path(home, p):
@@ -60,7 +62,7 @@ def rx_lane_script(mon, i, lane, home):
         return head + (
             '[ -s tls/cert.pem ] || { mkdir -p tls && openssl req -x509 -newkey rsa:2048 -nodes -days 3650 '
             '-subj /CN=moqmon -keyout tls/key.pem -out tls/cert.pem 2>/dev/null; }\n' + run +
-            f'{py} {d}/bin/tstap.py {taps} --clock real --gap-ms {GAP_MS} --out tap/$run &\n'
+            f'nice -n {TAP_NICE} {py} {d}/bin/tstap.py {taps} --clock real --gap-ms {GAP_MS} --out tap/$run &\n'
             f'{py} {d}/bin/playout.py --udp 127.0.0.1:{p0} {play} --log tap/$run/playout.jsonl &\n'
             f'( {again(sub)} | {py} {d}/bin/stamp.py data ) &\n'
             'wait -n\nexit 1\n')
@@ -72,7 +74,7 @@ def rx_lane_script(mon, i, lane, home):
               f'"srt://:{lane.port}?mode=listener&latency={lane.latency_ms}&lossmaxttl=32&fc={fc}&rcvbuf={buf}" '
               f'"udp://127.0.0.1:{p0}"')
     return head + run + (
-        f'{py} {d}/bin/tstap.py --udp out=127.0.0.1:{p0} --clock real --gap-ms {GAP_MS} --out tap/$run &\n'
+        f'nice -n {TAP_NICE} {py} {d}/bin/tstap.py --udp out=127.0.0.1:{p0} --clock real --gap-ms {GAP_MS} --out tap/$run &\n'
         f'( while :; do {listen}; sleep 1; done ) &\n'
         'wait -n\nexit 1\n')
 
@@ -105,12 +107,14 @@ def tx_scripts(mon, home):
     return out
 
 
-def unit(desc, user, workdir, script, cpus='', deps='', stop=''):
+def unit(desc, user, workdir, script, cpus='', deps='', stop='', nice=0):
     """A unit file; its moqmon-hash line covers what it runs, so install() restarts only changed units."""
     aff = f'CPUAffinity={cpus.replace(",", " ")}\n' if cpus else ''
     if stop:
         aff += f'ExecStopPost=/bin/bash -c {shlex.quote(stop)}\n'
-    h = hashlib.sha256((desc + user + workdir + script + cpus + deps + stop).encode()).hexdigest()[:16]
+    if nice:
+        aff += f'Nice={nice}\n'
+    h = hashlib.sha256((desc + user + workdir + script + cpus + deps + stop + str(nice)).encode()).hexdigest()[:16]
     return (f'# moqmon-hash {h}\n[Unit]\nDescription={desc}\nAfter=network-online.target\nWants=network-online.target\n\n'
             f'[Service]\nUser={user}\nWorkingDirectory={workdir}\nExecStart=/bin/bash {script}\n'
             f'Restart=always\nRestartSec=5\nLimitNOFILE=65536\n{aff}\n[Install]\nWantedBy=multi-user.target\n')
@@ -138,15 +142,16 @@ def receiver_files(mon, home, user):
         deps = script + ''.join(files[f'bin/{h}'] for h in uses[lane.kind])
         units[unit_name(mon, 'rx', lane.name)] = unit(f'moqbench monitor {mon.name}: {lane.name}', user,
                                                       f'{d}/lanes/{lane.name}', f'{d}/run/rx-{lane.name}.sh',
-                                                      deps=deps)
+                                                      deps=deps, nice=LANE_NICE)
     files['run/rollup.sh'] = f'#!/bin/bash\nexec {py} {d}/bin/rollup.py {d} --loop 30\n'
     files['run/web.sh'] = (f'#!/bin/bash\nexec {py} -m http.server {rx.web_port} --bind 127.0.0.1 '
                            f'--directory {d}/www\n')
     units[unit_name(mon, 'rx', 'rollup')] = unit(f'moqbench monitor {mon.name}: rollup', user, d,
                                                  f'{d}/run/rollup.sh',
-                                                 deps=files['run/rollup.sh'] + files['bin/rollup.py'] + files['monitor.json'])
+                                                 deps=files['run/rollup.sh'] + files['bin/rollup.py'] + files['monitor.json'],
+                                                 nice=BACKGROUND_NICE)
     units[unit_name(mon, 'rx', 'web')] = unit(f'moqbench monitor {mon.name}: dashboard', user, d,
-                                              f'{d}/run/web.sh', deps=files['run/web.sh'])
+                                              f'{d}/run/web.sh', deps=files['run/web.sh'], nice=BACKGROUND_NICE)
     return files, units
 
 
@@ -189,8 +194,9 @@ def remote_home(host):
     return home, user
 
 
-def install(host, d, files, units, dry=False):
-    """Copy files under d and install, enable and (re)start units."""
+def install(host, d, files, units, prefix, dry=False):
+    """Copy files under d, install, enable and (re)start units, and remove units under prefix that are no
+    longer in the set."""
     if dry:
         for name in sorted(files):
             print(f'{host}:{d}/{name}')
@@ -209,6 +215,12 @@ def install(host, d, files, units, dry=False):
     if changed:
         ssh(host, 'sudo -n systemctl restart ' + ' '.join(changed))
     print(f'{host}: restarted {", ".join(changed) or "nothing"}')
+    stale = [n for n in ssh(host, f'cd /etc/systemd/system && ls {prefix}*.service 2>/dev/null; true',
+                            check=False).split() if n not in units]
+    if stale:
+        ssh(host, f'sudo -n systemctl disable -q --now {" ".join(stale)}; cd /etc/systemd/system && '
+                  f'sudo -n rm -f {" ".join(stale)} && sudo -n systemctl daemon-reload')
+        print(f'{host}: removed {", ".join(stale)}')
 
 
 def open_ports(host, ports):

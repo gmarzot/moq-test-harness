@@ -97,7 +97,8 @@ def main(argv):
                 continue
             if role == 'receiver' and not a.dry_run:
                 deploy.open_ports(host, [x.port for x in mon.p2p()])
-            deploy.install(host, rdir, files, units, dry=a.dry_run)
+            deploy.install(host, rdir, files, units, f'moqmon-{mon.name}-{"rx" if role == "receiver" else "tx"}-',
+                           dry=a.dry_run)
             print(f'{host}: {len(units)} units running' if not a.dry_run else '')
         return 0
     if a.verb == 'stop':
