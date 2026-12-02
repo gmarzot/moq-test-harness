@@ -2,8 +2,10 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -92,8 +94,8 @@ class ScriptTest(unittest.TestCase):
     def test_relay_lane(self):
         s = deploy.rx_lane_script(self.mon, 0, self.mon.lanes[0], '/home/u')
         self.assertIn('sub_media moqt://relay.example:4433 -N a/b/c --draft 18 --analyze -i 1 --report - -t 0', s)
-        self.assertIn('| /home/u/venv/bin/python /home/u/mon/bin/stamp.py data', s)
-        self.assertIn('"type\\": \\"exit', s)
+        self.assertIn('/home/u/venv/bin/python /home/u/mon/bin/stamp.py data --watchdog 30 -- '
+                      '/home/u/venv/bin/python -m aiomoqt.tools.sub_media', s)
 
     def test_moqt_lane_ports_match(self):
         s = deploy.rx_lane_script(self.mon, 1, self.mon.lanes[1], '/home/u')
@@ -142,6 +144,45 @@ class ScriptTest(unittest.TestCase):
 
 
 T0 = 1_800_000_000  # a whole minute
+
+
+STAMP = ROOT / 'remote' / 'monitor' / 'stamp.py'
+CHILD = ("import json, sys, time\n"
+         "for i in range({n}):\n"
+         "    print(json.dumps(dict(type='interval', ts_packets={packets}, buffers={{'500': dict(late={late})}})))\n"
+         "    sys.stdout.flush()\n"
+         "    time.sleep(0.1)\n")
+
+
+class StampTest(unittest.TestCase):
+    def stamp(self, packets, late, n, watchdog):
+        with tempfile.TemporaryDirectory() as d:
+            child = CHILD.format(n=n, packets=packets, late=late)
+            t0 = time.monotonic()
+            subprocess.run([sys.executable, str(STAMP), d, '--watchdog', str(watchdog), '--',
+                            sys.executable, '-c', child], check=True, timeout=20)
+            rows = [json.loads(x) for f in sorted(Path(d).glob('*.jsonl')) for x in f.read_text().splitlines()]
+            return rows, time.monotonic() - t0
+
+    def test_clean_exit(self):
+        rows, _ = self.stamp(100, 0, 5, 1)
+        self.assertEqual([r['type'] for r in rows], ['interval'] * 5 + ['exit'])
+        self.assertEqual(rows[-1], dict(type='exit', rc=0, wall=rows[-1]['wall']))
+
+    def test_no_media(self):
+        rows, took = self.stamp(0, 0, 1000, 1)
+        self.assertEqual(rows[-1]['watchdog'], 'no media')
+        self.assertNotEqual(rows[-1]['rc'], 0)
+        self.assertLess(took, 5)
+
+    def test_late_at_every_buffer(self):
+        rows, took = self.stamp(100, 100, 1000, 1)
+        self.assertEqual(rows[-1]['watchdog'], 'late')
+        self.assertLess(took, 5)
+
+    def test_partly_late_is_healthy(self):
+        rows, _ = self.stamp(100, 99, 20, 1)
+        self.assertNotIn('watchdog', rows[-1])
 
 
 def interval(wall, packets=13300, cc=0, lost=0, late=None):

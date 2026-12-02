@@ -2,8 +2,11 @@
 import json
 from pathlib import Path
 import random
+import socket
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -78,7 +81,7 @@ def h264_au(key, n, params=False, aud=False):
     return b''.join(b'\x00\x00\x00\x01' + u for u in units)
 
 
-def stream(frames=50, codec='mpeg2v', drop=None):
+def stream(frames=50, codec='mpeg2v', drop=None, pcr_shift=0):
     """(bytes, [(pcr, pts, key)]): PAT and PMT, then one PES per frame on the video PID, the first packet
     of each carrying a PCR, at 25 frames per second."""
     vtype = 0x02 if codec == 'mpeg2v' else 0x1B
@@ -86,7 +89,7 @@ def stream(frames=50, codec='mpeg2v', drop=None):
     for n in range(frames):
         key = n % 25 == 0
         pts = 90000 + n * 3600
-        pcr = pts * 300 - 27_000_000 // 10
+        pcr = pts * 300 - 27_000_000 // 10 + pcr_shift
         es = mpeg2_picture(key, n) if codec == 'mpeg2v' else h264_au(key, n, params=key, aud=True)
         data = pes(pts, es)
         first = True
@@ -176,6 +179,40 @@ class Playout(unittest.TestCase):
         self.assertAlmostEqual(times[-1] - times[0], meta[-1][0] - meta[0][0], delta=0.05 * 27_000_000)
         due = clock.due_ns(meta[1][0], 300_000_000)
         self.assertEqual(due - clock.anchor[0], int((meta[1][0] - clock.anchor[1]) * 1000 / 27) + 300_000_000)
+
+
+    def test_discontinuity_sends_what_is_queued(self):
+        a, _ = stream(50, pcr_shift=3600 * 27_000_000)
+        b, _ = stream(50)
+        total = (len(a) + len(b)) // 188
+        rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        rx.bind(('127.0.0.1', 0))
+        rx.settimeout(0.2)
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.bind(('127.0.0.1', 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        got = 0
+        with tempfile.TemporaryDirectory() as d:
+            proc = subprocess.Popen([sys.executable, str(ROOT / 'remote' / 'contrib' / 'playout.py'),
+                                     '--udp', f'127.0.0.1:{port}', '--out', f'100:127.0.0.1:{rx.getsockname()[1]}',
+                                     '--settle-s', '0.2', '--log', f'{d}/playout.jsonl'])
+            try:
+                time.sleep(1.0)
+                tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                for data in (a, b):
+                    for i in range(0, len(data), 1316):
+                        tx.sendto(data[i:i + 1316], ('127.0.0.1', port))
+                deadline = time.monotonic() + 8
+                while got < total - (playout.CHUNK - 1) and time.monotonic() < deadline:
+                    try:
+                        got += len(rx.recv(65536)) // 188
+                    except socket.timeout:
+                        pass
+            finally:
+                proc.terminate()
+                proc.wait(5)
+        self.assertGreaterEqual(got, total - (playout.CHUNK - 1))
 
 
 def write_run(d, delays, lost=(), gap_at=None, lane='srt', taps=('out',), step=None, wall_clock=False):

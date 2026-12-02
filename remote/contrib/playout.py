@@ -7,8 +7,9 @@ Packets get a media time from the PCR (interpolated by bytes between PCRs). The 
 first PCR, and once more --settle-s after it on the newest packet, so that a join burst (a relay's cached
 group) is played out and the buffer then holds BUFFER at the live edge: a packet of media time m leaves
 at anchor + (m - m_anchor) + BUFFER, in 7-packet datagrams. After that a late packet leaves at once and
-counts as late; the clock is not re-anchored again except on a PCR discontinuity. --raw forwards every packet on arrival, 7 to a datagram. The log has one JSON line per
-second: input bytes, and per output the buffer depth, late and sent datagrams.
+counts as late; the clock is not re-anchored again except on a PCR discontinuity, which sends what is
+queued at once and settles again. --raw forwards every packet on arrival, 7 to a datagram. The log has one
+JSON line per second: input bytes, and per output the buffer depth, late and sent datagrams.
 """
 import argparse
 import collections
@@ -88,6 +89,18 @@ class Clock:
     def due_ns(self, m, buffer_ns):
         wall, pcr = self.anchor
         return wall + int(tslib.pcr_delta(pcr, int(m) % tslib.PCR_WRAP) * 1000 / 27) + buffer_ns
+
+
+def flush(outs, chunk):
+    """Send every queued datagram and a partial chunk now: they belong to a timeline that has ended."""
+    payload = b''.join(chunk)
+    for o in outs:
+        while o.queue:
+            o.sock.sendto(o.queue.popleft()[1], o.dest)
+            o.sent += 1
+        if payload:
+            o.sock.sendto(payload, o.dest)
+            o.sent += 1
 
 
 class Output:
@@ -198,7 +211,10 @@ def main(argv=None):
                 if len(raw_chunk) == CHUNK:
                     raw[0].sendto(b''.join(raw_chunk), raw[1])
                     raw_chunk.clear()
+            reanchors = clock.reanchors
             m, resolved = clock.media_time(pkt, now)
+            if clock.reanchors != reanchors:
+                ready.append(None)
             for rp, rm in resolved:
                 ready.append((rp, rm))
             if m is not None:
@@ -209,7 +225,13 @@ def main(argv=None):
         with lock:
             if settle_at is None and clock.anchor is not None:
                 settle_at = now + int(a.settle_s * 1e9)
-            for pkt, m in ready:
+            for item in ready:
+                if item is None:
+                    flush(outs, chunk)
+                    chunk, chunk_m = [], None
+                    settle_at = now + int(a.settle_s * 1e9)
+                    continue
+                pkt, m = item
                 if chunk_m is None:
                     chunk_m = m
                 chunk.append(pkt)

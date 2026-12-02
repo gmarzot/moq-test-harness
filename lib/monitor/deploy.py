@@ -16,6 +16,7 @@ TX_HELPERS = ('remote/monitor/udpfan.py',)
 TAP_PORT0 = 6000      # receiver: lane i uses 127.0.0.1 ports TAP_PORT0 + 10 i ...
 GAP_MS = 200          # an output gap this long is errored
 SUB_LOG = '--log-level warning'
+WATCHDOG_S = 30      # a relay listener this long without media in time resubscribes
 # Receivers and playout run first; taps read kernel receive timestamps, so a late read costs them nothing.
 LANE_NICE, TAP_NICE, BACKGROUND_NICE = -5, 15, 10
 
@@ -49,7 +50,7 @@ def rx_lane_script(mon, i, lane, home):
     if lane.kind == 'relay':
         sub = (f'{py} -m aiomoqt.tools.sub_media {lane.url} -N {shlex.quote(lane.namespace)} --draft {lane.draft} '
                f'--analyze -i 1 --report - -t 0 {SUB_LOG}')
-        return head + f'{again(sub)} | {py} {d}/bin/stamp.py data\n'
+        return head + f'while :; do {py} {d}/bin/stamp.py data --watchdog {WATCHDOG_S} -- {sub}; sleep 1; done\n'
     run = 'run=$(date -u +%Y%m%dT%H%M%SZ); mkdir -p tap/$run\n'
     if lane.kind == 'moqt':
         p0, outs = tap_ports(i, lane)
