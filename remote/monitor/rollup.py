@@ -11,7 +11,8 @@ DIR/events.tsv holds source events, one a line: START END LANES LABEL (epoch sec
 
 A view is one lane at one playout buffer D. A second of a view is errored when it has no data, a
 continuity error, a lost object or missing group, an output gap, a late packet or break at D, or no
-report while the lane was running. Writes DIR/www/data/{status,minutes,seconds,events}.json.
+report while the lane was running. Writes DIR/www/data/{status,minutes,seconds,events}.json; the per-second
+strip marks source seconds S.
 """
 import argparse
 import csv
@@ -370,8 +371,12 @@ class Rollup:
                     wins[wname] = availability(count(s, start, edge, srcs[lane]))
             status['views'].append(dict(view=v, lane=lane, kind=kind, D=d, first=s.first, last=s.last,
                                         windows=wins))
-            b = s.span(edge - 3600, edge)
-            seconds[v] = ''.join(letter(x) for x in b)
+            strip = [letter(x) for x in s.span(edge - 3600, edge)]
+            for a, z in srcs[lane]:
+                for i in range(max(a, edge - 3600) - (edge - 3600), min(z, edge) - (edge - 3600)):
+                    if strip[i] != '_':
+                        strip[i] = 'S'
+            seconds[v] = ''.join(strip)
             if s.first is not None:
                 start = max(s.first, edge - 7 * DAY)
                 span = s.span(start, edge)
@@ -381,7 +386,7 @@ class Rollup:
                     t0, t1 = start + m.start(), start + m.end()
                     events.append(dict(view=v, start=t0, seconds=t1 - t0,
                                        causes=[n for n, bit in CAUSES if any(x & bit for x in sub)],
-                                       source=any(a < t1 and t0 < b2 for a, b2 in srcs[lane])))
+                                       source=covered(t0, t1, srcs[lane])))
         events.sort(key=lambda e: -e['start'])
         minutes = dict(views={}, lanes={})
         t_lo = (edge - 7 * DAY) // 60
@@ -389,7 +394,11 @@ class Rollup:
             if s.first is None:
                 continue
             start = max(s.first, edge - 7 * DAY) // 60 * 60
-            mask = s.span(start, edge).translate(ERR_T)
+            mask = bytearray(s.span(start, edge).translate(ERR_T))
+            for a, z in srcs[self.view_meta[v][0]]:
+                lo, hi = max(a, start) - start, min(z, edge) - start
+                if lo < hi:
+                    mask[lo:hi] = bytes(hi - lo)
             minutes['views'][v] = dict(t=list(range(start, start + len(mask), 60)),
                                        es=[sum(mask[i:i + 60]) for i in range(0, len(mask), 60)])
         for lane, m in self.minutes.items():
@@ -408,6 +417,17 @@ class Rollup:
             with open(tmp, 'w') as f:
                 json.dump(data, f, separators=(',', ':'))
             os.replace(tmp, os.path.join(out, f'{name}.json'))
+
+
+def covered(t0, t1, windows):
+    """True when [t0, t1) lies wholly inside the union of windows."""
+    for a, b in sorted(windows):
+        if a > t0:
+            return False
+        t0 = max(t0, b)
+        if t0 >= t1:
+            return True
+    return t0 >= t1
 
 
 def letter(b):

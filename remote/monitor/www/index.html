@@ -9,13 +9,13 @@
 <style>
 :root {
   --bg: #f6f7f9; --panel: #ffffff; --ink: #1b1f24; --ink2: #4a525c; --muted: #7b848f; --line: #e1e5ea;
-  --ok: #cfe8d6; --unobs: transparent;
+  --ok: #cfe8d6; --source: #d5d9de;
   --down: #5d6670; --nodata: #8e5bd1; --cc: #d1343a; --lost: #e8743b; --gap: #d9a400; --late: #2a78d6;
   --s1: #2a78d6; --s2: #e8743b; --s3: #19a979; --s4: #945ecf; --s5: #c94c86; --s6: #13a4b4; --s7: #7c8a1e; --s8: #8a6a4b;
 }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
   --bg: #111418; --panel: #191d22; --ink: #e7eaee; --ink2: #b4bcc6; --muted: #86909b; --line: #2b3139;
-  --ok: #24452f; --down: #8b949e; --nodata: #a97ff0; --cc: #f0545a; --lost: #f08f5a; --gap: #e6bb2e; --late: #5a9cf0;
+  --ok: #24452f; --source: #3a4048; --down: #8b949e; --nodata: #a97ff0; --cc: #f0545a; --lost: #f08f5a; --gap: #e6bb2e; --late: #5a9cf0;
   --s1: #5a9cf0; --s2: #f08f5a; --s3: #3cc495; --s4: #b18ae6; --s5: #e07aa9; --s6: #3fc0cf; --s7: #a4b43a; --s8: #b58f6c;
 } }
 * { box-sizing: border-box; }
@@ -61,17 +61,17 @@ th { color: var(--ink2); font-weight: 600; }
   <section class="cards" id="cards"></section>
   <section class="panel"><h2>Last hour, second by second</h2><div class="strip" id="strip"></div><div class="legend" id="causes"></div></section>
   <section class="grid2">
-    <div class="panel"><h2>Errored seconds per minute</h2><div id="c-es"></div></div>
+    <div class="panel"><h2>Errored seconds per minute (UTC)</h2><div id="c-es"></div></div>
     <div class="panel"><h2>Received rate (Mb/s)</h2><div id="c-rate"></div></div>
     <div class="panel"><h2>Delay variation p99 (ms)</h2><div id="c-delay"></div></div>
     <div class="panel"><h2>End-to-end latency p50 (ms)</h2><div id="c-e2e"></div></div>
   </section>
-  <section class="panel"><h2>Errored stretches</h2><div id="events"></div></section>
+  <section class="panel"><h2>Errored stretches (outside source events)</h2><div id="events"></div></section>
   <section class="panel"><h2>Source events</h2><div id="sources"></div></section>
 </main>
 <script>
 const CAUSES = [['.', 'ok', '--ok'], ['D', 'down', '--down'], ['N', 'no data', '--nodata'], ['C', 'continuity', '--cc'],
-                ['L', 'lost', '--lost'], ['G', 'gap', '--gap'], ['T', 'late', '--late']];
+                ['L', 'lost', '--lost'], ['G', 'gap', '--gap'], ['T', 'late', '--late'], ['S', 'source event', '--source']];
 const RANGE = {'1h': 3600, '24h': 86400, '7d': 604800};
 const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 const $ = id => document.getElementById(id);
@@ -154,12 +154,14 @@ function chart(id, series, xs, opts = {}) {
   el.innerHTML = '';
   const width = el.clientWidth || 600;
   const axis = {stroke: css('--ink2'), grid: {stroke: css('--line'), width: 1}, ticks: {stroke: css('--line')}};
+  const fmt = uPlot.fmtDate(RANGE[$('range').value] > 86400 ? '{M}/{D} {HH}:{mm}' : '{HH}:{mm}');
+  const xaxis = {...axis, values: (u, splits) => splits.map(v => fmt(uPlot.tzDate(new Date(v * 1e3), 'Etc/UTC')))};
   charts[id] = new uPlot({
-    width, height: 220, cursor: {drag: {x: true, y: false}},
+    width, height: 220, cursor: {drag: {x: true, y: false}}, tzDate: ts => uPlot.tzDate(new Date(ts * 1e3), 'Etc/UTC'),
     series: [{value: (u, t) => t == null ? '' : utc(t)}, ...series.map(s => ({
       label: s.label, stroke: s.color, width: 2, spanGaps: false, points: {show: false},
       value: (u, y) => y == null ? '–' : (+y).toFixed(opts.digits ?? 1)}))],
-    axes: [axis, {...axis, size: 50}], scales: {x: {time: true}, y: opts.y || {}},
+    axes: [xaxis, {...axis, size: 50}], scales: {x: {time: true}, y: opts.y || {}},
   }, [xs, ...series.map(s => s.data)], el);
 }
 
@@ -191,9 +193,9 @@ function renderCharts() {
 
 function renderEvents() {
   const names = new Set(views().map(v => v.view)), lo = data.status.generated - RANGE[$('range').value];
-  const ev = data.events.filter(e => names.has(e.view) && e.start >= lo).slice(0, 100);
-  $('events').innerHTML = ev.length ? `<table><thead><tr><th>Start (UTC)</th><th>Lane</th><th>Seconds</th><th>Causes</th><th>Source</th></tr></thead><tbody>${
-    ev.map(e => `<tr><td>${utc(e.start)}</td><td><span class="swatch" style="background:${laneColor[e.view.split('@')[0]]}"></span> ${e.view.split('@')[0]}</td><td>${e.seconds}</td><td>${e.causes.join(', ')}</td><td>${e.source ? 'yes' : ''}</td></tr>`).join('')}</tbody></table>`
+  const ev = data.events.filter(e => names.has(e.view) && e.start >= lo && !e.source).slice(0, 100);
+  $('events').innerHTML = ev.length ? `<table><thead><tr><th>Start (UTC)</th><th>Lane</th><th>Seconds</th><th>Causes</th></tr></thead><tbody>${
+    ev.map(e => `<tr><td>${utc(e.start)}</td><td><span class="swatch" style="background:${laneColor[e.view.split('@')[0]]}"></span> ${e.view.split('@')[0]}</td><td>${e.seconds}</td><td>${e.causes.join(', ')}</td></tr>`).join('')}</tbody></table>`
     : '<div class="empty">No errored second in this range.</div>';
   const src = data.status.sources || [];
   $('sources').innerHTML = src.length ? `<table><thead><tr><th>Start (UTC)</th><th>End</th><th>Lanes</th><th>Label</th></tr></thead><tbody>${

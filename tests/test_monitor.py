@@ -231,6 +231,11 @@ class RollupTest(unittest.TestCase):
         moqt = self.view(out, 'moqt@500')
         self.assertEqual((moqt['errored'], moqt['causes']['late']), (1, 1))
         self.assertTrue(any(e['source'] for e in out['events'] if e['view'] == 'srt-500@500'))
+        strip = out['seconds']['views']['srt-500@500']
+        strip = strip[len(strip) - (out['seconds']['edge'] - T0):]
+        self.assertEqual((strip[5], strip[20:22], strip[40]), ('C', 'SS', 'G'))
+        es = out['minutes']['views']['srt-500@500']['es']
+        self.assertEqual(es[0], 2)                      # the source seconds are not errored
 
     def test_open_pause_runs_to_now(self):
         self.tap('srt-500', 'out', [(T0 + i, 0) for i in range(30)])
@@ -239,6 +244,11 @@ class RollupTest(unittest.TestCase):
         w = self.view(out, 'srt-500@500')
         self.assertEqual((w['observed'], w['errored']), (30, 0))
         self.assertGreater(w['source'], 60)
+
+    def test_covered(self):
+        self.assertTrue(rollup.covered(5, 10, [(0, 6), (6, 12)]))
+        self.assertFalse(rollup.covered(5, 10, [(0, 6), (7, 12)]))
+        self.assertFalse(rollup.covered(5, 10, []))
 
     def test_clean_run_bounds_nines(self):
         self.rows('relay-a', [interval(T0 + i + 1.002) for i in range(3000)])
