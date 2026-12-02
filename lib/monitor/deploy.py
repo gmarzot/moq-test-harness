@@ -111,7 +111,7 @@ def unit(desc, user, workdir, script, cpus='', deps='', stop='', nice=0):
     """A unit file; its moqmon-hash line covers what it runs, so install() restarts only changed units."""
     aff = f'CPUAffinity={cpus.replace(",", " ")}\n' if cpus else ''
     if stop:
-        aff += f'ExecStopPost=/bin/bash -c {shlex.quote(stop)}\n'
+        aff += f'ExecStopPost=/bin/bash -c {shlex.quote(stop)}\nSuccessExitStatus=137 143\n'
     if nice:
         aff += f'Nice={nice}\n'
     h = hashlib.sha256((desc + user + workdir + script + cpus + deps + stop + str(nice)).encode()).hexdigest()[:16]
