@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Delivery monitor</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/uplot@1.6.30/dist/uPlot.min.css">
+<script src="https://cdn.jsdelivr.net/npm/uplot@1.6.30/dist/uPlot.iife.min.js"></script>
+<style>
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --ink: #1b1f24; --ink2: #4a525c; --muted: #7b848f; --line: #e1e5ea;
+  --ok: #cfe8d6; --unobs: transparent;
+  --down: #5d6670; --nodata: #8e5bd1; --cc: #d1343a; --lost: #e8743b; --gap: #d9a400; --late: #2a78d6;
+  --s1: #2a78d6; --s2: #e8743b; --s3: #19a979; --s4: #945ecf; --s5: #c94c86; --s6: #13a4b4; --s7: #7c8a1e; --s8: #8a6a4b;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #111418; --panel: #191d22; --ink: #e7eaee; --ink2: #b4bcc6; --muted: #86909b; --line: #2b3139;
+  --ok: #24452f; --down: #8b949e; --nodata: #a97ff0; --cc: #f0545a; --lost: #f08f5a; --gap: #e6bb2e; --late: #5a9cf0;
+  --s1: #5a9cf0; --s2: #f08f5a; --s3: #3cc495; --s4: #b18ae6; --s5: #e07aa9; --s6: #3fc0cf; --s7: #a4b43a; --s8: #b58f6c;
+} }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.4 system-ui, -apple-system, Segoe UI, sans-serif; }
+header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; padding: 14px 16px; }
+h1 { font-size: 18px; margin: 0; }
+.sub { color: var(--muted); font-size: 12px; }
+.controls { display: flex; gap: 8px; flex-wrap: wrap; }
+select, button { background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; font: inherit; }
+main { padding: 0 16px 24px; display: grid; gap: 16px; }
+.cards { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); }
+.card, .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+.card .top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.card .name { font-weight: 600; display: flex; align-items: center; gap: 6px; }
+.swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+.kind { font-size: 11px; color: var(--ink2); border: 1px solid var(--line); border-radius: 10px; padding: 1px 7px; }
+.big { font-size: 26px; font-weight: 650; margin: 6px 0 0; font-variant-numeric: tabular-nums; }
+.nines { color: var(--ink2); font-size: 13px; }
+.rows { margin-top: 8px; display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; font-size: 12px; color: var(--ink2); font-variant-numeric: tabular-nums; }
+.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+.panel h2 { font-size: 14px; margin: 0 0 8px; }
+.strip { display: grid; grid-template-columns: 160px 1fr; gap: 4px 10px; align-items: center; font-size: 12px; }
+.strip canvas { width: 100%; height: 14px; display: block; border-radius: 3px; background: var(--bg); }
+.legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 12px; color: var(--ink2); margin-top: 8px; }
+.grid2 { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); }
+table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--line); }
+th { color: var(--ink2); font-weight: 600; }
+.empty { color: var(--muted); font-size: 13px; }
+.u-legend { font-size: 12px; color: var(--ink2); }
+@media (max-width: 520px) { .grid2 { grid-template-columns: 1fr; } .strip { grid-template-columns: 100px 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <div><h1 id="title">Delivery monitor</h1><div class="sub" id="gen">loading…</div></div>
+  <div class="controls">
+    <label>Buffer D <select id="buf"></select></label>
+    <label>Range <select id="range"><option value="1h">1 hour</option><option value="24h" selected>24 hours</option><option value="7d">7 days</option></select></label>
+  </div>
+</header>
+<main>
+  <section class="cards" id="cards"></section>
+  <section class="panel"><h2>Last hour, second by second</h2><div class="strip" id="strip"></div><div class="legend" id="causes"></div></section>
+  <section class="grid2">
+    <div class="panel"><h2>Errored seconds per minute</h2><div id="c-es"></div></div>
+    <div class="panel"><h2>Received rate (Mb/s)</h2><div id="c-rate"></div></div>
+    <div class="panel"><h2>Delay variation p99 (ms)</h2><div id="c-delay"></div></div>
+    <div class="panel"><h2>End-to-end latency p50 (ms)</h2><div id="c-e2e"></div></div>
+  </section>
+  <section class="panel"><h2>Errored stretches</h2><div id="events"></div></section>
+  <section class="panel"><h2>Source events</h2><div id="sources"></div></section>
+</main>
+<script>
+const CAUSES = [['.', 'ok', '--ok'], ['D', 'down', '--down'], ['N', 'no data', '--nodata'], ['C', 'continuity', '--cc'],
+                ['L', 'lost', '--lost'], ['G', 'gap', '--gap'], ['T', 'late', '--late']];
+const RANGE = {'1h': 3600, '24h': 86400, '7d': 604800};
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const $ = id => document.getElementById(id);
+let data = {}, charts = {}, laneColor = {};
+const store = {get(k, d) { try { return localStorage.getItem(k) || d; } catch (e) { return d; } },
+               set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }};
+
+function fmtPct(a) {
+  if (a == null) return '–';
+  if (a === 1) return '100 %';
+  const digits = Math.min(6, Math.max(2, Math.ceil(-Math.log10(1 - a)) + 1));
+  return (a * 100).toFixed(digits) + ' %';
+}
+function fmtDur(s) {
+  if (s < 120) return s + ' s';
+  if (s < 7200) return (s / 60).toFixed(1) + ' min';
+  if (s < 172800) return (s / 3600).toFixed(1) + ' h';
+  return (s / 86400).toFixed(2) + ' d';
+}
+const utc = t => new Date(t * 1000).toISOString().replace('T', ' ').slice(0, 19);
+
+function colors() {
+  const lanes = [...new Set((data.status.views || []).map(v => v.lane))];
+  lanes.forEach((l, i) => laneColor[l] = css('--s' + (i % 8 + 1)));
+}
+
+function views() {
+  const d = +$('buf').value;
+  return data.status.views.filter(v => v.D === d);
+}
+
+function renderCards() {
+  const w = $('range').value, now = data.status.generated;
+  $('cards').innerHTML = '';
+  for (const v of views()) {
+    const win = v.windows[w] || {}, all = v.windows.all || {};
+    const live = v.last && now - v.last < 20;
+    const nines = win.errored ? `${win.nines} nines` :
+      (win.observed ? `no errored second in ${fmtDur(win.observed)}${win.nines95 != null ? ` · ≥ ${win.nines95} nines (95 %)` : ''}` : 'no data yet');
+    const causes = Object.entries(win.causes || {}).filter(([, n]) => n).map(([k, n]) => `${k} ${n}`).join(' · ') || '–';
+    const el = document.createElement('div');
+    el.className = 'card';
+    el.innerHTML = `<div class="top"><span class="name"><span class="swatch" style="background:${laneColor[v.lane]}"></span>${v.lane}</span>
+      <span class="kind">${v.kind} · D ${v.D} ms</span></div>
+      <div class="big">${fmtPct(win.availability)}</div><div class="nines">${nines}</div>
+      <div class="rows"><span>errored</span><span>${win.errored ?? 0} s of ${fmtDur(win.observed || 0)}${win.source ? ` · source ${win.source} s` : ''}</span>
+      <span>causes</span><span>${causes}</span>
+      <span>since start</span><span>${fmtPct(all.availability)} · ${all.errored ?? 0} s in ${fmtDur(all.observed || 0)}</span>
+      <span>receiving</span><span><span class="dot" style="background:${live ? css('--s3') : css('--cc')}"></span> ${v.last ? utc(v.last) + ' UTC' : '–'}</span></div>`;
+    $('cards').appendChild(el);
+  }
+  if (!views().length) $('cards').innerHTML = '<div class="empty">No lane is scored at this buffer.</div>';
+}
+
+function renderStrip() {
+  const col = Object.fromEntries(CAUSES.map(([c, , v]) => [c, css(v)]));
+  $('strip').innerHTML = '';
+  for (const v of views()) {
+    const s = data.seconds.views[v.view] || '';
+    const label = document.createElement('div');
+    label.textContent = v.lane;
+    const cv = document.createElement('canvas');
+    cv.width = 3600; cv.height = 1;
+    const ctx = cv.getContext('2d');
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === '_') continue;
+      ctx.fillStyle = col[s[i]] || col['.'];
+      ctx.fillRect(i, 0, 1, 1);
+    }
+    cv.title = `${v.view}: last hour to ${utc(data.seconds.edge)} UTC`;
+    $('strip').append(label, cv);
+  }
+  $('causes').innerHTML = CAUSES.map(([, n, v]) => `<span><span class="swatch" style="background:${css(v)}"></span> ${n}</span>`).join('');
+}
+
+function chart(id, series, xs, opts = {}) {
+  const el = $(id);
+  if (charts[id]) { charts[id].destroy(); delete charts[id]; }
+  if (!series.length || !xs.length) { el.innerHTML = '<div class="empty">No data in this range.</div>'; return; }
+  el.innerHTML = '';
+  const width = el.clientWidth || 600;
+  const axis = {stroke: css('--ink2'), grid: {stroke: css('--line'), width: 1}, ticks: {stroke: css('--line')}};
+  charts[id] = new uPlot({
+    width, height: 220, cursor: {drag: {x: true, y: false}},
+    series: [{value: (u, t) => t == null ? '' : utc(t)}, ...series.map(s => ({
+      label: s.label, stroke: s.color, width: 2, spanGaps: false, points: {show: false},
+      value: (u, y) => y == null ? '–' : (+y).toFixed(opts.digits ?? 1)}))],
+    axes: [axis, {...axis, size: 50}], scales: {x: {time: true}, y: opts.y || {}},
+  }, [xs, ...series.map(s => s.data)], el);
+}
+
+function align(t0, xsAll, src) {
+  const m = new Map(src.t.map((t, i) => [t, i]));
+  return k => xsAll.map(t => { const i = m.get(t); return i == null ? null : k(i); });
+}
+
+function renderCharts() {
+  const w = RANGE[$('range').value], lo = data.status.generated - w;
+  const vs = views();
+  const xsSet = new Set();
+  for (const v of vs) (data.minutes.views[v.view]?.t || []).forEach(t => t >= lo && xsSet.add(t));
+  let xs = [...xsSet].sort((a, b) => a - b);
+  chart('c-es', vs.filter(v => data.minutes.views[v.view]).map(v => {
+    const src = data.minutes.views[v.view];
+    return {label: v.lane, color: laneColor[v.lane], data: align(lo, xs, src)(i => src.es[i])};
+  }), xs, {digits: 0, y: {range: (u, mn, mx) => [0, Math.max(1, mx)]}});
+  const lanes = [...new Set(vs.map(v => v.lane))];
+  const lx = new Set();
+  for (const l of lanes) (data.minutes.lanes[l]?.t || []).forEach(t => t >= lo && lx.add(t));
+  xs = [...lx].sort((a, b) => a - b);
+  const laneSeries = key => lanes.filter(l => data.minutes.lanes[l] && data.minutes.lanes[l][key].some(x => x != null && x !== 0))
+    .map(l => { const src = data.minutes.lanes[l]; return {label: l, color: laneColor[l], data: align(lo, xs, src)(i => src[key][i])}; });
+  chart('c-rate', laneSeries('mbps'), xs, {digits: 2});
+  chart('c-delay', laneSeries('d99'), xs, {digits: 1});
+  chart('c-e2e', laneSeries('e2e'), xs, {digits: 1});
+}
+
+function renderEvents() {
+  const names = new Set(views().map(v => v.view)), lo = data.status.generated - RANGE[$('range').value];
+  const ev = data.events.filter(e => names.has(e.view) && e.start >= lo).slice(0, 100);
+  $('events').innerHTML = ev.length ? `<table><thead><tr><th>Start (UTC)</th><th>Lane</th><th>Seconds</th><th>Causes</th><th>Source</th></tr></thead><tbody>${
+    ev.map(e => `<tr><td>${utc(e.start)}</td><td><span class="swatch" style="background:${laneColor[e.view.split('@')[0]]}"></span> ${e.view.split('@')[0]}</td><td>${e.seconds}</td><td>${e.causes.join(', ')}</td><td>${e.source ? 'yes' : ''}</td></tr>`).join('')}</tbody></table>`
+    : '<div class="empty">No errored second in this range.</div>';
+  const src = data.status.sources || [];
+  $('sources').innerHTML = src.length ? `<table><thead><tr><th>Start (UTC)</th><th>End</th><th>Lanes</th><th>Label</th></tr></thead><tbody>${
+    src.slice().reverse().map(s => `<tr><td>${utc(s.start)}</td><td>${utc(s.end)}</td><td>${s.lanes.join(', ')}</td><td>${s.label}</td></tr>`).join('')}</tbody></table>`
+    : '<div class="empty">None recorded. Their seconds are left out of availability.</div>';
+}
+
+function render() {
+  if (!data.status) return;
+  $('title').textContent = `Delivery monitor · ${data.status.monitor || ''}`;
+  const age = Math.round(Date.now() / 1000 - data.status.generated);
+  $('gen').textContent = `scored to ${utc(data.seconds.edge)} UTC · updated ${age} s ago`;
+  renderCards(); renderStrip(); renderCharts(); renderEvents();
+}
+
+async function load() {
+  try {
+    const get = n => fetch(`data/${n}.json?t=${Date.now()}`).then(r => r.json());
+    const [status, seconds, minutes, events] = await Promise.all(['status', 'seconds', 'minutes', 'events'].map(get));
+    data = {status, seconds, minutes, events};
+    const sel = $('buf'), cur = sel.value || store.get('buf', '500');
+    sel.innerHTML = status.buffers.map(b => `<option value="${b}">${b} ms</option>`).join('');
+    sel.value = status.buffers.includes(+cur) ? cur : String(status.buffers[0]);
+    colors();
+    render();
+  } catch (e) {
+    $('gen').textContent = 'waiting for the first rollup…';
+  }
+}
+$('buf').addEventListener('change', () => { store.set('buf', $('buf').value); render(); });
+$('range').addEventListener('change', () => { store.set('range', $('range').value); render(); });
+$('range').value = store.get('range', '24h');
+window.addEventListener('resize', () => renderCharts());
+load();
+setInterval(load, 30000);
+</script>
+</body>
+</html>

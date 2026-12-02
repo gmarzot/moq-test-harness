@@ -1,0 +1,148 @@
+"""A monitor's spec: the receiver host, the sender for point-to-point lanes, and the lanes.
+
+monitors/<name>.local.toml (or any path):
+
+  name = "artemis"                       # default: the file's stem
+  [receiver]
+  ssh = "user@host"                      # address = what senders dial (default: the ssh host)
+  dir = "moqmon"                         # remote paths are relative to the remote home unless absolute
+  python = "moqmon/venv/bin/python"      # a Python with aiomoqt
+  srt = "moqmon/srt/bin/srt-live-transmit"
+  web_port = 8088                        # the dashboard, on 127.0.0.1
+  [sender]                               # needed by moqt and srt lanes
+  ssh = "host"
+  dir = "p2p"
+  python = "p2p/venv/bin/python"
+  srt = "p2p/srt/bin/srt-live-transmit"
+  cpus = "6-7"                           # optional CPU affinity for every sender process
+  source = "..."                         # a command writing the TS to udp 127.0.0.1:{port}
+  source_stop = "docker rm -f src"       # optional: run after the source unit stops (a container outlives it)
+  source_port = 5000
+  mux_bps = 20000000
+  [[lane]]                               # kind = relay: sub_media through a relay
+  name = "relay-a"; kind = "relay"; url = "moqt://relay:4433"; namespace = "a/b"; draft = 18
+  [[lane]]                               # kind = moqt: pub_media dials sub_media on the receiver
+  name = "moqt"; kind = "moqt"; port = 4440; buffers = [500]; repair_ms = 0; msfts_packets = 348; cc = "bbr"
+  [[lane]]                               # kind = srt: an SRT caller to a listener on the receiver
+  name = "srt-500"; kind = "srt"; port = 4442; latency_ms = 500; rtt_ms = 60
+"""
+from dataclasses import dataclass, field
+from pathlib import Path
+import re
+import tomllib
+
+KINDS = ('relay', 'moqt', 'srt')
+RELAY_BUFFERS = (100, 200, 300, 500, 1000)   # sub_media --analyze's playout buffers
+NAME = re.compile(r'^[a-z0-9][a-z0-9-]*$')
+
+
+class SpecError(ValueError):
+    pass
+
+
+@dataclass
+class Host:
+    ssh: str
+    dir: str
+    python: str
+    srt: str = ''
+    address: str = ''
+    cpus: str = ''
+    web_port: int = 8088
+    source: str = ''
+    source_stop: str = ''
+    source_port: int = 5000
+    mux_bps: int = 20_000_000
+
+
+@dataclass
+class Lane:
+    name: str
+    kind: str
+    url: str = ''
+    namespace: str = ''
+    draft: int = 18
+    port: int = 0
+    buffers: list = field(default_factory=list)
+    repair_ms: int = 0
+    msfts_packets: int = 348
+    cc: str = 'bbr'
+    latency_ms: int = 0
+    rtt_ms: int = 0
+
+
+@dataclass
+class Monitor:
+    name: str
+    receiver: Host
+    sender: Host | None
+    lanes: list
+
+    def p2p(self):
+        return [lane for lane in self.lanes if lane.kind != 'relay']
+
+
+def host(d, role):
+    for key in ('ssh', 'dir', 'python'):
+        if not d.get(key):
+            raise SpecError(f'[{role}] needs {key}')
+    known = set(Host.__dataclass_fields__)
+    extra = set(d) - known
+    if extra:
+        raise SpecError(f'[{role}]: unknown keys {sorted(extra)}')
+    h = Host(**d)
+    if not h.address:
+        h.address = h.ssh.rpartition('@')[2]
+    return h
+
+
+def lane(d):
+    name, kind = d.get('name', ''), d.get('kind', '')
+    if not NAME.match(name):
+        raise SpecError(f'lane name {name!r}: lower case letters, digits and -')
+    if kind not in KINDS:
+        raise SpecError(f'lane {name}: kind is one of {", ".join(KINDS)}')
+    extra = set(d) - set(Lane.__dataclass_fields__)
+    if extra:
+        raise SpecError(f'lane {name}: unknown keys {sorted(extra)}')
+    ln = Lane(**d)
+    if kind == 'relay':
+        if not (ln.url and ln.namespace):
+            raise SpecError(f'lane {name}: a relay lane needs url and namespace')
+        ln.buffers = list(RELAY_BUFFERS)
+    else:
+        if not 0 < ln.port < 65536:
+            raise SpecError(f'lane {name}: needs the receiver UDP port')
+    if kind == 'moqt' and not ln.buffers:
+        raise SpecError(f'lane {name}: a moqt lane needs buffers (playout outputs in ms)')
+    if kind == 'srt':
+        if ln.latency_ms <= 0:
+            raise SpecError(f'lane {name}: an srt lane needs latency_ms')
+        ln.buffers = [ln.latency_ms]
+    return ln
+
+
+def load(path):
+    path = Path(path)
+    d = tomllib.loads(path.read_text())
+    lanes = [lane(x) for x in d.get('lane', [])]
+    if not lanes:
+        raise SpecError(f'{path}: no [[lane]]')
+    names = [x.name for x in lanes]
+    if len(set(names)) != len(names):
+        raise SpecError(f'{path}: lane names repeat')
+    ports = [x.port for x in lanes if x.port]
+    if len(set(ports)) != len(ports):
+        raise SpecError(f'{path}: lane ports repeat')
+    sender = host(d['sender'], 'sender') if 'sender' in d else None
+    p2p = [x for x in lanes if x.kind != 'relay']
+    if p2p and sender is None:
+        raise SpecError(f'{path}: moqt and srt lanes need [sender]')
+    if p2p and not sender.source:
+        raise SpecError(f'{path}: [sender] needs source')
+    if any(x.kind == 'srt' for x in lanes) and not (sender.srt and d['receiver'].get('srt')):
+        raise SpecError(f'{path}: srt lanes need srt on [receiver] and [sender]')
+    name = d.get('name') or path.name.split('.')[0]
+    if not NAME.match(name):
+        raise SpecError(f'monitor name {name!r}: lower case letters, digits and -')
+    return Monitor(name, host(d['receiver'], 'receiver'), sender, lanes)

@@ -1,0 +1,443 @@
+#!/usr/bin/env python3
+"""Score a monitor's lanes second by second and write the dashboard's data.
+
+  rollup.py DIR [--loop SECONDS]
+
+DIR/monitor.json (written by `moqbench monitor deploy`) lists the lanes. Inputs per lane:
+  relay, moqt: lanes/<lane>/data/*.jsonl[.gz]  sub_media --analyze rows (-i 1), stamped with 'wall'
+  moqt, srt:   lanes/<lane>/tap/<run>/<tap>-sec.csv and -gaps.csv; moqt also playout.jsonl
+DIR/events.tsv holds source events, one a line: START END LANES LABEL (epoch seconds or ISO 8601 UTC, END
+- while open; LANES is * or a comma list). Their seconds are left out of availability and counted as source.
+
+A view is one lane at one playout buffer D. A second of a view is errored when it has no data, a
+continuity error, a lost object or missing group, an output gap, a late packet or break at D, or no
+report while the lane was running. Writes DIR/www/data/{status,minutes,seconds,events}.json.
+"""
+import argparse
+import csv
+import datetime
+import glob
+import gzip
+import json
+import math
+import os
+import pickle
+import re
+import sys
+import time
+
+OBS, NODATA, CC, LOST, LATE, DOWN, SOURCE, GAP = 1, 2, 4, 8, 16, 32, 64, 128
+ERR = NODATA | CC | LOST | LATE | DOWN | GAP
+CAUSES = (('down', DOWN), ('no data', NODATA), ('continuity', CC), ('lost', LOST), ('gap', GAP), ('late', LATE))
+LETTER = {DOWN: 'D', NODATA: 'N', CC: 'C', LOST: 'L', GAP: 'G', LATE: 'T'}
+WINDOWS = (('1h', 3600), ('24h', 86400), ('7d', 7 * 86400), ('all', None))
+EDGE_S = 5          # seconds at the live edge not yet scored
+STALL_S = 10        # a lane silent this long is down (or without data) up to the edge
+ROW_GAP_S = 3       # a longer gap between report rows is down time
+STATE_VERSION = 1
+DAY = 86400
+
+ERR_T = bytes(1 if (b & ERR) and (b & (OBS | DOWN)) else 0 for b in range(256))
+OBS_T = bytes(1 if b & (OBS | DOWN) else 0 for b in range(256))
+BIT_T = {bit: bytes(1 if b & bit and b & (OBS | DOWN) else 0 for b in range(256)) for _, bit in CAUSES}
+
+
+class Seconds:
+    """Status bits of one view per second, kept per UTC day."""
+
+    def __init__(self):
+        self.days = {}
+        self.first = self.last = None
+
+    def mark(self, sec, bits):
+        day, i = divmod(sec, DAY)
+        a = self.days.get(day)
+        if a is None:
+            a = self.days[day] = bytearray(DAY)
+        a[i] |= bits
+        if bits & OBS:
+            self.first = sec if self.first is None else min(self.first, sec)
+            self.last = sec if self.last is None else max(self.last, sec)
+
+    def span(self, start, end):
+        """The bits of [start, end) as bytes; unobserved seconds are 0."""
+        out = bytearray()
+        sec = start
+        while sec < end:
+            day, i = divmod(sec, DAY)
+            n = min(DAY - i, end - sec)
+            a = self.days.get(day)
+            out += a[i:i + n] if a is not None else bytes(n)
+            sec += n
+        return bytes(out)
+
+
+def count(seconds, start, end, sources):
+    """{observed, errored, source, causes} of [start, end), source windows left out."""
+    b = seconds.span(start, end)
+    res = dict(observed=sum(b.translate(OBS_T)), errored=sum(b.translate(ERR_T)), source=0,
+               causes={name: sum(b.translate(BIT_T[bit])) for name, bit in CAUSES})
+    for s0, s1 in sources:
+        lo, hi = max(start, s0), min(end, s1)
+        if lo >= hi:
+            continue
+        sb = b[lo - start:hi - start]
+        obs = sum(sb.translate(OBS_T))
+        res['observed'] -= obs
+        res['source'] += obs
+        res['errored'] -= sum(sb.translate(ERR_T))
+        for name, bit in CAUSES:
+            res['causes'][name] -= sum(sb.translate(BIT_T[bit]))
+    return res
+
+
+def availability(c):
+    n, e = c['observed'], c['errored']
+    c['availability'] = None if not n else 1 - e / n
+    c['nines'] = None if not n else (None if not e else round(-math.log10(e / n), 2))
+    # With no errored second, the rule of three bounds the rate below 3/n at 95 % confidence.
+    c['nines95'] = round(-math.log10(min(1.0, 3 / n)), 2) if n and not e else None
+    return c
+
+
+class Minutes:
+    """Per-minute sums of one lane's metrics."""
+    FIELDS = ('n', 'bytes', 'cc', 'lost', 'gaps', 'late', 'd99', 'd100', 'e2e_sum', 'e2e_n', 'exits')
+
+    def __init__(self):
+        self.rows = {}
+
+    def add(self, sec, **kv):
+        r = self.rows.get(sec // 60)
+        if r is None:
+            r = self.rows[sec // 60] = dict.fromkeys(self.FIELDS, 0)
+        for k, v in kv.items():
+            if v is None:
+                continue
+            if k in ('d99', 'd100'):
+                r[k] = max(r[k], v)
+            else:
+                r[k] += v
+
+
+def parse_time(s):
+    try:
+        return float(s)
+    except ValueError:
+        return datetime.datetime.fromisoformat(s.replace('Z', '+00:00')).timestamp()
+
+
+def lines_from(path, offset):
+    """(complete new lines, new offset) of a growing file; a .gz file is read whole once."""
+    if path.endswith('.gz'):
+        if offset:
+            return [], offset
+        with gzip.open(path, 'rt') as f:
+            return f.read().splitlines(), 1
+    with open(path, 'rb') as f:
+        f.seek(offset)
+        data = f.read()
+    end = data.rfind(b'\n') + 1
+    return data[:end].decode(errors='replace').splitlines(), offset + end
+
+
+class Rollup:
+    def __init__(self, root):
+        self.root = root
+        self.spec = json.load(open(os.path.join(root, 'monitor.json')))
+        self.views = {}       # view -> Seconds
+        self.view_meta = {}   # view -> (lane, kind, D)
+        self.minutes = {}     # lane -> Minutes
+        self.offsets = {}     # file -> offset
+        self.prev = {}        # stream key -> last scored second
+        self.base = {}        # playout file -> {D: cumulative late}
+        self.exits = {}       # lane -> [(sec, rc)]
+        self.stalled = {}     # view -> last second stalls() marked
+        for lane in self.spec['lanes']:
+            for d in lane['buffers']:
+                v = f"{lane['name']}@{d}"
+                self.views[v] = Seconds()
+                self.view_meta[v] = (lane['name'], lane['kind'], d)
+            self.minutes[lane['name']] = Minutes()
+            self.exits[lane['name']] = []
+
+    # state
+    def state_path(self):
+        return os.path.join(self.root, 'state', 'rollup.pickle')
+
+    def load(self):
+        try:
+            with open(self.state_path(), 'rb') as f:
+                st = pickle.load(f)
+        except (OSError, EOFError, pickle.PickleError):
+            return
+        if st.get('version') != STATE_VERSION or st.get('views_keys') != sorted(self.views):
+            return
+        self.views, self.minutes, self.offsets = st['views'], st['minutes'], st['offsets']
+        self.prev, self.base, self.exits = st['prev'], st['base'], st['exits']
+        self.stalled = st.get('stalled', {})
+
+    def save(self):
+        os.makedirs(os.path.dirname(self.state_path()), exist_ok=True)
+        tmp = self.state_path() + '.tmp'
+        with open(tmp, 'wb') as f:
+            pickle.dump(dict(version=STATE_VERSION, views_keys=sorted(self.views), views=self.views,
+                             minutes=self.minutes, offsets=self.offsets, prev=self.prev, base=self.base,
+                             exits=self.exits, stalled=self.stalled), f)
+        os.replace(tmp, self.state_path())
+
+    # inputs
+    def mark_row(self, key, views, sec, bits):
+        """Mark sec on views (bits per view), and the seconds since the stream's last row: covered by
+        this row when the gap is short, else down."""
+        prev = self.prev.get(key)
+        if prev is not None and sec <= prev:
+            return
+        start = sec if prev is None else prev + 1
+        for s in range(start, sec):
+            for v in views:
+                self.views[v].mark(s, (bits[v] | OBS) if sec - prev <= ROW_GAP_S else DOWN)
+        for v in views:
+            self.views[v].mark(sec, bits[v] | OBS)
+        self.prev[key] = sec
+
+    def analyze_rows(self, lane):
+        name, kind = lane['name'], lane['kind']
+        views = [f'{name}@{d}' for d in lane['buffers']] if kind == 'relay' else []
+        mins = self.minutes[name]
+        for path in sorted(glob.glob(os.path.join(self.root, 'lanes', name, 'data', '*.jsonl*'))):
+            lines, self.offsets[path] = lines_from(path, self.offsets.get(path, 0))
+            for line in lines:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                wall = row.get('wall')
+                if wall is None:
+                    continue
+                sec = int(wall - 0.5)
+                if row.get('type') == 'exit':
+                    self.exits[name].append((sec, row.get('rc')))
+                    mins.add(sec, exits=1)
+                    continue
+                if row.get('type') != 'interval':
+                    continue
+                objs = row.get('objects') or {}
+                cc = row.get('cc_errors_total') or 0
+                lost = (objs.get('lost') or 0) + (objs.get('groups_missing') or 0)
+                delay = row.get('delay_ms') or {}
+                e2e = row.get('e2e_ms') or {}
+                if kind == 'relay':  # a moqt lane's rate and continuity come from its tap
+                    mins.add(sec, n=1, bytes=(row.get('ts_packets') or 0) * 188, cc=cc)
+                mins.add(sec, lost=lost, d99=delay.get('p99'), d100=delay.get('p100'),
+                         e2e_sum=e2e.get('p50') or 0, e2e_n=1 if e2e.get('p50') is not None else 0)
+                if not views:
+                    continue
+                common = (NODATA if not row.get('ts_packets') else 0) | (CC if cc else 0) | (LOST if lost else 0)
+                bufs = row.get('buffers') or {}
+                bits = {}
+                for d, v in zip(lane['buffers'], views):
+                    b = bufs.get(str(d)) or {}
+                    bits[v] = common | (LATE if b.get('late') or b.get('breaks') else 0)
+                self.mark_row(('analyze', name), views, sec, bits)
+
+    def tap_rows(self, lane):
+        name, kind = lane['name'], lane['kind']
+        mins = self.minutes[name]
+        for run in sorted(glob.glob(os.path.join(self.root, 'lanes', name, 'tap', '*'))):
+            for d in lane['buffers']:
+                tap = f'b{d}' if kind == 'moqt' else 'out'
+                v = f'{name}@{d}'
+                key = ('tap', name, d)
+                path = os.path.join(run, f'{tap}-sec.csv')
+                if os.path.exists(path):
+                    lines, self.offsets[path] = lines_from(path, self.offsets.get(path, 0))
+                    for r in csv.reader(lines):
+                        if not r or not r[0].isdigit():
+                            continue
+                        sec, _, nbytes, packets, _, cc = map(int, r[:6])
+                        bits = (CC if cc else 0) | (NODATA if not packets else 0)
+                        prev = self.prev.get(key)
+                        if prev is not None and sec > prev + 1:
+                            for s in range(prev + 1, sec):
+                                self.views[v].mark(s, OBS | NODATA)
+                        if prev is None or sec > prev:
+                            self.views[v].mark(sec, OBS | bits)
+                            self.prev[key] = sec
+                        if d == lane['buffers'][0]:
+                            mins.add(sec, n=1, bytes=nbytes, cc=cc)
+                path = os.path.join(run, f'{tap}-gaps.csv')
+                if os.path.exists(path):
+                    lines, self.offsets[path] = lines_from(path, self.offsets.get(path, 0))
+                    for r in csv.reader(lines):
+                        if not r or not r[0].isdigit():
+                            continue
+                        t0, t1 = int(r[0]) // 10**9, int(r[1]) // 10**9
+                        for s in range(t0, t1 + 1):
+                            self.views[v].mark(s, OBS | GAP)
+                        if d == lane['buffers'][0]:
+                            mins.add(t0, gaps=1)
+            path = os.path.join(run, 'playout.jsonl')
+            if kind == 'moqt' and os.path.exists(path):
+                lines, self.offsets[path] = lines_from(path, self.offsets.get(path, 0))
+                base = self.base.setdefault(path, {})
+                for line in lines:
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    sec = int(row['t'] - 0.5)
+                    for d in lane['buffers']:
+                        late = ((row.get('outs') or {}).get(str(d)) or {}).get('late', 0)
+                        if late > base.get(d, 0):
+                            self.views[f'{name}@{d}'].mark(sec, OBS | LATE)
+                            if d == lane['buffers'][0]:
+                                mins.add(sec, late=late - base.get(d, 0))
+                        base[d] = late
+
+    def stalls(self, now):
+        """A view whose newest scored second is old is down (or without data) up to the edge."""
+        edge = int(now) - EDGE_S
+        for v, s in self.views.items():
+            if s.last is None or edge - s.last <= STALL_S:
+                continue
+            bit = DOWN if self.view_meta[v][1] == 'relay' else OBS | NODATA
+            for sec in range(max(s.last, self.stalled.get(v, 0)) + 1, edge):
+                s.days.setdefault(sec // DAY, bytearray(DAY))[sec % DAY] |= bit
+            self.stalled[v] = edge - 1
+
+    def gzip_old(self):
+        today = time.strftime('%Y-%m-%d', time.gmtime())
+        for path in glob.glob(os.path.join(self.root, 'lanes', '*', 'data', '*.jsonl')):
+            if os.path.basename(path)[:10] >= today or self.offsets.get(path) != os.path.getsize(path):
+                continue
+            with open(path, 'rb') as src, gzip.open(path + '.gz', 'wb') as dst:
+                dst.write(src.read())
+            os.remove(path)
+            self.offsets.pop(path, None)
+            self.offsets[path + '.gz'] = 1
+
+    def sources(self, now):
+        """{lane: [(start, end)]} from events.tsv; an open event (END -) runs to now."""
+        out = {lane['name']: [] for lane in self.spec['lanes']}
+        labels = []
+        try:
+            lines = open(os.path.join(self.root, 'events.tsv')).read().splitlines()
+        except OSError:
+            return out, labels
+        for line in lines:
+            if not line.strip() or line.startswith('#'):
+                continue
+            parts = line.split('\t') if '\t' in line else line.split(None, 3)
+            try:
+                s0 = int(parse_time(parts[0]))
+                s1 = int(now) if parts[1].strip() == '-' else int(math.ceil(parse_time(parts[1])))
+            except (IndexError, ValueError):
+                continue
+            lanes = list(out) if len(parts) < 3 or parts[2].strip() == '*' else parts[2].split(',')
+            for lane in lanes:
+                if lane.strip() in out:
+                    out[lane.strip()].append((s0, s1))
+            labels.append(dict(start=s0, end=s1, lanes=[x.strip() for x in lanes],
+                               label=parts[3].strip() if len(parts) > 3 else ''))
+        return out, labels
+
+    def step(self, now=None):
+        for lane in self.spec['lanes']:
+            if lane['kind'] in ('relay', 'moqt'):
+                self.analyze_rows(lane)
+            if lane['kind'] in ('moqt', 'srt'):
+                self.tap_rows(lane)
+        now = time.time() if now is None else now
+        self.stalls(now)
+        self.write(now)
+
+    # outputs
+    def write(self, now):
+        out = os.path.join(self.root, 'www', 'data')
+        os.makedirs(out, exist_ok=True)
+        edge = int(now) - EDGE_S
+        srcs, labels = self.sources(now)
+        status = dict(generated=round(now, 1), monitor=self.spec.get('name'), views=[], sources=labels,
+                      buffers=sorted({d for lane in self.spec['lanes'] for d in lane['buffers']}))
+        seconds, events = {}, []
+        for v, s in self.views.items():
+            lane, kind, d = self.view_meta[v]
+            wins = {}
+            if s.first is not None:
+                for wname, length in WINDOWS:
+                    start = s.first if length is None else max(s.first, edge - length)
+                    wins[wname] = availability(count(s, start, edge, srcs[lane]))
+            status['views'].append(dict(view=v, lane=lane, kind=kind, D=d, first=s.first, last=s.last,
+                                        windows=wins))
+            b = s.span(edge - 3600, edge)
+            seconds[v] = ''.join(letter(x) for x in b)
+            if s.first is not None:
+                start = max(s.first, edge - 7 * DAY)
+                span = s.span(start, edge)
+                mask = span.translate(ERR_T)
+                for m in re.finditer(rb'\x01+', mask):
+                    sub = span[m.start():m.end()]
+                    t0, t1 = start + m.start(), start + m.end()
+                    events.append(dict(view=v, start=t0, seconds=t1 - t0,
+                                       causes=[n for n, bit in CAUSES if any(x & bit for x in sub)],
+                                       source=any(a < t1 and t0 < b2 for a, b2 in srcs[lane])))
+        events.sort(key=lambda e: -e['start'])
+        minutes = dict(views={}, lanes={})
+        t_lo = (edge - 7 * DAY) // 60
+        for v, s in self.views.items():
+            if s.first is None:
+                continue
+            start = max(s.first, edge - 7 * DAY) // 60 * 60
+            mask = s.span(start, edge).translate(ERR_T)
+            minutes['views'][v] = dict(t=list(range(start, start + len(mask), 60)),
+                                       es=[sum(mask[i:i + 60]) for i in range(0, len(mask), 60)])
+        for lane, m in self.minutes.items():
+            rows = sorted((k, r) for k, r in m.rows.items() if k >= t_lo)
+            minutes['lanes'][lane] = dict(
+                t=[k * 60 for k, _ in rows],
+                mbps=[round(r['bytes'] * 8 / max(r['n'], 1) / 1e6, 3) for _, r in rows],
+                cc=[r['cc'] for _, r in rows], lost=[r['lost'] for _, r in rows],
+                gaps=[r['gaps'] for _, r in rows], late=[r['late'] for _, r in rows],
+                d99=[r['d99'] for _, r in rows], d100=[r['d100'] for _, r in rows],
+                e2e=[round(r['e2e_sum'] / r['e2e_n'], 1) if r['e2e_n'] else None for _, r in rows],
+                exits=[r['exits'] for _, r in rows])
+        for name, data in (('status', status), ('seconds', dict(edge=edge, views=seconds)),
+                           ('minutes', minutes), ('events', events[:500])):
+            tmp = os.path.join(out, f'{name}.json.tmp')
+            with open(tmp, 'w') as f:
+                json.dump(data, f, separators=(',', ':'))
+            os.replace(tmp, os.path.join(out, f'{name}.json'))
+
+
+def letter(b):
+    if not b & (OBS | DOWN):
+        return '_'
+    for _, bit in CAUSES:
+        if b & bit:
+            return LETTER[bit]
+    return '.'
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('dir')
+    p.add_argument('--loop', type=float, default=0, metavar='SECONDS')
+    a = p.parse_args(argv)
+    r = Rollup(a.dir)
+    r.load()
+    saved = time.monotonic()
+    while True:
+        r.step()
+        if not a.loop:
+            r.save()
+            return 0
+        r.gzip_old()
+        if time.monotonic() - saved > 300:
+            r.save()
+            saved = time.monotonic()
+        time.sleep(a.loop)
+
+
+if __name__ == '__main__':
+    sys.exit(main())
