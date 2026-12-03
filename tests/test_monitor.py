@@ -129,7 +129,8 @@ class ScriptTest(unittest.TestCase):
     def test_units(self):
         files, units = deploy.sender_files(self.mon, '/srv', 'gm')
         self.assertTrue(all('CPUAffinity=6-7' in u for u in units.values()))
-        self.assertIn("ExecStopPost=/bin/bash -c 'docker rm -f s'\nSuccessExitStatus=137 143", units['moqmon-t-tx-source.service'])
+        self.assertIn("ExecStop=-/bin/bash -c 'docker rm -f s'\nExecStopPost=-/bin/bash -c 'docker rm -f s'\n"
+                      "SuccessExitStatus=137 143", units['moqmon-t-tx-source.service'])
         self.assertNotIn('ExecStopPost', units['moqmon-t-tx-fan.service'])
         files, units = deploy.receiver_files(self.mon, '/home/u', 'u')
         self.assertIn('moqmon-t-rx-relay-a.service', units)

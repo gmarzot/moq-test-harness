@@ -109,16 +109,19 @@ def tx_scripts(mon, home):
 
 
 def unit(desc, user, workdir, script, cpus='', deps='', stop='', nice=0):
-    """A unit file; its moqmon-hash line covers what it runs, so install() restarts only changed units."""
+    """A unit file; its moqmon-hash line covers the unit and what it runs, so install() restarts only
+    changed units. `stop` runs before the main process is signalled, and again after it exits."""
     aff = f'CPUAffinity={cpus.replace(",", " ")}\n' if cpus else ''
     if stop:
-        aff += f'ExecStopPost=/bin/bash -c {shlex.quote(stop)}\nSuccessExitStatus=137 143\n'
+        aff += (f'ExecStop=-/bin/bash -c {shlex.quote(stop)}\nExecStopPost=-/bin/bash -c {shlex.quote(stop)}\n'
+                'SuccessExitStatus=137 143\n')
     if nice:
         aff += f'Nice={nice}\n'
-    h = hashlib.sha256((desc + user + workdir + script + cpus + deps + stop + str(nice)).encode()).hexdigest()[:16]
-    return (f'# moqmon-hash {h}\n[Unit]\nDescription={desc}\nAfter=network-online.target\nWants=network-online.target\n\n'
+    body = (f'[Unit]\nDescription={desc}\nAfter=network-online.target\nWants=network-online.target\n\n'
             f'[Service]\nUser={user}\nWorkingDirectory={workdir}\nExecStart=/bin/bash {script}\n'
             f'Restart=always\nRestartSec=5\nLimitNOFILE=65536\n{aff}\n[Install]\nWantedBy=multi-user.target\n')
+    h = hashlib.sha256((body + script + deps).encode()).hexdigest()[:16]
+    return f'# moqmon-hash {h}\n' + body
 
 
 def monitor_json(mon):
