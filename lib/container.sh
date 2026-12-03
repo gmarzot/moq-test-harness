@@ -13,8 +13,15 @@ LOADGEN_LABEL=moqbench=loadgen
 container_run() {
   local kind=$1 image=$2 v
   shift 2
+  # Thread-heavy load generators can exhaust a runtime's default PID budget.
+  # These are ceilings, not reservations; ancestor cgroup limits still apply.
+  local pids=${CONTAINER_PIDS_LIMIT:-16384} shm=${CONTAINER_SHM_SIZE:-512m}
+  [[ $pids =~ ^[1-9][0-9]*$ && $shm =~ ^[1-9][0-9]*[kmg]?$ ]] || {
+    echo 'container limits: PIDS_LIMIT must be positive; SHM_SIZE must be positive bytes or k/m/g' >&2
+    return 2
+  }
   local args=(sudo docker run --rm --init --network host --security-opt label=disable
-              --ulimit nofile=1048576:1048576 -v "$RROOT:$RROOT" -v /tmp:/tmp -w "$RROOT")
+              --ulimit nofile=1048576:1048576 --pids-limit "$pids" --shm-size "$shm" -v "$RROOT:$RROOT" -v /tmp:/tmp -w "$RROOT")
   for v in "$@"; do args+=(-e "$v"); done
   case $kind in
     relay) args+=(--name "$RELAY_CONTAINER"); [[ -z ${RELAY_CPUS:-} ]] || args+=(--cpuset-cpus "$RELAY_CPUS") ;;
@@ -28,7 +35,9 @@ container_run() {
 image_relay_cmd() {
   local image=$1
   shift
-  echo "exec $(container_run relay "$image") $*"
+  local prefix
+  prefix=$(container_run relay "$image") || return
+  echo "exec $prefix $*"
 }
 
 # Shell that removes what container_run started; does nothing where no runtime is installed.
