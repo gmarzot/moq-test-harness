@@ -1,0 +1,238 @@
+"""Scripts and systemd units of a monitor, and putting them on its hosts over ssh."""
+import hashlib
+import io
+import json
+from pathlib import Path
+import shlex
+import subprocess
+import tarfile
+
+from contrib.lanes import REPAIR_HISTORY_S, srt_buffers
+
+ROOT = Path(__file__).resolve().parents[2]
+RX_HELPERS = ('remote/monitor/stamp.py', 'remote/monitor/rollup.py', 'remote/contrib/tslib.py',
+              'remote/contrib/tstap.py', 'remote/contrib/playout.py')
+TX_HELPERS = ('remote/monitor/udpfan.py',)
+TAP_PORT0 = 6000      # receiver: lane i uses 127.0.0.1 ports TAP_PORT0 + 10 i ...
+GAP_MS = 200          # an output gap this long is errored
+SUB_LOG = '--log-level warning'
+WATCHDOG_S = 30      # a relay listener this long without media in time resubscribes
+# Receivers and playout run first; taps read kernel receive timestamps, so a late read costs them nothing.
+LANE_NICE, TAP_NICE, BACKGROUND_NICE = -5, 15, 10
+
+
+def path(home, p):
+    return p if p.startswith('/') else f'{home}/{p}'
+
+
+def unit_name(mon, role, name):
+    return f'moqmon-{mon.name}-{role}-{name}.service'
+
+
+def again(cmd):
+    """Run cmd again a second after each exit, writing an exit row for stamp.py."""
+    return (f'while :; do {cmd}; echo "{{\\"type\\": \\"exit\\", \\"rc\\": $?}}"; sleep 1; done')
+
+
+def tap_ports(i, lane):
+    base = TAP_PORT0 + 10 * i
+    return base, {d: base + 1 + k for k, d in enumerate(lane.buffers)}
+
+
+def namespace(mon, lane):
+    return f'moqmon/{mon.name}/{lane.name}'
+
+
+def rx_lane_script(mon, i, lane, home):
+    rx = mon.receiver
+    d, py = path(home, rx.dir), path(home, rx.python)
+    head = f'#!/bin/bash\nset -u\ncd {d}/lanes/{lane.name}\n'
+    if lane.kind == 'relay':
+        urls = ' '.join(lane.url) if isinstance(lane.url, list) else lane.url
+        ha = f' --ha {lane.ha}' if lane.ha else ''
+        repair = f' --repair {lane.repair_ms}' if lane.repair_ms else ''
+        sub = (f'{py} -m aiomoqt.tools.sub_media {urls} -N {shlex.quote(lane.namespace)} --draft {lane.draft}{ha}'
+               f'{repair} --analyze -i 1 --report - -t 0 {SUB_LOG}')
+        return head + f'while :; do {py} {d}/bin/stamp.py data --watchdog {WATCHDOG_S} -- {sub}; sleep 1; done\n'
+    run = 'run=$(date -u +%Y%m%dT%H%M%SZ); mkdir -p tap/$run\n'
+    if lane.kind == 'moqt':
+        p0, outs = tap_ports(i, lane)
+        taps = ' '.join(f'--udp b{b}=127.0.0.1:{p}' for b, p in outs.items())
+        play = ' '.join(f'--out {b}:127.0.0.1:{p}' for b, p in outs.items())
+        repair = f' --repair {lane.repair_ms}' if lane.repair_ms else ''
+        sub = (f'{py} -m aiomoqt.tools.sub_media -Q -p {lane.port} --cert tls/cert.pem --key tls/key.pem '
+               f'-N {namespace(mon, lane)} --draft {lane.draft} --ts-out udp://127.0.0.1:{p0}{repair} '
+               f'--analyze -i 1 --report - -t 0 {SUB_LOG}')
+        return head + (
+            '[ -s tls/cert.pem ] || { mkdir -p tls && openssl req -x509 -newkey rsa:2048 -nodes -days 3650 '
+            '-subj /CN=moqmon -keyout tls/key.pem -out tls/cert.pem 2>/dev/null; }\n' + run +
+            f'nice -n {TAP_NICE} {py} {d}/bin/tstap.py {taps} --clock real --gap-ms {GAP_MS} --out tap/$run &\n'
+            f'{py} {d}/bin/playout.py --udp 127.0.0.1:{p0} {play} --log tap/$run/playout.jsonl &\n'
+            f'( {again(sub)} | {py} {d}/bin/stamp.py data ) &\n'
+            'wait -n\nexit 1\n')
+    p0, _ = tap_ports(i, lane)
+    fc, buf = srt_buffers(lane.latency_ms, lane.rtt_ms, mon.sender.mux_bps)
+    srt = path(home, rx.srt)
+    pps = int(mon.sender.mux_bps / 8 / 1316)
+    listen = (f'{srt} -chunk:1316 -s:{pps * 10} -pf:json -statsout:tap/$run/srt-rcv.json '
+              f'"srt://:{lane.port}?mode=listener&latency={lane.latency_ms}&lossmaxttl=32&fc={fc}&rcvbuf={buf}" '
+              f'"udp://127.0.0.1:{p0}"')
+    return head + run + (
+        f'nice -n {TAP_NICE} {py} {d}/bin/tstap.py --udp out=127.0.0.1:{p0} --clock real --gap-ms {GAP_MS} --out tap/$run &\n'
+        f'( while :; do {listen}; sleep 1; done ) &\n'
+        'wait -n\nexit 1\n')
+
+
+def tx_scripts(mon, home):
+    """{unit suffix: script} on the sender: the source, the fan-out to each lane, and the senders."""
+    tx, rx = mon.sender, mon.receiver
+    d, py = path(home, tx.dir), path(home, tx.python)
+    head = f'#!/bin/bash\nset -u\ncd {d}\n'
+    lanes = mon.p2p()
+    out = {'source': head + tx.source.replace('{port}', str(tx.source_port)) + '\n',
+           'fan': head + f'exec {py} {d}/bin/udpfan.py 127.0.0.1:{tx.source_port} ' +
+                  ' '.join(f'127.0.0.1:{tx.source_port + 1 + k}' for k in range(len(lanes))) + '\n'}
+    for k, lane in enumerate(lanes):
+        src = tx.source_port + 1 + k
+        if lane.kind == 'moqt':
+            hist = f' --fetch-history {REPAIR_HISTORY_S * tx.mux_bps // 8}' if lane.repair_ms else ''
+            cmd = (f'exec {py} -m aiomoqt.tools.pub_media moqt://{rx.address}:{lane.port} -k --pub-ns '
+                   f'--draft {lane.draft} -N {namespace(mon, lane)} --ts udp://@127.0.0.1:{src} --msfts '
+                   f'--msfts-packets {lane.msfts_packets}{hist} --cc-algo {lane.cc} --keepalive 10 --reconnect '
+                   f'-t 0 {SUB_LOG}')
+        else:
+            fc, buf = srt_buffers(lane.latency_ms, lane.rtt_ms, tx.mux_bps)
+            pps = int(tx.mux_bps / 8 / 1316)
+            cmd = (f'while :; do {path(home, tx.srt)} -chunk:1316 -s:{pps * 10} "udp://127.0.0.1:{src}" '
+                   f'"srt://{rx.address}:{lane.port}?mode=caller&latency={lane.latency_ms}&maxbw=0'
+                   f'&inputbw={tx.mux_bps // 8}&oheadbw=50&lossmaxttl=32&fc={fc}&sndbuf={buf}&rcvbuf={buf}"; '
+                   'sleep 1; done')
+        out[lane.name] = head + cmd + '\n'
+    return out
+
+
+def unit(desc, user, workdir, script, cpus='', deps='', stop='', nice=0):
+    """A unit file; its moqmon-hash line covers the unit and what it runs, so install() restarts only
+    changed units. `stop` runs before the main process is signalled, and again after it exits."""
+    aff = f'CPUAffinity={cpus.replace(",", " ")}\n' if cpus else ''
+    if stop:
+        aff += (f'ExecStop=-/bin/bash -c {shlex.quote(stop)}\nExecStopPost=-/bin/bash -c {shlex.quote(stop)}\n'
+                'SuccessExitStatus=137 143\n')
+    if nice:
+        aff += f'Nice={nice}\n'
+    body = (f'[Unit]\nDescription={desc}\nAfter=network-online.target\nWants=network-online.target\n\n'
+            f'[Service]\nUser={user}\nWorkingDirectory={workdir}\nExecStart=/bin/bash {script}\n'
+            f'Restart=always\nRestartSec=5\nLimitNOFILE=65536\n{aff}\n[Install]\nWantedBy=multi-user.target\n')
+    h = hashlib.sha256((body + script + deps).encode()).hexdigest()[:16]
+    return f'# moqmon-hash {h}\n' + body
+
+
+def monitor_json(mon):
+    return json.dumps(dict(name=mon.name, gap_ms=GAP_MS,
+                           lanes=[dict(name=x.name, kind=x.kind, buffers=x.buffers) for x in mon.lanes]),
+                      indent=1)
+
+
+def receiver_files(mon, home, user):
+    """({relative path: text}, {unit: text}) for the receiver."""
+    rx = mon.receiver
+    d, py = path(home, rx.dir), path(home, rx.python)
+    files = {f'bin/{Path(h).name}': (ROOT / h).read_text() for h in RX_HELPERS}
+    files['www/index.html'] = (ROOT / 'remote/monitor/www/index.html').read_text()
+    files['monitor.json'] = monitor_json(mon)
+    uses = {'relay': ('stamp.py',), 'moqt': ('stamp.py', 'tstap.py', 'playout.py', 'tslib.py'),
+            'srt': ('tstap.py', 'tslib.py')}
+    units = {}
+    for i, lane in enumerate(mon.lanes):
+        script = files[f'run/rx-{lane.name}.sh'] = rx_lane_script(mon, i, lane, home)
+        files[f'lanes/{lane.name}/.keep'] = ''
+        deps = script + ''.join(files[f'bin/{h}'] for h in uses[lane.kind])
+        units[unit_name(mon, 'rx', lane.name)] = unit(f'moqbench monitor {mon.name}: {lane.name}', user,
+                                                      f'{d}/lanes/{lane.name}', f'{d}/run/rx-{lane.name}.sh',
+                                                      deps=deps, nice=LANE_NICE)
+    files['run/rollup.sh'] = f'#!/bin/bash\nexec {py} {d}/bin/rollup.py {d} --loop 30\n'
+    files['run/web.sh'] = (f'#!/bin/bash\nexec {py} -m http.server {rx.web_port} --bind 127.0.0.1 '
+                           f'--directory {d}/www\n')
+    units[unit_name(mon, 'rx', 'rollup')] = unit(f'moqbench monitor {mon.name}: rollup', user, d,
+                                                 f'{d}/run/rollup.sh',
+                                                 deps=files['run/rollup.sh'] + files['bin/rollup.py'] + files['monitor.json'],
+                                                 nice=BACKGROUND_NICE)
+    units[unit_name(mon, 'rx', 'web')] = unit(f'moqbench monitor {mon.name}: dashboard', user, d,
+                                              f'{d}/run/web.sh', deps=files['run/web.sh'], nice=BACKGROUND_NICE)
+    return files, units
+
+
+def sender_files(mon, home, user):
+    tx = mon.sender
+    d = path(home, tx.dir)
+    files = {f'bin/{Path(h).name}': (ROOT / h).read_text() for h in TX_HELPERS}
+    units = {}
+    for name, text in tx_scripts(mon, home).items():
+        files[f'run/tx-{name}.sh'] = text
+        deps = text + (files['bin/udpfan.py'] if name == 'fan' else '')
+        units[unit_name(mon, 'tx', name)] = unit(f'moqbench monitor {mon.name}: send {name}', user, d,
+                                                 f'{d}/run/tx-{name}.sh', tx.cpus, deps=deps,
+                                                 stop=tx.source_stop if name == 'source' else '')
+    return files, units
+
+
+def tar_of(files):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode='w') as t:
+        for name, text in sorted(files.items()):
+            data = text.encode()
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mode = 0o755 if name.endswith(('.sh', '.py')) else 0o644
+            t.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def ssh(host, cmd, data=None, check=True):
+    r = subprocess.run(['ssh', '-o', 'BatchMode=yes', host, cmd], input=data,
+                       capture_output=True)
+    if check and r.returncode:
+        raise RuntimeError(f'{host}: {cmd[:80]}: {r.stderr.decode().strip()}')
+    return r.stdout.decode()
+
+
+def remote_home(host):
+    home, user = ssh(host, 'echo $HOME; id -un').split()
+    return home, user
+
+
+def install(host, d, files, units, prefix, dry=False):
+    """Copy files under d, install, enable and (re)start units, and remove units under prefix that are no
+    longer in the set."""
+    if dry:
+        for name in sorted(files):
+            print(f'{host}:{d}/{name}')
+        for name, text in units.items():
+            print(f'--- /etc/systemd/system/{name}\n{text}')
+        return
+    ssh(host, f'mkdir -p {d} && tar -C {d} -xf -', tar_of(files))
+    names = ' '.join(units)
+    old = ssh(host, f'cd /etc/systemd/system && head -qn1 {names} 2>/dev/null; true', check=False).split('\n')
+    active = ssh(host, f'systemctl is-active {names}; true', check=False).split()
+    changed = [n for n, t, st in zip(units, units.values(), active)
+               if st != 'active' or t.split('\n', 1)[0] not in old]
+    for name in changed:
+        ssh(host, f'sudo -n tee /etc/systemd/system/{name} >/dev/null', units[name].encode())
+    ssh(host, f'sudo -n systemctl daemon-reload && sudo -n systemctl enable -q {names}')
+    if changed:
+        ssh(host, 'sudo -n systemctl restart ' + ' '.join(changed))
+    print(f'{host}: restarted {", ".join(changed) or "nothing"}')
+    stale = [n for n in ssh(host, f'cd /etc/systemd/system && ls {prefix}*.service 2>/dev/null; true',
+                            check=False).split() if n not in units]
+    if stale:
+        ssh(host, f'sudo -n systemctl disable -q --now {" ".join(stale)}; cd /etc/systemd/system && '
+                  f'sudo -n rm -f {" ".join(stale)} && sudo -n systemctl daemon-reload')
+        print(f'{host}: removed {", ".join(stale)}')
+
+
+def open_ports(host, ports):
+    """Allow the lanes' UDP ports through ufw where ufw is active."""
+    if ports and 'Status: active' in ssh(host, 'sudo -n ufw status 2>/dev/null || true', check=False):
+        for p in ports:
+            ssh(host, f'sudo -n ufw allow {p}/udp >/dev/null')
+        print(f'{host}: ufw allows udp {", ".join(map(str, ports))}')

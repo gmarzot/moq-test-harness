@@ -9,6 +9,7 @@
   moqbench dashboard [args]      watch a run (bin/live-dashboard)
   moqbench fabric <verb> ...     relay fabrics on Docker (FABRIC.md)
   moqbench contrib <verb> ...    contribution transports over an emulated WAN (CONTRIB.md)
+  moqbench monitor <verb> ...    long-running delivery measurements and a dashboard (MONITOR.md)
 
 A deployment (deployments/) is the nodes and their roles, a suite (suites/) is
 the tests, and a plan (plans/) pairs them with the relays, builds and budget of
@@ -354,12 +355,16 @@ def main(argv=None):
     f.add_argument('rest', nargs=argparse.REMAINDER)
     c = sub.add_parser('contrib', help='contribution transports over an emulated WAN: up, calibrate, run', add_help=False)
     c.add_argument('rest', nargs=argparse.REMAINDER)
+    m = sub.add_parser('monitor', help='long-running delivery measurements: deploy, status, stop', add_help=False)
+    m.add_argument('rest', nargs=argparse.REMAINDER)
     argv = sys.argv[1:] if argv is None else argv
-    if argv[:1] in (['fabric'], ['contrib']):
+    if argv[:1] in (['fabric'], ['contrib'], ['monitor']):
         if argv[0] == 'fabric':
             from fabric import cli
-        else:
+        elif argv[0] == 'contrib':
             from contrib import cli
+        else:
+            from monitor import cli
         try:
             return cli.main(argv[1:])
         except config.ConfigError as exc:
