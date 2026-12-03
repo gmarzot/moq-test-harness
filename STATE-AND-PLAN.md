@@ -30,4 +30,5 @@ Implemented capabilities:
 See RUNBOOK.md for commands, MOQDEV.md for that public relay's build and settings,
 and BENCHMARKING-GUIDE.md for measurement methodology. Put raw logs, host addresses
 and environment-specific results under ignored results/ or .testbed/, and keep
-private relay integrations in ignored relays.local.sh.
+private relay integrations in ignored relays.local.sh. Use TEST-RECORDS.md for a
+team journal and evidence handoff outside the mirrorable repository.

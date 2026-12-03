@@ -33,6 +33,25 @@ class Container(unittest.TestCase):
         self.assertNotIn('--name', out)
         self.assertTrue(out.endswith(' reg/aiomoqt:1'))
 
+    def test_container_limits_apply_to_relay_and_tools(self):
+        for kind in ('relay', 'tool'):
+            with self.subTest(kind=kind):
+                code, out = sh(f'container_run {kind} reg/image:1')
+                self.assertEqual(code, 0)
+                self.assertIn('--pids-limit 16384 --shm-size 512m', out)
+                code, out = sh(f'container_run {kind} reg/image:1',
+                               CONTAINER_PIDS_LIMIT='32768', CONTAINER_SHM_SIZE='1g')
+                self.assertEqual(code, 0)
+                self.assertIn('--pids-limit 32768 --shm-size 1g', out)
+
+    def test_invalid_limits_do_not_produce_a_relay_command(self):
+        for env in ({'CONTAINER_PIDS_LIMIT': '0'}, {'CONTAINER_PIDS_LIMIT': '2;false'},
+                    {'CONTAINER_SHM_SIZE': '-1'}, {'CONTAINER_SHM_SIZE': '1g --privileged'}):
+            with self.subTest(env=env):
+                code, out = sh('image_relay_cmd reg/image:1 relay', **env)
+                self.assertEqual(code, 2)
+                self.assertEqual(out, '')
+
     def test_unknown_kind_fails(self):
         self.assertEqual(sh('container_run other reg/x:1')[0], 2)
 
