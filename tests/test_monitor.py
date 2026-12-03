@@ -96,6 +96,7 @@ class ScriptTest(unittest.TestCase):
         self.assertIn('sub_media moqt://relay.example:4433 -N a/b/c --draft 18 --analyze -i 1 --report - -t 0', s)
         self.assertIn('/home/u/venv/bin/python /home/u/mon/bin/stamp.py data --watchdog 30 -- '
                       '/home/u/venv/bin/python -m aiomoqt.tools.sub_media', s)
+        self.assertIn('[ $((SECONDS - s)) -ge 30 ] && sleep 1 || sleep 10; done', s)
 
     def test_ha_relay_lane(self):
         mon = load(SPEC + '[[lane]]\nname = "ha"\nkind = "relay"\nurl = ["moqt://a:4433", "moqt://b:4433"]\n'
