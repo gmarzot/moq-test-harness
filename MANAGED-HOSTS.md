@@ -100,3 +100,60 @@ done
 These checks do not inspect commit messages or binary payloads semantically.
 Review messages and diffs too. Share selected reviewed branches through PRs;
 avoid blanket mirroring of private backup or deployment branches.
+
+## Short video suite for an existing relay
+
+Prepare platform-independent aiomoqt `load_sim` scenarios and an acceptance manifest:
+
+```bash
+python3 bin/video-scale-suite.py prepare --output .testbed/short-video \
+  --rates 2 4 10 --aggregates 3600 7200 --clients 2 --duration 65
+```
+
+Rates are Mbps per synthetic track; aggregates are requested payload Mbps across
+all clients. The example exercises two populations per rate. Each scenario's
+subscriber count is **per client**; `suite.json` records the total. Run exactly
+one publisher and one subscriber role on each client, using the same scenario,
+namespace and scheduled start epoch. The scenario uses 30 objects/s, two-second
+groups, one track per session, a roughly 15-second join, and a short steady hold.
+It does not generate encoded video or prove a codec/resolution's quality.
+
+Execute through your existing approved management adapter. The preparation and
+report commands do not SSH, provision, tune or restart anything. A private
+adapter may import `lib/video_scale.py` to share the exact preparation/assessment
+logic while retaining its own transport and lifecycle policy.
+
+For a persistent relay, the adapter should:
+
+1. Verify the running image/version, health, effective network/runtime limits,
+   synchronized clocks and absence of another load run.
+2. Pass a small payload test with trusted TLS before fanout. Record protocol draft,
+   congestion control, URL, image digest and any private-address hostname mapping.
+3. Start only uniquely named load containers with host networking and explicit
+   PID/FD limits, a duration watchdog and a shared start epoch. Record whether the
+   publisher is colocated with the relay or on another host.
+4. Collect `report.csv`, `output.log`, `finished.json` (`runner_exit`), scenario,
+   connection metadata and separate relay/load-generator telemetry from every host.
+   Retain failure artifacts. Stop only the load jobs the adapter created.
+5. Evaluate delivery, population and latency together, including incomplete runs:
+
+```bash
+python3 bin/video-scale-suite.py report \
+  --suite .testbed/short-video/suite.json --case video-2mbps-1800 \
+  --client results/run/client1 --client results/run/client2
+```
+
+The report sums client throughput/counts and uses the worst reported client/shard
+p90 and p99; it does not invent a pooled percentile. It requires five aligned
+steady samples, the full population, at least 95% of requested payload and tails
+within 500 ms, plus successful tool exits. Any missing report fails acceptance.
+These fixed tests do not automatically back off on latency. Keep each test short;
+choose aggregate targets below the measured path ceiling before interpreting
+relay capacity. Keep actual results and deployment identities out of commits.
+
+DNS, certificate registration/approval, secret delivery and service renewal belong
+to the deployment owner. The portable contract is a resolvable hostname, a matching
+trusted certificate and key, restricted file permissions, atomic activation with
+rollback, expiry monitoring, and payload verification after activation. Internal
+orchestration, issuance services, IAM identities and approval procedures remain in
+an organization-controlled deployment repository, not this mirrorable harness.

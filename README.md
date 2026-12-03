@@ -1,6 +1,6 @@
-# moqbench-harness
+# moq-test-harness
 
-Benchmark harness for MoQ relays — moqx/mvfst, cf-moq-rs/quinn, moq-dev
+Deployment, functional-test and benchmark harness for MoQ relays — moqx/mvfst, cf-moq-rs/quinn, moq-dev
 (current `moq-quic`, plus historical quinn and quiche), aiomoqt-relay — driven by three independent load generators (moxygen's
 moqperf, aiomoqt on picoquic, Quicr's moq-bench on libquicr), plus the
 picoquic and iperf3 controls used to keep the numbers honest.
@@ -8,6 +8,9 @@ picoquic and iperf3 controls used to keep the numbers honest.
 A generic deployment and benchmark helper for public MoQ implementations.
 Cloud backends are optional; deployment identities and private relay adapters
 belong in ignored local files.
+
+The existing `bin/moqbench` command and `MOQBENCH_CONFIG` variable remain compatible.
+For short tests against an already running relay, see [MANAGED-HOSTS.md](MANAGED-HOSTS.md).
 
 ## Running a series
 
