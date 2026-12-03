@@ -97,6 +97,16 @@ class ScriptTest(unittest.TestCase):
         self.assertIn('/home/u/venv/bin/python /home/u/mon/bin/stamp.py data --watchdog 30 -- '
                       '/home/u/venv/bin/python -m aiomoqt.tools.sub_media', s)
 
+    def test_ha_relay_lane(self):
+        mon = load(SPEC + '[[lane]]\nname = "ha"\nkind = "relay"\nurl = ["moqt://a:4433", "moqt://b:4433"]\n'
+                          'ha = "failover"\nnamespace = "a/b/c"\n')
+        s = deploy.rx_lane_script(mon, 0, mon.lanes[-1], '/home/u')
+        self.assertIn('sub_media moqt://a:4433 moqt://b:4433 -N a/b/c --draft 18 --ha failover --analyze', s)
+        for bad in ('url = ["moqt://a:4433", "moqt://b:4433"]', 'url = "moqt://a:4433"\nha = "merge"',
+                    'url = ["moqt://a:4433", "moqt://b:4433"]\nha = "both"'):
+            with self.assertRaises(spec.SpecError):
+                load(SPEC + f'[[lane]]\nname = "ha"\nkind = "relay"\n{bad}\nnamespace = "a/b/c"\n')
+
     def test_moqt_lane_ports_match(self):
         s = deploy.rx_lane_script(self.mon, 1, self.mon.lanes[1], '/home/u')
         p0, outs = deploy.tap_ports(1, self.mon.lanes[1])

@@ -48,8 +48,11 @@ def rx_lane_script(mon, i, lane, home):
     d, py = path(home, rx.dir), path(home, rx.python)
     head = f'#!/bin/bash\nset -u\ncd {d}/lanes/{lane.name}\n'
     if lane.kind == 'relay':
-        sub = (f'{py} -m aiomoqt.tools.sub_media {lane.url} -N {shlex.quote(lane.namespace)} --draft {lane.draft} '
-               f'--analyze -i 1 --report - -t 0 {SUB_LOG}')
+        urls = ' '.join(lane.url) if isinstance(lane.url, list) else lane.url
+        ha = f' --ha {lane.ha}' if lane.ha else ''
+        repair = f' --repair {lane.repair_ms}' if lane.repair_ms else ''
+        sub = (f'{py} -m aiomoqt.tools.sub_media {urls} -N {shlex.quote(lane.namespace)} --draft {lane.draft}{ha}'
+               f'{repair} --analyze -i 1 --report - -t 0 {SUB_LOG}')
         return head + f'while :; do {py} {d}/bin/stamp.py data --watchdog {WATCHDOG_S} -- {sub}; sleep 1; done\n'
     run = 'run=$(date -u +%Y%m%dT%H%M%SZ); mkdir -p tap/$run\n'
     if lane.kind == 'moqt':

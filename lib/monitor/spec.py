@@ -21,6 +21,8 @@ monitors/<name>.local.toml (or any path):
   mux_bps = 20000000
   [[lane]]                               # kind = relay: sub_media through a relay
   name = "relay-a"; kind = "relay"; url = "moqt://relay:4433"; namespace = "a/b"; draft = 18
+  [[lane]]                               # several relays: sub_media --ha merges them or fails over
+  name = "ha"; kind = "relay"; url = ["moqt://a:4433", "moqt://b:4433"]; ha = "failover"; namespace = "a/b"
   [[lane]]                               # kind = moqt: pub_media dials sub_media on the receiver
   name = "moqt"; kind = "moqt"; port = 4440; buffers = [500]; repair_ms = 0; msfts_packets = 348; cc = "bbr"
   [[lane]]                               # kind = srt: an SRT caller to a listener on the receiver
@@ -32,6 +34,7 @@ import re
 import tomllib
 
 KINDS = ('relay', 'moqt', 'srt')
+HA_MODES = ('merge', 'failover')
 RELAY_BUFFERS = (100, 200, 300, 500, 1000)   # sub_media --analyze's playout buffers
 NAME = re.compile(r'^[a-z0-9][a-z0-9-]*$')
 
@@ -59,7 +62,8 @@ class Host:
 class Lane:
     name: str
     kind: str
-    url: str = ''
+    url: str | list = ''
+    ha: str = ''
     namespace: str = ''
     draft: int = 18
     port: int = 0
@@ -109,6 +113,9 @@ def lane(d):
     if kind == 'relay':
         if not (ln.url and ln.namespace):
             raise SpecError(f'lane {name}: a relay lane needs url and namespace')
+        several = isinstance(ln.url, list) and len(ln.url) > 1
+        if several != bool(ln.ha) or (ln.ha and ln.ha not in HA_MODES):
+            raise SpecError(f'lane {name}: several urls need ha = "merge" or "failover", and ha needs several urls')
         ln.buffers = list(RELAY_BUFFERS)
     else:
         if not 0 < ln.port < 65536:

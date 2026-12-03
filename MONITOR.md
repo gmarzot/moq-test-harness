@@ -19,7 +19,7 @@ documents every key.
 
 | Kind | What runs | Scored from |
 |---|---|---|
-| `relay` | `sub_media --analyze -i 1` on the receiver, subscribed to a track through a relay | sub_media's interval rows, at each of its playout buffers (100, 200, 300, 500, 1000 ms) |
+| `relay` | `sub_media --analyze -i 1` on the receiver, subscribed to a track through a relay; with a list of `url`s and `ha = "merge"` or `"failover"`, through all of them as one stream (`sub_media --ha`) | sub_media's interval rows, at each of its playout buffers (100, 200, 300, 500, 1000 ms) |
 | `moqt` | `pub_media --msfts` on the sender dials `sub_media -Q` on the receiver directly | the receiver's common playout and TS tap, at each buffer in `buffers` |
 | `srt` | an SRT caller on the sender, a listener with `latency = latency_ms` on the receiver | the same TS tap on the listener's output |
 
