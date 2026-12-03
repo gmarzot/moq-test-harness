@@ -11,6 +11,7 @@ belong in ignored local files.
 
 The existing `bin/moqbench` command and `MOQBENCH_CONFIG` variable remain compatible.
 For short tests against an already running relay, see [MANAGED-HOSTS.md](MANAGED-HOSTS.md).
+For a repeatable run journal and evidence handoff, see [TEST-RECORDS.md](TEST-RECORDS.md).
 
 ## Running a series
 
@@ -58,6 +59,7 @@ export MOQBENCH_CONFIG=~/my-moqbench-configs
 |---|---|
 | **`BENCHMARKING-GUIDE.md`** | **Read first.** How to benchmark a MoQ relay and judge it production-ready: what to measure, test design, latency measurement in MoQT, fault injection, overload and migration, host tuning, and the kernel acceleration appendix. |
 | `MANAGED-HOSTS.md` | Managed-image integration boundaries, container limits, and keeping private deployments outside shared mirrors. |
+| `TEST-RECORDS.md` | Run workflow, private journal template, acceptance reporting and shared evidence retention. |
 | `HOST-TUNING.md` | Platform tuning for relay and load-generator hosts, written for SR-IOV cloud VMs with containers on the host network: kernel, NIC, CPU layout, load-generator density, cloud, verification, and what changes on other platforms. |
 | `oci/README.md` | The OCI testbed: environments, credentials, adding your own tenancy, `./bin/testbed.sh` lifecycle, tenancy constraints, shapes. |
 | `aws/main.tf` | The AWS testbed, driven by the same `./bin/testbed.sh` (see [AWS testbed](#aws-testbed)). |
