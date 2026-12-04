@@ -420,6 +420,34 @@ class Lanes(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(config.ConfigError):
                 make_test(**bad)
 
+    def test_msfts_packets_arm(self):
+        t = make_test(lanes=['moqt-aiomoqt-msfts'], relay='none', placement='first-mile', rtt_multiples=[4],
+                      budgets_ms=[], pub_deadline=['budget'], sub_repair=['half'], msfts_packets=[7, 348])
+        msfts = lanes.LANES['moqt-aiomoqt-msfts']
+        vs = msfts.variants(t, profiles.load('transcontinental'))
+        self.assertEqual(vs, [dict(relay='none', pub_cc='bbr', timing='none', deadline=320, repair=160),
+                              dict(relay='none', pub_cc='bbr', timing='none', deadline=320, repair=160, pkts=348)])
+        self.assertEqual(msfts.label(vs[1]), 'relaynone-pub_ccbbr-timingnone-deadline320-repair160-pkts348')
+        feats = dict(ts_udp=True, msfts=True, ts_out=True, delivery_timeout=True, repair=True)
+        cmds = []
+        for v in vs:
+            c = ctx(v, placement='first-mile', features=feats)
+            c.relay = 'none'
+            cmds.append({p.name: p for p in msfts.procs(c)}['aiomoqt-pub'].cmd)
+        self.assertIn(' --msfts --msfts-packets 7 --fetch-history ', cmds[0])
+        self.assertIn(' --msfts --msfts-packets 348 --fetch-history ', cmds[1])
+        self.assertNotIn('--msfts-packets 7 ', cmds[1])
+        self.assertIn(' --delivery-timeout 320', cmds[1])
+        a2m = lanes.LANES['moqt-aiomoqt-moq2ts']
+        t = make_test(lanes=['moqt-aiomoqt-moq2ts'], msfts_packets=[348])
+        self.assertEqual([v.get('pkts') for v in a2m.variants(t, profiles.load('transcontinental'))], [348])
+        self.assertEqual(lanes.LANES['moqt-moq2ts'].variants(t, profiles.load('transcontinental')),
+                         lanes.LANES['moqt-moq2ts'].variants(make_test(lanes=['moqt-moq2ts']),
+                                                             profiles.load('transcontinental')))
+        for bad in ([], [0], [5001], ['7']):
+            with self.subTest(bad=bad), self.assertRaises(config.ConfigError):
+                make_test(msfts_packets=bad)
+
     def test_direct_lane_needs_first_mile_and_a_direct_lane(self):
         for over in (dict(placement='last-mile'), dict(placement='first-mile', relay_cc=['bbr']),
                      dict(placement='first-mile', lanes=['moqt-aiomoqt-msfts', 'moqt-moq2ts']),

@@ -241,8 +241,9 @@ exits. Each exit is logged and counted as a reconnection.
   `pub_deadline`: `none`, `budget` for `pub_media --delivery-timeout D` at each budget D, or `half`
   for D/2 (label `deadline<ms>`). The MSFTS lane also runs once per `sub_repair`: `none`, or `half`
   for `sub_media --repair D/2` with `pub_media --fetch-history` holding 30 s of the stream (label
-  `repair<ms>`), so a group reset at a D/2 deadline is fetched again within D. Each run is scored at
-  every D from the raw arrival times.
+  `repair<ms>`), so a group reset at a D/2 deadline is fetched again within D. The aiomoqt MSFTS
+  publishers also run once per `msfts_packets`, TS packets per object (default 7; label `pkts<n>`
+  for any other). Each run is scored at every D from the raw arrival times.
 - **Filters.** `--variant D=4xRTT`, `--variant relay_cc=bbr2`, `--lane` and `--profile` narrow a
   suite.
 
