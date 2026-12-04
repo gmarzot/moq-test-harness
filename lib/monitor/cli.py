@@ -30,16 +30,22 @@ def find(name):
     sys.exit(f'monitor spec {name}: not found (a path, or monitors/{name}.local.toml)')
 
 
-def hosts(mon):
-    """[(role, host, dir, units)] with remote paths resolved."""
+def hosts(mon, builds=False):
+    """[(role, host, dir, files, units)] with remote paths resolved; with builds, monitor.json records the
+    package versions found on each host."""
     out = []
-    home, user = deploy.remote_home(mon.receiver.ssh)
-    files, units = deploy.receiver_files(mon, home, user)
-    out.append(('receiver', mon.receiver.ssh, deploy.path(home, mon.receiver.dir), files, units))
-    if mon.p2p():
-        home, user = deploy.remote_home(mon.sender.ssh)
-        files, units = deploy.sender_files(mon, home, user)
-        out.append(('sender', mon.sender.ssh, deploy.path(home, mon.sender.dir), files, units))
+    rx_home, rx_user = deploy.remote_home(mon.receiver.ssh)
+    tx_home, tx_user = deploy.remote_home(mon.sender.ssh) if mon.p2p() else (None, None)
+    found = None
+    if builds:
+        found = {'receiver': deploy.builds(mon.receiver.ssh, rx_home, mon.receiver)}
+        if tx_home:
+            found['sender'] = deploy.builds(mon.sender.ssh, tx_home, mon.sender)
+    files, units = deploy.receiver_files(mon, rx_home, rx_user, found)
+    out.append(('receiver', mon.receiver.ssh, deploy.path(rx_home, mon.receiver.dir), files, units))
+    if tx_home:
+        files, units = deploy.sender_files(mon, tx_home, tx_user)
+        out.append(('sender', mon.sender.ssh, deploy.path(tx_home, mon.sender.dir), files, units))
     return out
 
 
@@ -92,7 +98,7 @@ def main(argv):
               f'then open http://127.0.0.1:{mon.receiver.web_port}/')
         return 0
     if a.verb == 'deploy':
-        for role, host, rdir, files, units in hosts(mon):
+        for role, host, rdir, files, units in hosts(mon, builds=True):
             if (a.receiver and role != 'receiver') or (a.sender and role != 'sender'):
                 continue
             if role == 'receiver' and not a.dry_run:

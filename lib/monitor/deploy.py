@@ -129,19 +129,46 @@ def unit(desc, user, workdir, script, cpus='', deps='', stop='', nice=0):
     return f'# moqmon-hash {h}\n' + body
 
 
-def monitor_json(mon):
-    return json.dumps(dict(name=mon.name, gap_ms=GAP_MS,
-                           lanes=[dict(name=x.name, kind=x.kind, buffers=x.buffers) for x in mon.lanes]),
-                      indent=1)
+def run_info(mon, builds=None):
+    """What the dashboard's run line shows: the source, the path and the builds on each host."""
+    rtt = next((x.rtt_ms for x in mon.lanes if x.rtt_ms), 0)
+    path = mon.path or (f'sender → receiver, {rtt} ms RTT' if rtt and mon.sender else '')
+    source = f'MPEG-TS, {mon.sender.mux_bps / 1e6:g} Mb/s mux' if mon.p2p() else ''
+    return dict(source=source, path=path, builds=builds or {})
 
 
-def receiver_files(mon, home, user):
-    """({relative path: text}, {unit: text}) for the receiver."""
+def monitor_json(mon, builds=None):
+    def lane(x):
+        d = dict(name=x.name, kind=x.kind, buffers=x.buffers)
+        d.update({k: v for k, v in (('label', x.label), ('detail', x.detail)) if v})
+        return d
+    return json.dumps(dict(name=mon.name, gap_ms=GAP_MS, run=run_info(mon, builds),
+                           lanes=[lane(x) for x in mon.lanes]), indent=1)
+
+
+BUILDS_PY = ("import importlib.metadata as m\n"
+             "for n in ('aiomoqt', 'aiopquic'):\n"
+             "    try:\n        print(n, m.version(n))\n"
+             "    except m.PackageNotFoundError:\n        pass\n")
+
+
+def builds(host, home, h):
+    """{package: version} of the Python packages and srt-live-transmit that host h runs."""
+    cmd = f'{path(home, h.python)} -c {shlex.quote(BUILDS_PY)} 2>/dev/null'
+    if h.srt:
+        cmd += (f'; echo srt $({path(home, h.srt)} -version 2>&1 | '
+                "grep -o '[0-9][0-9]*\\.[0-9][0-9]*\\.[0-9][0-9]*' | head -1)")
+    out = ssh(host, cmd + '; true', check=False)
+    return {k: v.strip() for k, _, v in (line.partition(' ') for line in out.splitlines()) if v.strip()}
+
+
+def receiver_files(mon, home, user, builds=None):
+    """({relative path: text}, {unit: text}) for the receiver; builds = {host role: {package: version}}."""
     rx = mon.receiver
     d, py = path(home, rx.dir), path(home, rx.python)
     files = {f'bin/{Path(h).name}': (ROOT / h).read_text() for h in RX_HELPERS}
     files['www/index.html'] = (ROOT / 'remote/monitor/www/index.html').read_text()
-    files['monitor.json'] = monitor_json(mon)
+    files['monitor.json'] = monitor_json(mon, builds)
     uses = {'relay': ('stamp.py',), 'moqt': ('stamp.py', 'tstap.py', 'playout.py', 'tslib.py'),
             'srt': ('tstap.py', 'tslib.py')}
     units = {}
