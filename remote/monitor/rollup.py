@@ -341,7 +341,7 @@ class Rollup:
                     out[lane.strip()].append((s0, s1))
             labels.append(dict(start=s0, end=s1, lanes=[x.strip() for x in lanes],
                                label=parts[3].strip() if len(parts) > 3 else ''))
-        return out, labels
+        return {lane: union(ws) for lane, ws in out.items()}, labels
 
     def step(self, now=None):
         for lane in self.spec['lanes']:
@@ -417,6 +417,17 @@ class Rollup:
             with open(tmp, 'w') as f:
                 json.dump(data, f, separators=(',', ':'))
             os.replace(tmp, os.path.join(out, f'{name}.json'))
+
+
+def union(windows):
+    """Sorted, non-overlapping cover of windows, so overlapping events count once."""
+    out = []
+    for a, b in sorted(windows):
+        if out and a <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        else:
+            out.append((a, b))
+    return out
 
 
 def covered(t0, t1, windows):
