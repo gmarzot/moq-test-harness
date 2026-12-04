@@ -115,15 +115,15 @@ class MoqxConfig(unittest.TestCase):
     def test_node_config(self):
         cfgs = {n: json.loads(MoqxPeering().render(n, self.fab.ctx())['config.yaml']) for n in self.fab.order}
         for n, cfg in cfgs.items():
-            self.assertEqual(cfg['listeners']['relay']['moqt_versions'], [16, 18])
+            self.assertEqual(cfg['listeners']['relay']['moqt_versions'], [16, 18, 22])
             self.assertTrue(cfg['services']['default']['cache']['enabled'])
             self.assertEqual(cfg['admin']['address'], '127.0.0.1')
-            peering = cfg['peering']['moq_fabric']
-            self.assertEqual((peering['node_id'], peering['listen_port']), (n, 33434))
+            self.assertEqual(cfg['peering'], {'method': 'fabric'})
+            self.assertEqual((cfg['fabric']['node_id'], cfg['fabric']['listen_port']), (n, 33434))
             self.assertNotIn('cluster', cfg)
-        self.assertEqual(cfgs['r1']['peering']['moq_fabric']['peers'], [{'host': '10.77.1.12', 'port': 33434}])
-        self.assertEqual(cfgs['r2']['peering']['moq_fabric']['peers'], [{'host': '10.77.3.12', 'port': 33434}])
-        self.assertEqual(cfgs['r3']['peering']['moq_fabric']['peers'], [])
+        self.assertEqual(cfgs['r1']['fabric']['peers'], [{'host': '10.77.1.12', 'port': 33434}])
+        self.assertEqual(cfgs['r2']['fabric']['peers'], [{'host': '10.77.3.12', 'port': 33434}])
+        self.assertEqual(cfgs['r3']['fabric']['peers'], [])
 
     def test_compose(self):
         c = self.fab.compose(1001, 1002)

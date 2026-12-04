@@ -1,6 +1,6 @@
 """moqx with moq-fabric: per-node config, admin API peer verbs and state.
 
-Every listener offers drafts 16 and 18, the cache is on, and the admin server
+Every listener offers drafts 16, 18 and 22, the cache is on, and the admin server
 listens on the node's loopback only. Peering listens on UDP 33434; each link is
 dialed by its earlier node, at the listener's address on their link network.
 """
@@ -36,7 +36,7 @@ class MoqxPeering(Adapter):
             'use_local_forwarders': True,
             'listeners': {'relay': {
                 'quic_stack': 'mvfst',
-                'moqt_versions': [16, 18],
+                'moqt_versions': [16, 18, 22],
                 'udp': {'socket': {'address': '0.0.0.0', 'port': self.client_port}},
                 'tls': {'cert_file': f'{CERT_DIR}/relay.pem', 'key_file': f'{CERT_DIR}/relay.key', 'insecure': False},
                 'endpoint': self.client_path,
@@ -48,7 +48,8 @@ class MoqxPeering(Adapter):
                 'max_subscription_buffer_kb': 51200,
             }},
             'admin': {'address': '127.0.0.1', 'port': 8000, 'plaintext': True, 'track_metrics_enabled': True},
-            'peering': {'method': 'moq-fabric', 'moq_fabric': {
+            'peering': {'method': 'fabric'},
+            'fabric': {
                 'node_id': node,
                 'node_type': ctx['roles'].get(node, 'edge'),
                 'node_metric': fab.node_metric(node),
@@ -56,7 +57,7 @@ class MoqxPeering(Adapter):
                 'tls': {'cert_file': f'{CERT_DIR}/relay.pem', 'key_file': f'{CERT_DIR}/relay.key'},
                 'peers': peers,
                 'check_interval_ms': fab.check_interval_ms,
-            }},
+            },
         }
 
     def render(self, node, ctx):

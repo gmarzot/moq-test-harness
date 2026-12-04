@@ -65,9 +65,12 @@ A per-testbed CA and one EC P-256 leaf per relay are made with openssl under the
 ignored `.testbed/fabric/<deployment>/certs/`. Each relay's certificate directory
 is writable by the relay.
 
-For moqx, every listener offers drafts 16 and 18, the cache is on, the admin
-server binds 127.0.0.1:8000, peering listens on UDP 33434, `node_id` is the node
-name, and MoQ Cluster is not configured.
+For moqx, every listener offers drafts 16, 18 and 22, the cache is on, the admin
+server binds 127.0.0.1:8000, `peering.method` is `fabric` with the node in a
+top-level `fabric` block, peering listens on UDP 33434, `node_id` is the node
+name, and MoQ Cluster is not configured. `bin/moqx-peering-build.sh` applies the
+local patches in the ignored `patches/local/moqx-peering/`; set `PATCH_DIR` to an
+empty folder to build without them.
 
 ## Scenarios
 
