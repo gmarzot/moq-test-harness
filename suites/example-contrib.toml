@@ -44,7 +44,7 @@ suffix   = "40m"
 
 [[test]]
 type      = "contribution"
-lanes     = ["moqt-moq2ts", "moqt-aiomoqt-msfts"]
+lanes     = ["moqt-moq2ts", "moqt-aiomoqt-msfts", "moqt-moq2ts-aiomoqt", "moqt-aiomoqt-moq2ts"]
 profiles  = ["random-loss", "transcontinental", "longhaul-lossy", "intercontinental-bad"]
 source    = "mpeg2-20m"
 relay     = "aiomoqt"

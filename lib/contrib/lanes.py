@@ -26,6 +26,9 @@ SRT_CRYPTO = {'none': '', 'aes-ctr': f'&passphrase={SRT_PASSPHRASE}&pbkeylen=16'
 SRT_FEC = {'none': '', 'fec-10x5': '&packetfilter=fec,cols:10,rows:5,layout:staircase,arq:onreq',
            'fec-row10': '&packetfilter=fec,cols:10,rows:1,arq:always'}
 PY = 'python3 /contrib/bin'
+PUB_MEDIA = 'python -m aiomoqt.tools.pub_media'
+SUB_MEDIA = 'python -m aiomoqt.tools.sub_media'
+STAMP = '$(date +%s%N)'
 
 
 @dataclass
@@ -92,6 +95,26 @@ def playout_cmd(source, playout_ms):
     outs = outputs(playout_ms)
     args = ' '.join(f'--out {b}:{g}:{p}' for name, (g, p, b) in outs.items() if b is not None)
     return f'{PY}/playout.py {source} {args} --raw {OUT}:{outs["raw"][1]} --log /out/playout.jsonl'
+
+
+def moq2ts_receiver(ctx, url, namespace):
+    """moq2ts-receiver dialing `url`, its TS into the PCR-locked playout."""
+    rx = again(f'moq2ts-receiver --url {url} --namespace {namespace} --draft 18 --insecure --out - '
+               '--stats-json /out/moq2ts-receiver.json', 'moq2ts-receiver')
+    return Proc('moq2ts-rcv', 'dst', 'moq2ts', f'{{ {rx}; }} | {playout_cmd("--stdin", ctx.playout_ms)}',
+                'subscriber', settle_s=1)
+
+
+def sub_media_ts(sub, repair_ms=None):
+    """sub_media (command `sub`) writing TS on arrival to the local playout port, reconnecting."""
+    repair = f' --repair {repair_ms}' if repair_ms else ''
+    return again(f'{sub} --ts-out udp://127.0.0.1:{LOCAL_TS}{repair} --analyze -i 5 '
+                 f'--report /out/sub-analyze-{STAMP}.jsonl --arrival-log /out/arrival-{STAMP}.jsonl', 'sub_media')
+
+
+def ts_playout(ctx):
+    """The PCR-locked playout of what sub_media writes to the local playout port."""
+    return Proc('playout', 'dst', 'tools', playout_cmd(f'--udp 127.0.0.1:{LOCAL_TS}', ctx.playout_ms), 'receiver')
 
 
 class Lane:
@@ -287,9 +310,12 @@ class Moq2ts(Moqt):
 
     def procs(self, ctx):
         pub_url, sub_url = self.urls(ctx)
+        return [self.relay_proc(ctx)] + self.pub_procs(ctx, pub_url) + self.receiver_procs(ctx, sub_url)
+
+    def pub_procs(self, ctx, pub_url):
         pub = (f'moq2ts-cli --endpoint {pub_url} --namespace {NAMESPACE} --transparent --draft 18 '
                '--quic-idle-timeout 3000 --insecure')
-        procs = [self.relay_proc(ctx)]
+        procs = []
         if ctx.ingest == 'srt':
             procs.append(Proc('moq2ts-pub', 'src', 'moq2ts', f'{pub} --srt-config /out/srt.json', 'sender', settle_s=1))
             procs.append(Proc('srt-ingest', 'src', 'tools',
@@ -298,17 +324,10 @@ class Moq2ts(Moqt):
         else:
             procs.append(Proc('moq2ts-pub', 'src', 'moq2ts', f'{PY}/udp2pipe.py {GROUP_IN} | {pub} --video /dev/stdin',
                               'sender', settle_s=1))
-        rx = again(f'moq2ts-receiver --url {sub_url} --namespace {NAMESPACE} --draft 18 --insecure --out - '
-                   '--stats-json /out/moq2ts-receiver.json', 'moq2ts-receiver')
-        rx = f'{{ {rx}; }} | {playout_cmd("--stdin", ctx.playout_ms)}'
-
-        procs.append(Proc('moq2ts-rcv', 'dst', 'moq2ts', rx, 'subscriber', settle_s=1))
         return procs
 
-
-PUB_MEDIA = 'python -m aiomoqt.tools.pub_media'
-SUB_MEDIA = 'python -m aiomoqt.tools.sub_media'
-STAMP = '$(date +%s%N)'
+    def receiver_procs(self, ctx, url):
+        return [moq2ts_receiver(ctx, url, NAMESPACE)]
 
 
 class AiomoqtLoc(Moqt):
@@ -429,11 +448,8 @@ class AiomoqtMsfts(AiomoqtLoc):
         return super().pending(features, variant)
 
     def receiver_procs(self, ctx, url, env):
-        repair = f' --repair {ctx.variant["repair"]}' if ctx.variant.get('repair') else ''
-        rx = (f'{self.sub_cmd(url, ctx)} --ts-out udp://127.0.0.1:{LOCAL_TS}{repair} --analyze -i 5 '
-              f'--report /out/sub-analyze-{STAMP}.jsonl --arrival-log /out/arrival-{STAMP}.jsonl')
-        return [self.sub_proc(ctx, self.tls(ctx) + again(rx, 'sub_media'), env),
-                Proc('playout', 'dst', 'tools', playout_cmd(f'--udp 127.0.0.1:{LOCAL_TS}', ctx.playout_ms), 'receiver')]
+        rx = sub_media_ts(self.sub_cmd(url, ctx), ctx.variant.get('repair'))
+        return [self.sub_proc(ctx, self.tls(ctx) + rx, env), ts_playout(ctx)]
 
 
 class AiomoqtDual(AiomoqtMsfts):
@@ -463,4 +479,41 @@ class AiomoqtDual(AiomoqtMsfts):
         return None, f'moqt://127.0.0.1:{MOQT_PORT}/moq-relay'
 
 
-LANES = {cls.name: cls() for cls in (Srt, Rist, Moq2ts, AiomoqtLoc, AiomoqtMsfts, AiomoqtDual)}
+class Moq2tsAiomoqt(Moq2ts):
+    """moq2ts-cli publishes as in moqt-moq2ts; sub_media writes the TS out to the common playout."""
+    name = 'moqt-moq2ts-aiomoqt'
+    needs = {'ts_out': AiomoqtMsfts.needs['ts_out']}
+
+    def pending(self, features, variant=None):
+        return None if features.get('ts_out') else 'aiomoqt lacks sub_media --ts-out'
+
+    def receiver_procs(self, ctx, url):
+        rx = sub_media_ts(f'{SUB_MEDIA} {url} -k --draft 18 -N {NAMESPACE} -t 0')
+        return [Proc('aiomoqt-sub', 'dst', 'aiomoqt', rx, 'subscriber', env=dict(AIOPQUIC_GSO='0'), settle_s=1),
+                ts_playout(ctx)]
+
+
+class AiomoqtMoq2ts(AiomoqtMsfts):
+    """pub_media publishes MSFTS as in moqt-aiomoqt-msfts; moq2ts-receiver writes the TS out to the common
+    playout. moq2ts-receiver only dials, so the lane needs a relay."""
+    name = 'moqt-aiomoqt-moq2ts'
+    needs = {k: AiomoqtMsfts.needs[k] for k in ('ts_udp', 'msfts', 'delivery_timeout')}
+    direct = False
+
+    def variants(self, test, profile):
+        return [dict(relay_variant(test), pub_cc=p, **relay_cc_variant(r), timing=t, **dl)
+                for p, r, t, dl in itertools.product(test.pub_cc, test.relay_cc, test.pub_timing,
+                                                     deadline_variants(test, profile))]
+
+    def pending(self, features, variant=None):
+        missing = [f for f in ('ts_udp', 'msfts') if not features.get(f)]
+        if missing:
+            return f'aiomoqt lacks {", ".join(missing)} (pub_media --ts udp:// and --msfts)'
+        return AiomoqtLoc.pending(self, features, variant)
+
+    def receiver_procs(self, ctx, url, env):
+        return [moq2ts_receiver(ctx, url, self.namespace)]
+
+
+LANES = {cls.name: cls() for cls in (Srt, Rist, Moq2ts, AiomoqtLoc, AiomoqtMsfts, AiomoqtDual, Moq2tsAiomoqt,
+                                     AiomoqtMoq2ts)}
