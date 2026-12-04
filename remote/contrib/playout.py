@@ -47,7 +47,8 @@ class Clock:
 
     def __init__(self):
         self.pid = None
-        self.last = None          # (pcr, byte offset)
+        self.last = None          # (unwrapped pcr, byte offset)
+        self.raw = None           # last PCR as carried, which wraps every 26.5 h
         self.rate = None          # bytes per 27 MHz tick
         self.offset = 0
         self.anchor = None        # (wall ns, pcr)
@@ -63,20 +64,23 @@ class Clock:
             self.pid = pid
         if pcr is not None and pid == self.pid:
             if self.last is not None:
-                ticks = tslib.pcr_delta(self.last[0], pcr)
+                ticks = tslib.pcr_delta(self.raw, pcr)
+                ext = self.last[0] + ticks
                 nbytes = self.offset - self.last[1]
                 if ticks <= 0 or (self.rate and abs(ticks - nbytes / self.rate) > REANCHOR_S * tslib.PCR_HZ):
-                    self.anchor = (now, pcr)
+                    self.anchor = (now, ext)
                     self.reanchors += 1
                 elif nbytes:
                     self.rate = nbytes / ticks
             else:
-                self.anchor = (now, pcr)
-            self.last = (pcr, self.offset)
+                ext = pcr
+                self.anchor = (now, ext)
+            self.raw = pcr
+            self.last = (ext, self.offset)
             if self.rate and self.pending:
                 base = self.offset
                 for p, off in self.pending:
-                    resolved.append((p, pcr - (base - off) / self.rate))
+                    resolved.append((p, ext - (base - off) / self.rate))
                 self.pending = []
         m = None
         if self.last is not None and self.rate:
@@ -87,8 +91,9 @@ class Clock:
         return m, resolved
 
     def due_ns(self, m, buffer_ns):
+        """Wall time to send media time m, in unwrapped PCR ticks."""
         wall, pcr = self.anchor
-        return wall + int(tslib.pcr_delta(pcr, int(m) % tslib.PCR_WRAP) * 1000 / 27) + buffer_ns
+        return wall + int((m - pcr) * 1000 / 27) + buffer_ns
 
 
 def flush(outs, chunk):
@@ -239,7 +244,7 @@ def main(argv=None):
                     continue
                 payload = b''.join(chunk)
                 if settle_at and now >= settle_at:
-                    clock.anchor = (now, int(chunk_m) % tslib.PCR_WRAP)
+                    clock.anchor = (now, chunk_m)
                     settle_at = 0
                 for o in outs:
                     due = clock.due_ns(chunk_m, o.buffer_ns)

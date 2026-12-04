@@ -181,6 +181,14 @@ class Playout(unittest.TestCase):
         self.assertEqual(due - clock.anchor[0], int((meta[1][0] - clock.anchor[1]) * 1000 / 27) + 300_000_000)
 
 
+    def test_due_time_holds_across_the_pcr_wrap(self):
+        clock, hour = playout.Clock(), 3600 * tslib.PCR_HZ
+        start = tslib.PCR_WRAP - 2 * hour
+        for i in range(20):                              # one PCR an hour of media, across the wrap
+            m, _ = clock.media_time(packet(VPID, pcr=(start + i * hour) % tslib.PCR_WRAP), 0)
+        self.assertEqual(clock.reanchors, 0)
+        self.assertEqual(clock.due_ns(m, 0) - clock.anchor[0], 19 * 3600 * 10**9)
+
     def test_discontinuity_sends_what_is_queued(self):
         a, _ = stream(50, pcr_shift=3600 * 27_000_000)
         b, _ = stream(50)
