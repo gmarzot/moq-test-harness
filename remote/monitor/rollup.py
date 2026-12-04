@@ -3,7 +3,8 @@
 
   rollup.py DIR [--loop SECONDS] [--live SECONDS]
 
-DIR/monitor.json (written by `moqbench monitor deploy`) lists the lanes. Inputs per lane:
+DIR/monitor.json (written by `moqbench monitor deploy`) lists the lanes, their display labels and the run
+(source, path, builds). Inputs per lane:
   relay, moqt: lanes/<lane>/data/*.jsonl[.gz]  sub_media --analyze rows (-i 1), stamped with 'wall'
   moqt, srt:   lanes/<lane>/tap/<run>/<tap>-sec.csv and -gaps.csv; moqt also playout.jsonl, srt also
                srt-rcv.json (srt-live-transmit -pf:json stats)
@@ -13,7 +14,7 @@ DIR/events.tsv holds source events, one a line: START END LANES LABEL (epoch sec
 A view is one lane at one playout buffer D. A second of a view is errored when it has no data, a
 continuity error, a lost object or missing group, an output gap, a late packet or break at D, or no
 report while the lane was running. Writes DIR/www/data/{status,minutes,seconds,events}.json; the per-second
-strip marks source seconds S.
+strip marks source seconds S, and events.json keeps the newest EVENTS_PER_VIEW errored stretches per view.
 
 With --live, new lines are read every --live seconds and DIR/www/data/live.json holds the last LIVE_S
 seconds per lane; the full outputs above are written every --loop seconds.
@@ -44,6 +45,7 @@ STATE_VERSION = 1
 LIVE_S = 300        # seconds kept per lane for live.json
 LIVE_EDGE_S = 2     # newest seconds left out of live.json while their rows arrive
 DAY = 86400
+EVENTS_PER_VIEW = 500
 
 ERR_T = bytes(1 if (b & ERR) and (b & (OBS | DOWN)) else 0 for b in range(256))
 OBS_T = bytes(1 if b & (OBS | DOWN) else 0 for b in range(256))
@@ -461,11 +463,15 @@ class Rollup:
             self.write(now)
 
     # outputs
+    def lanes_meta(self):
+        return [dict(name=x['name'], kind=x['kind'], label=x.get('label') or x['name'], detail=x.get('detail', ''))
+                for x in self.spec['lanes']]
+
     def live_data(self, now):
         end = int(now) - LIVE_EDGE_S
         ts = list(range(end - LIVE_S + 1, end + 1))
         lanes = []
-        for lane in self.spec['lanes']:
+        for lane, meta in zip(self.spec['lanes'], self.lanes_meta()):
             name, kind = lane['name'], lane['kind']
             ring = self.live[name]
             slots = [ring.get(s) for s in ts]
@@ -473,7 +479,8 @@ class Rollup:
             def col(k, digits=None):
                 return [None if x is None or x.get(k) is None else
                         (x[k] if digits is None else round(x[k], digits)) for x in slots]
-            out = dict(name=name, kind=kind, buffers=lane['buffers'], last=ring.last,
+            out = dict(name=name, kind=kind, label=meta['label'], detail=meta['detail'], buffers=lane['buffers'],
+                       last=ring.last,
                        mbps=[None if x is None or x.get('bytes') is None else round(x['bytes'] * 8e-6, 3)
                              for x in slots],
                        d50=col('d50', 1), d99=col('d99', 1), e2e=col('e2e', 1), lost=col('lost'),
@@ -490,7 +497,8 @@ class Rollup:
                 out['srt'] = {k: [r[i] for r in rows] for i, k in enumerate(
                     ('t', 'rtt', 'mbps', 'lost', 'retrans', 'dropped', 'belated', 'ms_buf'))}
             lanes.append(out)
-        return dict(generated=round(now, 1), monitor=self.spec.get('name'), t=ts, lanes=lanes,
+        return dict(generated=round(now, 1), monitor=self.spec.get('name'), run=self.spec.get('run') or {}, t=ts,
+                    lanes=lanes,
                     buffers=sorted({d for lane in self.spec['lanes'] for d in lane['buffers']}))
 
     def write_live(self, now):
@@ -506,7 +514,8 @@ class Rollup:
         os.makedirs(out, exist_ok=True)
         edge = int(now) - EDGE_S
         srcs, labels = self.sources(now)
-        status = dict(generated=round(now, 1), monitor=self.spec.get('name'), views=[], sources=labels,
+        status = dict(generated=round(now, 1), monitor=self.spec.get('name'), run=self.spec.get('run') or {},
+                      lanes=self.lanes_meta(), views=[], sources=labels,
                       buffers=sorted({d for lane in self.spec['lanes'] for d in lane['buffers']}))
         seconds, events = {}, []
         for v, s in self.views.items():
@@ -528,12 +537,14 @@ class Rollup:
                 start = max(s.first, edge - 7 * DAY)
                 span = s.span(start, edge)
                 mask = span.translate(ERR_T)
+                ev = []
                 for m in re.finditer(rb'\x01+', mask):
                     sub = span[m.start():m.end()]
                     t0, t1 = start + m.start(), start + m.end()
-                    events.append(dict(view=v, start=t0, seconds=t1 - t0,
-                                       causes=[n for n, bit in CAUSES if any(x & bit for x in sub)],
-                                       source=covered(t0, t1, srcs[lane])))
+                    ev.append(dict(view=v, start=t0, seconds=t1 - t0,
+                                   causes=[n for n, bit in CAUSES if any(x & bit for x in sub)],
+                                   source=covered(t0, t1, srcs[lane])))
+                events += ev[-EVENTS_PER_VIEW:]
         events.sort(key=lambda e: -e['start'])
         minutes = dict(views={}, lanes={})
         t_lo = (edge - 7 * DAY) // 60
@@ -559,7 +570,7 @@ class Rollup:
                 e2e=[round(r['e2e_sum'] / r['e2e_n'], 1) if r['e2e_n'] else None for _, r in rows],
                 exits=[r['exits'] for _, r in rows])
         for name, data in (('status', status), ('seconds', dict(edge=edge, views=seconds)),
-                           ('minutes', minutes), ('events', events[:500])):
+                           ('minutes', minutes), ('events', events)):
             tmp = os.path.join(out, f'{name}.json.tmp')
             with open(tmp, 'w') as f:
                 json.dump(data, f, separators=(',', ':'))

@@ -1,4 +1,5 @@
 """moqbench monitor: spec checks, generated scripts and units, and the per-second rollup."""
+import collections
 import datetime
 import json
 import os
@@ -82,10 +83,23 @@ class SpecTest(unittest.TestCase):
             'moqt without buffers': SPEC.replace('buffers = [500]\n', ''),
             'bad name': SPEC.replace('name = "moqt"\n', 'name = "MoQT"\n'),
             'unknown key': SPEC.replace('rtt_ms = 60', 'rtt_ms = 60\nlatency = 1'),
+            'label not a string': SPEC.replace('rtt_ms = 60', 'rtt_ms = 60\nlabel = 5'),
+            'label too long': SPEC.replace('rtt_ms = 60', f'rtt_ms = 60\nlabel = "{"x" * 49}"'),
+            'detail on two lines': SPEC.replace('rtt_ms = 60', 'rtt_ms = 60\ndetail = "a\\nb"'),
+            'path too long': SPEC.replace('name = "t"\n', f'name = "t"\npath = "{"x" * 121}"\n'),
         }
         for why, text in bad.items():
             with self.subTest(why), self.assertRaises(spec.SpecError):
                 load(text)
+
+
+    def test_labels_and_path(self):
+        mon = load(SPEC.replace('name = "t"\n', 'name = "t"\npath = "sender → receiver, long path"\n')
+                   .replace('rtt_ms = 60', 'rtt_ms = 60\nlabel = " SRT, direct "\ndetail = "latency 500 ms"'))
+        self.assertEqual(mon.path, 'sender → receiver, long path')
+        self.assertEqual((mon.lanes[3].label, mon.lanes[3].detail), ('SRT, direct', 'latency 500 ms'))
+        self.assertEqual((mon.lanes[0].label, mon.lanes[0].detail), ('', ''))
+        self.assertEqual(load().path, '')
 
 
 class ScriptTest(unittest.TestCase):
@@ -150,6 +164,40 @@ class ScriptTest(unittest.TestCase):
         self.assertTrue(all(u.startswith('# moqmon-hash ') for u in units.values()))
         self.assertEqual(json.loads(files['monitor.json'])['lanes'][3], dict(name='srt-500', kind='srt', buffers=[500]))
 
+    def test_monitor_json_labels_and_run(self):
+        mon = load(SPEC.replace('rtt_ms = 60', 'rtt_ms = 60\nlabel = "SRT, direct"\ndetail = "latency 500 ms"'))
+        builds = {'receiver': {'aiomoqt': '1.0'}, 'sender': {'aiomoqt': '1.0', 'srt': '1.5'}}
+        files, units = deploy.receiver_files(mon, '/home/u', 'u', builds)
+        m = json.loads(files['monitor.json'])
+        self.assertEqual(m['lanes'][3], dict(name='srt-500', kind='srt', buffers=[500], label='SRT, direct',
+                                             detail='latency 500 ms'))
+        self.assertNotIn('label', m['lanes'][0])
+        self.assertEqual(m['run'], dict(source='MPEG-TS, 20 Mb/s mux', path='sender → receiver, 60 ms RTT',
+                                        builds=builds))
+        mon.path = 'a → b'
+        self.assertEqual(deploy.run_info(mon)['path'], 'a → b')
+        # labels change monitor.json, so the rollup restarts and no lane or sender unit does
+        _, plain = deploy.receiver_files(load(), '/home/u', 'u')
+        changed = {n for n in units if units[n].split('\n')[0] != plain[n].split('\n')[0]}
+        self.assertEqual(changed, {'moqmon-t-rx-rollup.service'})
+        self.assertEqual(deploy.sender_files(mon, '/srv', 'gm'), deploy.sender_files(load(), '/srv', 'gm'))
+
+    def test_builds(self):
+        calls = []
+        out = 'aiomoqt 0.15.0\naiopquic 0.8.0\nsrt 1.5.7\n'
+        orig = deploy.ssh
+        deploy.ssh = lambda host, cmd, data=None, check=True: calls.append(cmd) or out
+        try:
+            found = deploy.builds('rx', '/home/u', self.mon.receiver)
+            self.mon.receiver.srt = ''
+            deploy.builds('rx', '/home/u', self.mon.receiver)
+        finally:
+            deploy.ssh = orig
+        self.assertEqual(found, {'aiomoqt': '0.15.0', 'aiopquic': '0.8.0', 'srt': '1.5.7'})
+        self.assertIn('/home/u/venv/bin/python -c ', calls[0])
+        self.assertIn('/opt/srt/bin/srt-live-transmit -version', calls[0])
+        self.assertNotIn('srt-live-transmit', calls[1])
+
     def test_live_feed_and_srt_stats_cadence(self):
         files, _ = deploy.receiver_files(self.mon, '/home/u', 'u')
         self.assertIn('/home/u/mon/bin/rollup.py /home/u/mon --loop 30 --live 5\n', files['run/rollup.sh'])
@@ -213,14 +261,17 @@ def interval(wall, packets=13300, cc=0, lost=0, late=None):
                                                 for d in spec.RELAY_BUFFERS})
 
 
+RUN = dict(source='MPEG-TS, 20 Mb/s mux', path='sender → receiver', builds={'receiver': {'aiomoqt': '1.0'}})
+
+
 class RollupFixture(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         lanes = [dict(name='relay-a', kind='relay', buffers=list(spec.RELAY_BUFFERS)),
                  dict(name='moqt', kind='moqt', buffers=[500]),
-                 dict(name='srt-500', kind='srt', buffers=[500])]
-        (self.root / 'monitor.json').write_text(json.dumps(dict(name='t', lanes=lanes)))
+                 dict(name='srt-500', kind='srt', buffers=[500], label='SRT, direct', detail='latency 500 ms')]
+        (self.root / 'monitor.json').write_text(json.dumps(dict(name='t', lanes=lanes, run=RUN)))
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -316,6 +367,31 @@ class RollupTest(RollupFixture):
         w = self.view(self.run_rollup(T0 + 59 + rollup.EDGE_S + 1), 'srt-500@500')
         self.assertEqual((w['observed'], w['errored'], w['source']), (35, 0, 25))
         self.assertEqual(rollup.union([(5, 9), (0, 3), (2, 4), (9, 10)]), [(0, 4), (5, 10)])
+
+    def test_labels_reach_outputs(self):
+        self.rows('relay-a', [interval(T0 + i + 1.002) for i in range(30)])
+        out = self.run_rollup(T0 + 30 + rollup.EDGE_S + 1)
+        meta = {x['name']: x for x in out['status']['lanes']}
+        self.assertEqual(meta['srt-500'], dict(name='srt-500', kind='srt', label='SRT, direct', detail='latency 500 ms'))
+        self.assertEqual(meta['relay-a'], dict(name='relay-a', kind='relay', label='relay-a', detail=''))
+        self.assertEqual(out['status']['run'], RUN)
+        live = json.loads((self.root / 'www' / 'data' / 'live.json').read_text())
+        lanes = {x['name']: x for x in live['lanes']}
+        self.assertEqual((lanes['srt-500']['label'], lanes['srt-500']['detail']), ('SRT, direct', 'latency 500 ms'))
+        self.assertEqual((lanes['moqt']['label'], lanes['moqt']['detail']), ('moqt', ''))
+        self.assertEqual(live['run'], RUN)
+
+    def test_events_capped_per_view(self):
+        n = rollup.EVENTS_PER_VIEW + 50
+        self.rows('relay-a', [interval(T0 + i + 1.002, cc=i % 2) for i in range(2 * n)])   # n stretches
+        self.tap('srt-500', 'out', [(T0 + i, 1 if i in (3, 7) else 0) for i in range(2 * n)])
+        out = self.run_rollup(T0 + 2 * n + rollup.EDGE_S + 1)
+        per = collections.Counter(e['view'] for e in out['events'])
+        self.assertEqual(per['relay-a@500'], rollup.EVENTS_PER_VIEW)
+        self.assertEqual(per['srt-500@500'], 2)                  # older than every relay stretch, still kept
+        kept = [e['start'] for e in out['events'] if e['view'] == 'relay-a@500']
+        self.assertEqual(min(kept) - T0, 2 * (n - rollup.EVENTS_PER_VIEW) + 1)   # the newest ones
+        self.assertEqual([e['start'] for e in out['events']], sorted((e['start'] for e in out['events']), reverse=True))
 
     def test_covered(self):
         self.assertTrue(rollup.covered(5, 10, [(0, 6), (6, 12)]))

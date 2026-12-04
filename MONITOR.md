@@ -29,6 +29,11 @@ by the same playout and tap code (`remote/contrib/`), over the same path at the 
 
 A `moqt` lane with `repair_ms` runs `sub_media --repair` against a publisher that keeps 30 s of history.
 
+Any lane can carry a `label` (the dashboard's name for it; default: its `name`) and a one-line `detail`, such as
+what runs and which hop is the long one. The dashboard's run line shows the source, the monitor's optional
+`path` (default: the sender to the receiver at a lane's `rtt_ms`), and the package versions `deploy` found on
+each host. Chart PNGs carry the labels and the run line.
+
 A `relay` listener that goes 30 s without media, or with every packet late at its largest buffer, stops and
 subscribes again, as a player re-syncs. A track that ends and comes back, such as a daily publisher restart,
 is picked up that way; the seconds in between are scored.

@@ -62,10 +62,20 @@ main > *, .stack > *, .grid2 > *, .grid3 > *, .tiles > *, .cards > * { min-width
 @keyframes pulse { 70% { box-shadow: 0 0 0 7px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
 @media (prefers-reduced-motion: reduce) { .pulse { animation: none; } }
 .tiles { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 250px), 1fr)); }
-.tile { padding: 12px 14px 10px; display: grid; gap: 8px; }
+.tile { padding: 12px 14px 10px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; align-content: start; }
+.tile .desc, .card .desc { margin-top: -4px; }
 .tile .top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .name { font-weight: 650; display: flex; align-items: center; gap: 7px; min-width: 0; }
-.name span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.name span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.desc { font-size: 12px; color: var(--ink2); line-height: 1.35; overflow-wrap: break-word; }
+.lid { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--ink2); white-space: nowrap; }
+.desc .lid.sep { margin-left: 8px; }
+.tile .top, .card .top { align-items: flex-start; }
+.tile .name span:last-child, .card .name span:last-child { white-space: normal; }
+.tile .name .swatch, .card .name .swatch { margin-top: 5px; align-self: flex-start; }
+.runline { font-size: 12px; color: var(--ink2); margin: 0 0 -14px; display: flex; flex-wrap: wrap; gap: 2px 16px; }
+.runline:empty { display: none; }
+.runline b { color: var(--ink); font-weight: 600; margin-right: 4px; }
 .swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; flex: none; }
 .chip { font-size: 11px; color: var(--ink2); border: 1px solid var(--border); border-radius: 999px; padding: 1px 8px; white-space: nowrap; }
 .state { font-size: 12px; color: var(--ink2); display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
@@ -102,16 +112,17 @@ td.hot { font-weight: 650; }
 .scroll { overflow-x: auto; }
 .empty { color: var(--ink2); font-size: 13px; padding: 10px 2px; }
 .ha { display: grid; gap: 6px; margin-top: 10px; }
-.ha .row { display: grid; grid-template-columns: 120px 1fr; gap: 10px; align-items: center; font-size: 12px; }
+.ha .row { display: grid; grid-template-columns: 190px 1fr; gap: 10px; align-items: center; font-size: 12px; }
 .ha canvas, .strip canvas { width: 100%; height: 14px; display: block; border-radius: 3px; background: var(--wash); image-rendering: pixelated; }
 .ha .stat { font-size: 12px; color: var(--ink2); }
 .cards { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 250px), 1fr)); }
-.card { padding: 12px 14px; }
+.card { padding: 12px 14px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; align-content: start; }
+.card .big, .card .rows { margin-top: 4px; }
 .card .top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .big { font-size: 28px; font-weight: 650; margin: 6px 0 0; letter-spacing: -.01em; }
 .nines { color: var(--ink2); font-size: 13px; }
 .rows { margin-top: 8px; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 10px; font-size: 12px; color: var(--ink2); font-variant-numeric: tabular-nums; }
-.strip { display: grid; grid-template-columns: 160px 1fr; gap: 5px 10px; align-items: center; font-size: 12px; }
+.strip { display: grid; grid-template-columns: 190px 1fr; gap: 5px 10px; align-items: center; font-size: 12px; }
 #tip { position: fixed; z-index: 20; pointer-events: none; background: var(--surface); color: var(--ink); border: 1px solid var(--border);
   border-radius: 8px; box-shadow: 0 6px 20px rgba(0, 0, 0, .14); padding: 7px 9px; font-size: 12px; display: none; min-width: 140px; }
 #tip .when { color: var(--ink2); margin-bottom: 4px; font-variant-numeric: tabular-nums; }
@@ -120,7 +131,7 @@ td.hot { font-weight: 650; }
 #tip .r span:last-child { color: var(--ink2); }
 .u-over { cursor: crosshair; }
 @media (max-width: 560px) {
-  .strip { grid-template-columns: 90px 1fr; } .ha .row { grid-template-columns: 1fr; }
+  .strip { grid-template-columns: 1fr; gap: 2px; } .strip canvas { margin-bottom: 6px; } .ha .row { grid-template-columns: 1fr; }
   .metric { grid-template-columns: 1fr 96px; } .metric svg { width: 96px; }
   h1 { font-size: 16px; }
 }
@@ -136,6 +147,7 @@ td.hot { font-weight: 650; }
   </div>
 </div></header>
 <main>
+  <div class="runline" id="run"></div>
   <section id="live">
     <h2><span class="pulse" id="pulse"></span>Live</h2>
     <p class="lede" id="live-sub">last 5 minutes, one point a second, refreshed every 5 s</p>
@@ -210,7 +222,7 @@ const $ = id => document.getElementById(id);
 const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 const store = {get(k, d) { try { return localStorage.getItem(k) || d; } catch (e) { return d; } },
                set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }};
-let data = {}, live = null, laneOrder = [];
+let data = {}, live = null, laneOrder = [], meta = {}, run = {};
 const charts = {};
 
 const utc = t => new Date(t * 1000).toISOString().replace('T', ' ').slice(0, 19);
@@ -241,6 +253,22 @@ function laneColor(name) {
   return css(i >= 0 && i < 8 ? `--s${i + 1}` : '--ink2');
 }
 function setLanes(names) { if (names.length >= laneOrder.length) laneOrder = names; }
+// Display label and one-line detail per lane id; a lane without a label shows its id.
+function setMeta(lanes) { for (const l of lanes) meta[l.name] = {label: l.label || l.name, detail: l.detail || ''}; }
+const lab = name => meta[name]?.label || name;
+function desc(name) {
+  const m = meta[name] || {}, id = m.label && m.label !== name ? `<span class="lid${m.detail ? ' sep' : ''}">${esc(name)}</span>` : '';
+  return m.detail || id ? `<div class="desc">${esc(m.detail || '')}${id}</div>` : '';
+}
+function runParts() {
+  const b = run.builds || {}, pk = h => Object.entries(h || {}).map(([k, v]) => `${k} ${v}`).join(', ');
+  const same = b.sender && pk(b.sender) === pk(b.receiver);
+  return [['Source', run.source], ['Path', run.path],
+          [same ? 'Builds' : 'Receiver', pk(b.receiver)], ['Sender', same ? '' : pk(b.sender)]].filter(([, v]) => v);
+}
+function renderRun() {
+  $('run').innerHTML = runParts().map(([k, v]) => `<span><b>${k}</b>${esc(v)}</span>`).join('');
+}
 
 function legend(el, series) {
   el.innerHTML = series.length < 2 ? '' : series.map(s =>
@@ -341,7 +369,7 @@ function plot(id, spec) {
   }
 }
 
-// PNG export: the chart redrawn at twice the pixels, with title, legend and UTC range on a solid background.
+// PNG export: the chart at twice the pixels; title, legend and UTC range above, run line below, solid background.
 async function exportPng(id) {
   const c = charts[id];
   if (!c) return;
@@ -366,9 +394,16 @@ async function exportPng(id) {
     const p = [x, rows - 1]; x += w; return p;
   });
   const top = PAD + 34 + 24 + rows * 22 + (rows ? 10 : 0);
-  out.width = W * S; out.height = (top + H + PAD - 8) * S;
+  const foot = [];
+  for (const [k, v] of runParts()) {
+    const t = `${k}: ${v}`, line = foot.length ? `${foot[foot.length - 1]}  ·  ${t}` : t;
+    if (foot.length && ctx.measureText(line).width <= W - 2 * PAD) foot[foot.length - 1] = line;
+    else foot.push(t);
+  }
+  const footH = foot.length ? 14 + foot.length * 20 : 0;
+  out.width = W * S; out.height = (top + H + footH + PAD - 8) * S;
   ctx.scale(S, S);
-  ctx.fillStyle = css('--surface'); ctx.fillRect(0, 0, W, top + H + PAD);
+  ctx.fillStyle = css('--surface'); ctx.fillRect(0, 0, W, top + H + footH + PAD);
   ctx.textBaseline = 'alphabetic';
   ctx.fillStyle = css('--ink'); ctx.font = `600 22px ${SANS}`;
   ctx.fillText(title, PAD, PAD + 20);
@@ -385,6 +420,8 @@ async function exportPng(id) {
     ctx.fillStyle = css('--ink'); ctx.fillText(s.label, lx + 22, ly);
   });
   ctx.drawImage(u.ctx.canvas, PAD, top, W - 2 * PAD, H);
+  ctx.fillStyle = css('--ink2'); ctx.font = `13px ${SANS}`;
+  foot.forEach((t, i) => ctx.fillText(t, PAD, top + H + 24 + i * 20));
   u.destroy(); box.remove();
   out.toBlob(b => {
     const a = document.createElement('a');
@@ -445,8 +482,8 @@ function renderTiles() {
       .filter(([, a]) => a).map(([n, a]) => `${n} ${num(sumLast(a, 60) ?? 0, 0)}`).join(' · ');
     const ha = l.ha ? ` · HA` : '';
     return `<div class="tile">
-      <div class="top"><span class="name"><span class="swatch" style="background:${color}"></span><span>${esc(l.name)}</span></span>
-        <span class="chip">${KIND[l.kind] || l.kind}${ha}</span></div>
+      <div class="top"><span class="name" title="${esc(lab(l.name))}"><span class="swatch" style="background:${color}"></span><span>${esc(lab(l.name))}</span></span>
+        <span class="chip">${KIND[l.kind] || l.kind}${ha}</span></div>${desc(l.name)}
       <div class="state"><span class="dot" style="background:${css(ok ? '--good' : '--critical')}"></span>${state}${l.last ? ` · ${hms(l.last)} UTC` : ''}</div>
       <div class="metric"><div><div class="lab">Received</div><div class="val">${num(lastVal(l.mbps, 5), 2)}<small>Mb/s</small></div></div>${spark(l.mbps, color, true)}</div>
       <div class="metric"><div><div class="lab">${second.lab}</div><div class="val">${num(second.v, 1)}<small>${second.u}</small></div></div>${spark(second.s, color, second.zero)}</div>
@@ -471,7 +508,7 @@ function renderLive() {
     (fresh ? '' : ` · feed is ${fmtDur(Math.round(Date.now() / 1000 - now))} old`);
   renderTiles();
   const at = live.lanes.filter(l => l.buffers.includes(d));
-  const S = (ls, f) => ls.map(l => ({label: l.name, color: laneColor(l.name), data: f(l)}));
+  const S = (ls, f) => ls.map(l => ({label: lab(l.name), color: laneColor(l.name), data: f(l)}));
   const kinds = new Set(at.map(l => l.kind));
   $('h2h-title').textContent = `Head to head at D = ${d} ms` + (kinds.has('srt') ? '' : ' (no SRT lane at this buffer)');
   legend($('h2h-legend'), S(at, () => []));
@@ -508,7 +545,7 @@ function renderLateTable(lanes) {
     return `<td class="n ${m5 ? 'hot' : 'zero'}" title="last 60 s: ${m1}, last 5 min: ${m5}">${num(m5, 0)}</td>`;
   };
   $('m-latetab').innerHTML = `<table><thead><tr><th>Lane</th>${ds.map(d => `<th class="n">${d} ms</th>`).join('')}</tr></thead><tbody>${
-    lanes.map(l => `<tr><td><span class="swatch" style="background:${laneColor(l.name)}"></span> ${esc(l.name)}</td>${ds.map(d => cell(l, d)).join('')}</tr>`).join('')
+    lanes.map(l => `<tr><td><span class="swatch" style="background:${laneColor(l.name)}"></span> ${esc(lab(l.name))}</td>${ds.map(d => cell(l, d)).join('')}</tr>`).join('')
   }</tbody></table><div class="sub" style="margin-top:6px">sum over the last 5 minutes; hover a cell for the last 60 s</div>`;
 }
 
@@ -522,7 +559,7 @@ function renderHa(lanes) {
     const cur = lastVal(h.active), sw5 = sumLast(h.switches, 300) ?? 0, up = lastVal(h.up);
     const wrap = document.createElement('div');
     wrap.className = 'ha';
-    wrap.innerHTML = `<div class="row"><span class="name"><span class="swatch" style="background:${laneColor(l.name)}"></span><span>${esc(l.name)}</span></span>
+    wrap.innerHTML = `<div class="row"><span class="name" title="${esc(lab(l.name))}"><span class="swatch" style="background:${laneColor(l.name)}"></span><span>${esc(lab(l.name))}</span></span>
       <span class="stat">active <b>${cur == null ? 'none' : 'relay ' + (cur + 1)}</b> · switches in 5 min <b>${sw5}</b> · up <b>${up ?? '–'}/${h.relays.length}</b></span></div>
       <div class="row"><span class="stat">active relay</span><canvas width="${n}" height="1"></canvas></div>
       <div class="legend">${h.relays.map((u, i) => `<span class="key"><span class="swatch" style="background:${roleColor[Math.min(i, 2)]}"></span>relay ${i + 1} · ${esc(host(u))}</span>`).join('')}
@@ -535,7 +572,7 @@ function renderHa(lanes) {
       if (h.switches[i]) ctx.fillStyle = css('--ink');
       ctx.fillRect(i, 0, 1, 1);
     }
-    cv.title = `${l.name}: active relay per second, ${hms(live.t[0])}–${hms(live.t[n - 1])} UTC`;
+    cv.title = `${lab(l.name)}: active relay per second, ${hms(live.t[0])}–${hms(live.t[n - 1])} UTC`;
     el.append(wrap);
   }
 }
@@ -551,8 +588,8 @@ function renderCards() {
     const nines = win.errored ? `${win.nines} nines` :
       (win.observed ? `no errored second in ${fmtDur(win.observed)}${win.nines95 != null ? ` · ≥ ${win.nines95} nines (95 %)` : ''}` : 'no data yet');
     const causes = Object.entries(win.causes || {}).filter(([, n]) => n).map(([k, n]) => `${k} ${n}`).join(' · ') || '–';
-    return `<div class="card"><div class="top"><span class="name"><span class="swatch" style="background:${laneColor(v.lane)}"></span><span>${esc(v.lane)}</span></span>
-      <span class="chip">${KIND[v.kind] || v.kind}</span></div>
+    return `<div class="card"><div class="top"><span class="name" title="${esc(lab(v.lane))}"><span class="swatch" style="background:${laneColor(v.lane)}"></span><span>${esc(lab(v.lane))}</span></span>
+      <span class="chip">${KIND[v.kind] || v.kind}</span></div>${desc(v.lane)}
       <div class="big">${fmtPct(win.availability)}</div><div class="nines">${nines}</div>
       <div class="rows"><span>errored</span><span>${win.errored ?? 0} s of ${fmtDur(win.observed || 0)}${win.source ? ` · source ${win.source} s` : ''}</span>
       <span>causes</span><span>${causes}</span>
@@ -568,7 +605,8 @@ function renderStrip() {
     const s = data.seconds.views[v.view] || '';
     const label = document.createElement('div');
     label.className = 'name';
-    label.innerHTML = `<span class="swatch" style="background:${laneColor(v.lane)}"></span><span>${esc(v.lane)}</span>`;
+    label.title = lab(v.lane) === v.lane ? v.lane : `${lab(v.lane)} (${v.lane})`;
+    label.innerHTML = `<span class="swatch" style="background:${laneColor(v.lane)}"></span><span>${esc(lab(v.lane))}</span>`;
     const cv = document.createElement('canvas');
     cv.width = 3600; cv.height = 1;
     const ctx = cv.getContext('2d');
@@ -577,7 +615,7 @@ function renderStrip() {
       ctx.fillStyle = col[s[i]] || col['.'];
       ctx.fillRect(i, 0, 1, 1);
     }
-    cv.title = `${v.view}: last hour to ${utc(data.seconds.edge)} UTC`;
+    cv.title = `${lab(v.lane)} at ${v.D} ms: last hour to ${utc(data.seconds.edge)} UTC`;
     $('strip').append(label, cv);
   }
   $('causes').innerHTML = CAUSES.map(([, n, v]) => `<span class="key"><span class="swatch" style="background:${css(v)}"></span>${n}</span>`).join('');
@@ -595,13 +633,13 @@ function renderCharts() {
   let xs = xsOf(vs.map(v => data.minutes.views[v.view]));
   plot('c-es', {...base, xs, digits: 0, zero: true, step: true, integer: true, series: vs.filter(v => data.minutes.views[v.view]).map(v => {
     const src = data.minutes.views[v.view];
-    return {label: v.lane, color: laneColor(v.lane), data: align(xs, src)(i => src.es[i])};
+    return {label: lab(v.lane), color: laneColor(v.lane), data: align(xs, src)(i => src.es[i])};
   })});
   const lanes = [...new Set(vs.map(v => v.lane))];
-  legend($('hist-legend'), lanes.map(l => ({label: l, color: laneColor(l)})));
+  legend($('hist-legend'), lanes.map(l => ({label: lab(l), color: laneColor(l)})));
   xs = xsOf(lanes.map(l => data.minutes.lanes[l]));
   const laneSeries = key => lanes.filter(l => data.minutes.lanes[l] && data.minutes.lanes[l][key].some(x => x != null && x !== 0))
-    .map(l => { const src = data.minutes.lanes[l]; return {label: l, color: laneColor(l), data: align(xs, src)(i => src[key][i])}; });
+    .map(l => { const src = data.minutes.lanes[l]; return {label: lab(l), color: laneColor(l), data: align(xs, src)(i => src[key][i])}; });
   plot('c-rate', {...base, xs, digits: 2, zero: true, series: laneSeries('mbps')});
   plot('c-delay', {...base, xs, digits: 1, series: laneSeries('d99')});
   plot('c-e2e', {...base, xs, digits: 1, series: laneSeries('e2e')});
@@ -611,11 +649,11 @@ function renderEvents() {
   const names = new Set(views().map(v => v.view)), lo = data.status.generated - RANGE[$('range').value];
   const ev = data.events.filter(e => names.has(e.view) && e.start >= lo && !e.source).slice(0, 100);
   $('events').innerHTML = ev.length ? `<table><thead><tr><th>Start (UTC)</th><th>Lane</th><th class="n">Seconds</th><th>Causes</th></tr></thead><tbody>${
-    ev.map(e => { const l = e.view.split('@')[0]; return `<tr><td>${utc(e.start)}</td><td><span class="swatch" style="background:${laneColor(l)}"></span> ${esc(l)}</td><td class="n">${e.seconds}</td><td>${e.causes.join(', ')}</td></tr>`; }).join('')}</tbody></table>`
+    ev.map(e => { const l = e.view.split('@')[0]; return `<tr><td>${utc(e.start)}</td><td><span class="swatch" style="background:${laneColor(l)}"></span> ${esc(lab(l))}</td><td class="n">${e.seconds}</td><td>${e.causes.join(', ')}</td></tr>`; }).join('')}</tbody></table>`
     : '<div class="empty">No errored second in this range.</div>';
   const src = data.status.sources || [];
   $('sources').innerHTML = src.length ? `<table><thead><tr><th>Start (UTC)</th><th>End</th><th>Lanes</th><th>Label</th></tr></thead><tbody>${
-    src.slice().reverse().map(s => `<tr><td>${utc(s.start)}</td><td>${utc(s.end)}</td><td>${esc(s.lanes.join(', '))}</td><td>${esc(s.label)}</td></tr>`).join('')}</tbody></table>`
+    src.slice().reverse().map(s => `<tr><td>${utc(s.start)}</td><td>${utc(s.end)}</td><td>${esc(s.lanes.map(lab).join(', '))}</td><td>${esc(s.label)}</td></tr>`).join('')}</tbody></table>`
     : '<div class="empty">None recorded. Their seconds are left out of availability.</div>';
 }
 
@@ -632,6 +670,7 @@ function header() {
   if (live) bits.push(`live to ${hms(live.t[live.t.length - 1])} UTC`);
   if (data.seconds) bits.push(`scored to ${utc(data.seconds.edge)} UTC`);
   $('gen').textContent = bits.join(' · ') || 'waiting for the first rollup…';
+  renderRun();
 }
 
 function buffers(list) {
@@ -650,6 +689,8 @@ async function loadLive() {
   try {
     live = await get('live');
     setLanes(live.lanes.map(l => l.name));
+    setMeta(live.lanes);
+    run = live.run || run;
     buffers(live.buffers);
     header(); renderLive();
   } catch (e) {
@@ -662,6 +703,8 @@ async function loadFull() {
     const [status, seconds, minutes, events] = await Promise.all(['status', 'seconds', 'minutes', 'events'].map(get));
     data = {status, seconds, minutes, events};
     setLanes([...new Set(status.views.map(v => v.lane))]);
+    setMeta(status.lanes || []);
+    if (!live) run = status.run || run;
     if (!live) buffers(status.buffers);
     header(); renderHistory();
   } catch (e) {
