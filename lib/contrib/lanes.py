@@ -18,6 +18,7 @@ OUT = topology.GROUP_OUT
 SRT_PORT, RIST_PORT, MOQT_PORT, ADMIN_PORT, INGEST_PORT, LOCAL_TS = 9000, 8193, 4433, 4500, 23106, 6010
 NAMESPACE = 'test/spts'
 REPAIR_HISTORY_S = 30    # seconds of the stream a repairing publisher keeps for FETCH
+MSFTS_PACKETS = 7        # pub_media's default TS packets per MSFTS object
 SRT_PASSPHRASE = 'moqbench-contribution'
 # SRT encryption per variant: URI options added on both ends.
 SRT_CRYPTO = {'none': '', 'aes-ctr': f'&passphrase={SRT_PASSPHRASE}&pbkeylen=16',
@@ -253,6 +254,11 @@ def repair_variants(test, profile):
     return per_budget('repair', test.sub_repair, test, profile)
 
 
+def packets_variants(test):
+    """MSFTS TS packets per object as variant keys, left out for the default."""
+    return [{} if n == MSFTS_PACKETS else {'pkts': n} for n in test.msfts_packets]
+
+
 def self_signed_tls():
     """Shell that writes a self-signed certificate to /tmp/cert.pem and /tmp/priv.key, ahead of a
     listener's command."""
@@ -414,13 +420,14 @@ class AiomoqtMsfts(AiomoqtLoc):
              'delivery_timeout': AiomoqtLoc.needs['delivery_timeout'],
              'repair': ('aiomoqt', f'{SUB_MEDIA} -h', '--repair')}
     namespace = 'test/msfts'
-    pub_extra = ' --msfts --msfts-packets 7'
+    pub_extra = f' --msfts --msfts-packets {MSFTS_PACKETS}'
 
     def variants(self, test, profile):
-        return [dict(relay_variant(test), pub_cc=p, **relay_cc_variant(r), timing=t, **dl, **rp)
-                for p, r, t, dl, rp in itertools.product(test.pub_cc, test.relay_cc, test.pub_timing,
-                                                         deadline_variants(test, profile),
-                                                         repair_variants(test, profile))]
+        return [dict(relay_variant(test), pub_cc=p, **relay_cc_variant(r), timing=t, **dl, **rp, **pk)
+                for p, r, t, dl, rp, pk in itertools.product(test.pub_cc, test.relay_cc, test.pub_timing,
+                                                             deadline_variants(test, profile),
+                                                             repair_variants(test, profile),
+                                                             packets_variants(test))]
 
     def pub_cmd(self, ctx, url):
         cmd = super().pub_cmd(ctx, url)
@@ -428,6 +435,8 @@ class AiomoqtMsfts(AiomoqtLoc):
             cmd = cmd.replace(self.pub_extra, self.pub_extra + ' --timestamp-mapping')
         if ctx.variant.get('repair'):
             cmd = cmd.replace(self.pub_extra, f'{self.pub_extra} --fetch-history {REPAIR_HISTORY_S * ctx.tier.mux_bps // 8}')
+        if ctx.variant.get('pkts'):
+            cmd = cmd.replace(self.pub_extra, f' --msfts --msfts-packets {ctx.variant["pkts"]}')
         return cmd
 
     def in_tap_hash(self, ctx):
@@ -501,9 +510,10 @@ class AiomoqtMoq2ts(AiomoqtMsfts):
     direct = False
 
     def variants(self, test, profile):
-        return [dict(relay_variant(test), pub_cc=p, **relay_cc_variant(r), timing=t, **dl)
-                for p, r, t, dl in itertools.product(test.pub_cc, test.relay_cc, test.pub_timing,
-                                                     deadline_variants(test, profile))]
+        return [dict(relay_variant(test), pub_cc=p, **relay_cc_variant(r), timing=t, **dl, **pk)
+                for p, r, t, dl, pk in itertools.product(test.pub_cc, test.relay_cc, test.pub_timing,
+                                                         deadline_variants(test, profile),
+                                                         packets_variants(test))]
 
     def pending(self, features, variant=None):
         missing = [f for f in ('ts_udp', 'msfts') if not features.get(f)]
