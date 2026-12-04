@@ -167,6 +167,8 @@ labelled envelope. A profile's `role` says which it is: `control`, `realistic`, 
 | `moqt-aiomoqt-loc` | `pub_media --ts udp://@…` (LOC) → moqx | `sub_media --frame-log` (sha1 per frame) |
 | `moqt-aiomoqt-msfts` | `pub_media --ts udp://@… --msfts --msfts-packets 7` → moqx | `sub_media --ts-out` → PCR-locked playout |
 | `moqt-aiomoqt-dual` | `pub_media` to one aiomoqt-relay over two paths | `sub_media --ts-out` → playout |
+| `moqt-moq2ts-aiomoqt` | as `moqt-moq2ts` | `sub_media --ts-out` → PCR-locked playout |
+| `moqt-aiomoqt-moq2ts` | as `moqt-aiomoqt-msfts` | `moq2ts-receiver --draft 18` → PCR-locked playout |
 
 **SRT** sets `-chunk:1316` and `lossmaxttl=32` on both ends, and takes its input from UDP, never a
 pipe. Its buffers and flight window hold at least (latency + RTT + 1 s) of input at 1.5×, doubled.

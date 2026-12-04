@@ -303,6 +303,36 @@ class Lanes(unittest.TestCase):
         dual = lanes.LANES['moqt-aiomoqt-dual']
         self.assertEqual((dual.relay_ns(c), dual.relay_impl(ctx({}))), ('dst', 'aiomoqt'))
 
+    def test_mixed_lanes(self):
+        t = make_test(lanes=['moqt-moq2ts-aiomoqt', 'moqt-aiomoqt-moq2ts'], sub_repair=['none', 'half'])
+        p = profiles.load('transcontinental')
+        m2a, a2m = lanes.LANES['moqt-moq2ts-aiomoqt'], lanes.LANES['moqt-aiomoqt-moq2ts']
+        self.assertEqual(m2a.variants(t, p), lanes.LANES['moqt-moq2ts'].variants(t, p))
+        msfts = [v for v in lanes.LANES['moqt-aiomoqt-msfts'].variants(t, p) if 'repair' not in v]
+        self.assertEqual(a2m.variants(t, p), msfts)
+        feats = dict(ts_udp=True, msfts=True, ts_out=True)
+        procs = {x.name: x for x in m2a.procs(ctx(dict(relay_cc='bbr2'), features=feats))}
+        self.assertIn('--namespace test/spts', procs['moq2ts-pub'].cmd)
+        sub = procs['aiomoqt-sub']
+        self.assertEqual((sub.ns, sub.image, sub.stage), ('dst', 'aiomoqt', 'subscriber'))
+        self.assertIn('sub_media moqt://10.79.1.10:4433/moq-relay -k --draft 18 -N test/spts -t 0 '
+                      '--ts-out udp://127.0.0.1:6010', sub.cmd)
+        self.assertIn('--udp 127.0.0.1:6010 --out 300:239.79.0.2:6000', procs['playout'].cmd)
+        self.assertNotIn('moq2ts-rcv', procs)
+        self.assertEqual(m2a.pending({}), 'aiomoqt lacks sub_media --ts-out')
+        procs = {x.name: x for x in a2m.procs(ctx(dict(pub_cc='bbr', relay_cc='bbr2', timing='none'), features=feats))}
+        self.assertIn('-N test/msfts --ts udp://@239.79.0.1:5000 --msfts --msfts-packets 7', procs['aiomoqt-pub'].cmd)
+        rx = procs['moq2ts-rcv']
+        self.assertEqual((rx.ns, rx.image), ('dst', 'moq2ts'))
+        for part in ('--url moqt://10.79.1.10:4433/moq-relay', '--namespace test/msfts',
+                     'playout.py --stdin --out 300:239.79.0.2:6000'):
+            self.assertIn(part, rx.cmd)
+        self.assertNotIn('aiomoqt-sub', procs)
+        self.assertIn('msfts', a2m.pending({}))
+        for name in ('moqt-moq2ts-aiomoqt', 'moqt-aiomoqt-moq2ts'):
+            with self.assertRaises(config.ConfigError):
+                make_test(lanes=[name], relay='none', placement='first-mile')
+
     def test_direct_lane(self):
         t = make_test(lanes=['srt', 'moqt-aiomoqt-msfts'], relay='none', placement='first-mile', pub_cc=['bbr', 'bbr1'])
         self.assertEqual(t.relay_cc, [None])
