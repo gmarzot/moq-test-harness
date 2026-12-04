@@ -1,4 +1,4 @@
-description = "Example: a three-relay fabric on one Docker host. Steady per-hop delivery on a line and on a triangle, namespace propagation and subscribe setup across the line, then peer changes during live delivery. Run with moqbench fabric run."
+description = "Example: a three-relay fabric on one Docker host. Steady per-hop delivery on a line and on a triangle, namespace propagation and subscribe setup across the line, peer changes during live delivery, then config validation, peer sessions, announcement delivery, subscribes that race the announcement, peer verbs and their refusals, a transit restart with traffic both ways, publishers and subscribers on different MoQT drafts, and an empty track name. Run with moqbench fabric run."
 requires    = { relay = 3, subscriber = 1 }
 
 [[test]]
@@ -33,3 +33,111 @@ scenario = "peer-churn"
 topology = "line"
 seconds  = 165
 note     = "line, then a triangle at 15 s; metric up at 45 s, restored at 75 s; link removed at 105 s, added at 135 s"
+
+[[test]]
+type     = "fabric"
+scenario = "config-check"
+topology = "line"
+seconds  = 60
+note     = "validate-config on the rendered config and its variants; a cluster-method node refuses the peer verbs"
+
+[[test]]
+type     = "fabric"
+scenario = "peer-session"
+topology = "line"
+seconds  = 20
+
+[[test]]
+type     = "fabric"
+scenario = "announce-delivery"
+topology = "line"
+seconds  = 30
+
+[[test]]
+type     = "fabric"
+scenario = "subscribe-race"
+topology = "line"
+seconds  = 60
+note     = "the publisher announces with PUBLISH"
+
+[[test]]
+type     = "fabric"
+scenario = "subscribe-race"
+topology = "line"
+seconds  = 60
+pub_ns   = true
+suffix   = "pub-ns"
+note     = "the publisher announces with PUBLISH_NAMESPACE"
+
+[[test]]
+type     = "fabric"
+scenario = "peer-verbs"
+topology = "full"
+seconds  = 125
+note     = "accepted at 15, 30, 45, 60 and 75 s; refused at 90, 100 and 110 s"
+
+[[test]]
+type     = "fabric"
+scenario = "relay-restart-both-ways"
+topology = "line"
+seconds  = 45
+
+[[test]]
+type      = "fabric"
+scenario  = "cross-draft"
+topology  = "line"
+seconds   = 30
+pub_draft = 16
+sub_draft = 18
+suffix    = "16-18"
+
+[[test]]
+type      = "fabric"
+scenario  = "cross-draft"
+topology  = "line"
+seconds   = 30
+pub_draft = 18
+sub_draft = 16
+suffix    = "18-16"
+
+[[test]]
+type      = "fabric"
+scenario  = "cross-draft"
+topology  = "line"
+seconds   = 30
+pub_draft = 16
+sub_draft = 22
+suffix    = "16-22"
+
+[[test]]
+type      = "fabric"
+scenario  = "cross-draft"
+topology  = "line"
+seconds   = 30
+pub_draft = 22
+sub_draft = 16
+suffix    = "22-16"
+
+[[test]]
+type      = "fabric"
+scenario  = "cross-draft"
+topology  = "line"
+seconds   = 30
+pub_draft = 18
+sub_draft = 22
+suffix    = "18-22"
+
+[[test]]
+type      = "fabric"
+scenario  = "cross-draft"
+topology  = "line"
+seconds   = 30
+pub_draft = 22
+sub_draft = 18
+suffix    = "22-18"
+
+[[test]]
+type     = "fabric"
+scenario = "empty-track-name"
+topology = "line"
+seconds  = 60

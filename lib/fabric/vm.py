@@ -353,6 +353,26 @@ class VMFabric:
         r = self.exec(node, f'python3 {self.bin_dir}/fabric-admin.py {method} {shlex.quote(url)}{arg}')
         return json.loads(r.stdout)
 
+    def image_run(self, node, image, folder, argv, mount, name=None, timeout=120):
+        """argv (its entrypoint first) in a container of image on node's VM with host networking, as the stack's
+        user, with the local folder read-only at mount: until it exits, or left running as name. Returns {rc, out}."""
+        q = shlex.quote
+        host = self.hostfor(node)
+        remote = f'{self.root}/check/{node}'
+        host.sh(f'rm -rf {remote}')
+        host.push(folder, remote)
+        how = f'-d --name {q(name)}' if name else '--rm'
+        r = host.sh(f'{DOCKER} run {how} --network host --security-opt label=disable --user {self.user} '
+                    f'-v "$HOME/{remote}":{mount}:ro --entrypoint {q(argv[0])} {q(image)} '
+                    f'{" ".join(q(str(a)) for a in argv[1:])} 2>&1', check=False, timeout=timeout)
+        return {'rc': r.returncode, 'out': r.stdout.strip()[-4000:]}
+
+    def image_remove(self, node, name):
+        """Remove a container image_run left running; returns the end of its log."""
+        r = self.hostfor(node).sh(f'{DOCKER} logs --tail 40 {shlex.quote(name)} 2>&1; '
+                                  f'{DOCKER} rm -f {shlex.quote(name)} >/dev/null 2>&1', check=False)
+        return r.stdout.strip()
+
     def sidecar_exec(self, node, command, timeout=60):
         r = self.hostfor(node).sh(timed_out(f'{DOCKER} exec {self.sidecar(node)} sh -c {shlex.quote(command)}'),
                                   check=False, timeout=timeout)

@@ -76,6 +76,10 @@ class AiomoqtRelay(Adapter):
         doc = self.fabric(fab, node)
         return None if doc is None else peer_rows(doc, fab.names_by_address())
 
+    def node_identity(self, fab, node):
+        doc = self.fabric(fab, node)
+        return None if doc is None else identity(doc)
+
     def state(self, fab, node):
         return self.fabric(fab, node)
 
@@ -99,8 +103,8 @@ class AiomoqtRelay(Adapter):
             query['metric'] = metric
         return self.call(fab, node, 'POST', '/moq-fabric/peer?' + urllib.parse.urlencode(query))
 
-    def peer_add(self, fab, node, peer, metric=None):
-        return self._peer(fab, node, 'add', fab.link_address(node, peer), PEERING_PORT, metric)
+    def peer_add(self, fab, node, peer, metric=None, host=None):
+        return self._peer(fab, node, 'add', host or fab.link_address(node, peer), PEERING_PORT, metric)
 
     def peer_remove(self, fab, node, peer):
         return self._peer(fab, node, 'remove', *self.session(fab, node, peer))
@@ -122,13 +126,19 @@ def peer_rows(doc, names=None):
     for p in (doc or {}).get('peers', []):
         rows.append(dict(peer=names.get(p.get('host'), p.get('contact') or p.get('host')),
                          host=p.get('host'), port=p.get('port'), origin=p.get('origin'), status=p.get('status'),
-                         identified=p.get('identified'), srtt_us=p.get('srtt_us'), metric=p.get('metric'),
+                         identified=p.get('identified'), node_id=p.get('remote_node_id'), contact=p.get('contact'),
+                         node_type=p.get('node_type'), srtt_us=p.get('srtt_us'), metric=p.get('metric'),
                          node_metric=p.get('node_metric'), connect_time_us=p.get('connect_time_us'),
                          subscribe_tracks=p.get('subscribe_tracks'), publishes=p.get('publishes'),
                          active_streams=p.get('active_streams'), remote_node_id=p.get('remote_node_id'),
                          **{k: p.get(k) for k in ('tx_streams', 'rx_streams', 'tx_bytes', 'rx_bytes',
                                                   'tx_datagrams', 'rx_datagrams')}))
     return rows
+
+
+def identity(doc):
+    """The node itself, from GET /moq-fabric's top level: its label is its contact."""
+    return {'node_id': doc.get('node_id'), 'contact': doc.get('label'), 'node_metric': doc.get('metric')}
 
 
 def namespaces_in(doc):

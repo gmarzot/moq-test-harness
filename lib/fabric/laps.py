@@ -84,6 +84,10 @@ class Laps(Adapter):
             return None
         return peer_rows(json.loads(r['body']), fab.names_by_address())
 
+    def node_identity(self, fab, node):
+        r = self.call(fab, node, 'peers')
+        return identity(json.loads(r['body'])) if r['status'] == 200 else None
+
     def state(self, fab, node):
         r = self.call(fab, node, 'state', 'peers', 'publish_namespaces', 'publishes')
         return json.loads(r['body']) if r['status'] == 200 else None
@@ -101,8 +105,8 @@ class Laps(Adapter):
                 return host, r['port']
         return host, PEERING_PORT
 
-    def peer_add(self, fab, node, peer, metric=None):
-        target = f'{fab.link_address(node, peer)}:{PEERING_PORT}' + (f':{metric}' if metric is not None else '')
+    def peer_add(self, fab, node, peer, metric=None, host=None):
+        target = f'{host or fab.link_address(node, peer)}:{PEERING_PORT}' + (f':{metric}' if metric is not None else '')
         return self.call(fab, node, 'add-peer', target)
 
     def peer_remove(self, fab, node, peer):
@@ -127,11 +131,17 @@ def peer_rows(doc, names=None):
         m = p.get('metrics') or {}
         rows.append(dict(peer=names.get(p.get('host'), p.get('contact') or p.get('host')), host=p.get('host'),
                          port=p.get('port'), origin=p.get('role'), status=p.get('status'),
-                         identified=bool(p.get('contact')), srtt_us=m.get('srtt_us'), metric=p.get('metric'),
+                         identified=bool(p.get('contact')), node_id=p.get('node_id'), contact=p.get('contact'),
+                         node_type=p.get('node_type'), srtt_us=m.get('srtt_us'), metric=p.get('metric'),
                          node_metric=p.get('node_metric'), connect_time_us=m.get('connect_time_us'),
                          subscribe_tracks=m.get('subscribe_tracks'), publishes=m.get('publishes'),
                          active_streams=m.get('active_streams')))
     return rows
+
+
+def identity(doc):
+    """The node itself, from a lapsAdmin document's header: relay_id is its -e label, its contact."""
+    return {'node_id': (doc or {}).get('node_id'), 'contact': (doc or {}).get('relay_id')}
 
 
 def namespaces_in(doc):

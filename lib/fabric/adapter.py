@@ -39,8 +39,12 @@ class Adapter:
         raise NotImplementedError
 
     def peer_state(self, fab, node):
-        """[{peer, host, status, srtt_us, metric, subscribe_tracks, publishes, active_streams, ...}]."""
+        """[{peer, host, origin, status, identified, node_id, contact, srtt_us, metric, subscribe_tracks, ...}]."""
         raise Unsupported(f'{self.name}: peer state')
+
+    def node_identity(self, fab, node):
+        """{node_id, contact, ...}: the node as it presents itself to its peers."""
+        raise Unsupported(f'{self.name}: node identity')
 
     def namespaces(self, fab, node):
         """Namespaces the relay knows, as '/'-joined strings."""
@@ -53,7 +57,8 @@ class Adapter:
     def metrics(self, fab, node):
         raise Unsupported(f'{self.name}: metrics')
 
-    def peer_add(self, fab, node, peer, metric=None):
+    def peer_add(self, fab, node, peer, metric=None, host=None):
+        """host replaces the peer's address."""
         raise Unsupported(f'{self.name}: peer.add')
 
     def peer_remove(self, fab, node, peer):
@@ -64,6 +69,26 @@ class Adapter:
 
     def peer_metric(self, fab, node, peer, metric):
         raise Unsupported(f'{self.name}: peer.metric')
+
+    def config_cases(self, node, ctx, where):
+        """[{case, config, expect, says}]: variants of the node's config for validate_argv, with certificates under
+        where (relay.pem and .key, group.key readable by its group, expired.pem and .key). expect is pass, warn or
+        fail; says is text the validator's output must contain, or None."""
+        raise Unsupported(f'{self.name}: config validation')
+
+    def validate_argv(self, path):
+        """The command, entrypoint first, that validates the config at path in the relay's image."""
+        raise Unsupported(f'{self.name}: config validation')
+
+    def other_method(self, node, ctx, where):
+        """{method, name, config, argv, base, ready, reports}: the relay started with its other peering method from
+        the config file name under where, its control API's URL, a path that answers once it is up and fields its
+        answer must carry."""
+        raise Unsupported(f'{self.name}: another peering method')
+
+    def other_method_verbs(self, fab, node, peer, base):
+        """[{verb, expect, status, body}]: the peer verbs a relay on its other method must refuse, sent to base."""
+        raise Unsupported(f'{self.name}: another peering method')
 
     def shared_dirs(self, node):
         """{folder under nodes/<node>/: path} mounted in both the relay and its holder."""

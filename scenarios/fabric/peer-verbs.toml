@@ -1,0 +1,76 @@
+description = "Peer verbs on a running fabric during live delivery, on a triangle: the ingest relay removes its egress peer, adds it back, restarts it and sets its metric, each to be accepted with delivery recovering; it removes the peer again, then three requests must be refused with delivery unaffected: adding a peer already present, removing a peer no longer present, and adding a peer whose host is a URL."
+mode        = "stream"
+publisher   = "ingest"
+subscribers = ["all"]
+sub_start_s = 2
+peering_poll_s = 1
+
+[[event]]
+at_s   = 15
+verb   = "peer.remove"
+on     = "ingest"
+peer   = "egress"
+accept = true
+expect = "recovers"
+
+[[event]]
+at_s   = 30
+verb   = "peer.add"
+on     = "ingest"
+peer   = "egress"
+accept = true
+expect = "recovers"
+
+[[event]]
+at_s   = 45
+verb   = "peer.restart"
+on     = "ingest"
+peer   = "egress"
+accept = true
+expect = "recovers"
+
+[[event]]
+at_s   = 60
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 1000
+accept = true
+expect = "recovers"
+
+[[event]]
+at_s   = 75
+verb   = "peer.remove"
+on     = "ingest"
+peer   = "egress"
+accept = true
+expect = "recovers"
+label  = "before the refusals"
+
+[[event]]
+at_s   = 90
+verb   = "peer.add"
+on     = "ingest"
+peer   = "transit"
+accept = false
+expect = "hitless"
+label  = "a peer already present"
+
+[[event]]
+at_s   = 100
+verb   = "peer.remove"
+on     = "ingest"
+peer   = "egress"
+accept = false
+expect = "hitless"
+label  = "a peer no longer present"
+
+[[event]]
+at_s   = 110
+verb   = "peer.add"
+on     = "ingest"
+peer   = "egress"
+host   = "http://192.0.2.10/fabric"
+accept = false
+expect = "hitless"
+label  = "a URL as the peer host"

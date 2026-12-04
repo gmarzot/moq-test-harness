@@ -83,10 +83,10 @@ class Adapter(unittest.TestCase):
         argv = ad.command('via-2', fab.ctx())
         self.assertEqual(argv[argv.index('--node-metric') + 1], '200')
         self.assertNotIn('--peer', argv)
-        moqx = json.loads(fab.adapter_for('moqx').render('moqx', fab.ctx())['config.yaml'])['peering']['moq_fabric']
+        moqx = json.loads(fab.adapter_for('moqx').render('moqx', fab.ctx())['config.yaml'])['fabric']
         self.assertEqual(moqx['node_metric'], 100)
         ctl = DockerFabric(deployment('docker-via-moqx-example'))
-        via2 = json.loads(ctl.adapter_for('via-2').render('via-2', ctl.ctx())['config.yaml'])['peering']['moq_fabric']
+        via2 = json.loads(ctl.adapter_for('via-2').render('via-2', ctl.ctx())['config.yaml'])['fabric']
         self.assertEqual(via2['node_metric'], 200)
 
     def test_render_makes_the_shared_folder(self):
