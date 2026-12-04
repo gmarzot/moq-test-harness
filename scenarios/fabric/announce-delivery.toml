@@ -1,0 +1,8 @@
+description = "Announcement delivery: a discovery client (SUBSCRIBE_NAMESPACE, and SUBSCRIBE_TRACKS from draft 18) on every relay, then on the ingest relay one publisher that announces a namespace (PUBLISH_NAMESPACE) and one that publishes a track (PUBLISH). Each client must be told of both, timed from each announcement. After the publishers end, a late discovery client on every relay must be told of nothing under the run's namespace: names announced back between relays would keep each other alive."
+mode        = "announce"
+publisher   = "ingest"
+subscribers = ["all"]
+settle_s    = 3
+warm_s      = 10
+gap_s       = 8
+late_s      = 5

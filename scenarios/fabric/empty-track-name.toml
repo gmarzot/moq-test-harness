@@ -1,0 +1,60 @@
+description = "A track with an empty name: the publisher announces the namespace and publishes the track (PUBLISH_NAMESPACE and PUBLISH), with a subscriber on every relay. The egress relay is then stopped and started, so it joins after both announcements exist, and a new subscriber on it must receive the track."
+mode        = "stream"
+publisher   = "ingest"
+subscribers = []
+pub_ns      = "both"
+track       = ""
+peering_poll_s = 5
+
+[[subscriber]]
+name = "at-ingest"
+on   = "ingest"
+
+[[subscriber]]
+name = "at-transit"
+on   = "transit"
+
+[[subscriber]]
+name = "at-egress"
+on   = "egress"
+
+[[subscriber]]
+name = "rejoined"
+on   = "egress"
+
+[[event]]
+at_s = 2
+verb = "sub.start"
+sub  = "at-ingest"
+
+[[event]]
+at_s = 2
+verb = "sub.start"
+sub  = "at-transit"
+
+[[event]]
+at_s = 2
+verb = "sub.start"
+sub  = "at-egress"
+
+[[event]]
+at_s = 20
+verb = "sub.stop"
+sub  = "at-egress"
+
+[[event]]
+at_s    = 21
+verb    = "node.stop"
+on      = "egress"
+grace_s = 5
+
+[[event]]
+at_s = 31
+verb = "node.start"
+on   = "egress"
+
+[[event]]
+at_s  = 43
+verb  = "sub.start"
+sub   = "rejoined"
+label = "after the egress relay rejoined"

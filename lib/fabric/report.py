@@ -27,6 +27,8 @@ SUMMARY = {
 }
 INTERVAL = re.compile(r'^\s+(\d+)-(\d+)s\s.*?\s([\d.]+)(us|ms|s) p99:([\d.]+)(us|ms|s)')
 UNIT = {'us': 1e-3, 'ms': 1.0, 's': 1e3}
+ANNOUNCE_SENT = re.compile(r'MOQT send: Publish(?:Namespace)?\(')
+CONNECTED = ('connected', 'kConnected')
 
 
 def lines(path):
@@ -57,10 +59,39 @@ def r3(x):
 
 def sends(path):
     out = {}
+    if not Path(path).is_file():
+        return out
     for t, text in lines(path):
         m = SEND.search(text)
         if m:
             out.setdefault((int(m[1]), int(m[2])), t)
+    return out
+
+
+def announced_at(path):
+    """When a pub_bench log shows its announcement: its PUBLISH or PUBLISH_NAMESPACE written, else its
+    'Published' line; None without either."""
+    if not Path(path).is_file():
+        return None
+    printed = None
+    for t, text in lines(path):
+        if ANNOUNCE_SENT.search(text):
+            return t
+        if printed is None and "Published '" in text:
+            printed = t
+    return printed
+
+
+def discovered(path):
+    """[(t, event)] from a discover.py log."""
+    out = []
+    for t, text in lines(path):
+        text = text.strip()
+        if text.startswith('{"event"'):
+            try:
+                out.append((t, json.loads(text)))
+            except ValueError:
+                continue
     return out
 
 
@@ -401,28 +432,40 @@ def analyze(run_dir):
     opts = meta.get('options') or {}
     floor = 0.5 * (opts.get('object_size') or 1000) * (opts.get('rate') or 30)
     rates = link_rates(run_dir, meta)
-    sent = sends(run_dir / 'pub.log') if (run_dir / 'pub.log').is_file() else {}
+    sent = sends(run_dir / 'pub.log')
+    back = meta.get('back_publisher')
+    # Each publisher's sends, announcement and hops, by the subscriber log prefix that receives its track.
+    tracks = {'': dict(publisher=ingest, sent=sent, announced=announced_at(run_dir / 'pub.log'), hops=hop)}
+    if back:
+        tracks['back-'] = dict(publisher=back, sent=sends(run_dir / 'pub-back.log'),
+                               announced=announced_at(run_dir / 'pub-back.log'), hops=topology.hops(links, back))
     out = dict(label=meta['label'], scenario=meta['test']['scenario'], topology=meta['test'].get('topology'),
                links=['-'.join(p) for p in links], relay_image=(meta.get('relay_image') or {}).get('tags'),
                relay_labels=(meta.get('relay_image') or {}).get('labels'), sent=len(sent),
                unfinished=meta.get('unfinished'), leftover_impairments=meta.get('leftover_impairments'),
-               options=meta.get('options'), draft=meta.get('draft'), link_delays=meta.get('link_delays'))
+               options=meta.get('options'), draft=meta.get('draft'), pub_draft=meta.get('pub_draft'),
+               sub_draft=meta.get('sub_draft'), link_delays=meta.get('link_delays'))
+    if back:
+        out['sent_back'] = len(tracks['back-']['sent'])
     events = []
     fpath = run_dir / 'faults.jsonl'
     if fpath.is_file():
         events = [json.loads(x) for x in fpath.read_text().splitlines() if x.strip()]
     named = meta.get('named_subscribers') or {}
-    pub_end = max(sent.values(), default=0)
     life = lifetimes(events)
     subs = {}
     for log in sorted(run_dir.glob('*.log')):
         name = log.stem
-        if not name.startswith(('sub-', 'cold-', 'warm-')):
+        if not name.startswith(('sub-', 'cold-', 'warm-', 'back-')):
             continue
         own = named.get(name[len('sub-'):]) if name.startswith('sub-') else None
         node = own['on'] if own else name.split('-', 1)[1]
+        track = tracks['back-' if name.startswith('back-') else '']
+        own_sent = track['sent']
+        pub_end = max(own_sent.values(), default=0)
         s = subscriber(log)
-        row = dict(node=node, hops_at_start=hop.get(node), tool=s['summary'], markers={}, **delivery(s, sent))
+        row = dict(node=node, publisher=track['publisher'], hops_at_start=track['hops'].get(node), tool=s['summary'],
+                   markers={}, **delivery(s, own_sent))
         if own:
             row.update(named=True, expect=own.get('expect', 'complete'), life=life.get(name[len('sub-'):]))
         mk = s['markers']
@@ -431,6 +474,9 @@ def analyze(run_dir):
                 row['markers']['subscribed_ms'] = r3((mk['subscribed'] - mk['connecting']) * 1000)
             if s['arrivals']:
                 row['markers']['first_object_ms'] = r3((s['arrivals'][0][0] - mk['connecting']) * 1000)
+        if track['announced'] and s['arrivals'] and mk.get('connecting', track['announced']) < track['announced']:
+            # A subscriber already waiting when the publisher announced.
+            row['markers']['after_announce_ms'] = r3((s['arrivals'][0][0] - track['announced']) * 1000)
         if 'error' in mk:
             row['markers']['error'] = mk['error']
         if events and s['arrivals']:
@@ -455,17 +501,17 @@ def analyze(run_dir):
                     recovery = 0.0
                 last = s['arrivals'][-1][0]
                 alive = running(row.get('life'), win_end) if own else win_end < pub_end - 5
-                if alive and any(last + 1 < ts <= win_end for ts in sent.values()):
+                if alive and any(last + 1 < ts <= win_end for ts in own_sent.values()):
                     recovery = None
-                lost = lost_between(s, sent, t0 - 0.5, max(win_end, first_after or win_end))
-                inwin = delivery(s, sent, t0 - 0.5, max(win_end, first_after or win_end))
-                before = delivery(s, sent, t0 - 5, t0)
-                after = delivery(s, sent, min(t0 + 2, win_end), win_end)
+                lost = lost_between(s, own_sent, t0 - 0.5, max(win_end, first_after or win_end))
+                inwin = delivery(s, own_sent, t0 - 0.5, max(win_end, first_after or win_end))
+                before = delivery(s, own_sent, t0 - 5, t0)
+                after = delivery(s, own_sent, min(t0 + 2, win_end), win_end)
                 row['events'].append(dict(
                     verb=ev['verb'], on=ev.get('on'), peer=ev.get('peer'), metric=ev.get('metric'), sub=ev.get('sub'),
                     ok=ev.get('ok'), status=ev.get('status'), expect=ev.get('expect'), label=ev.get('label'),
                     subs=ev.get('subs'), gap_bound_ms=ev.get('max_gap_ms', 2 * nominal),
-                    phase=phase(sent, t0, (meta.get('options') or {}).get('group_size') or 30),
+                    phase=phase(own_sent, t0, (meta.get('options') or {}).get('group_size') or 30),
                     max_gap_ms=None if recovery is None else r3(max(gap_ms, out_ms)), recovery_ms=recovery,
                     lost=len(lost), lost_ids=[f'{g}.{o}' for g, o in lost[:20]], dups=inwin['dups'],
                     delivering=any(t0 - 2 <= a[0] <= t0 for a in s['arrivals']),
@@ -477,7 +523,7 @@ def analyze(run_dir):
         for ev in events:
             t0 = ev.get('t0')
             row = {k: ev.get(k) for k in ('verb', 'on', 'peer', 'sub', 'metric', 'ok', 'status', 'expect', 'skipped',
-                                          'label')}
+                                          'label', 'accept', 'host')}
             if t0:
                 row['phase'] = phase(sent, t0, (meta.get('options') or {}).get('group_size') or 30)
             if t0:
@@ -543,6 +589,12 @@ def analyze(run_dir):
         out['peer_nodes'] = peers
     if meta.get('expect_path'):
         out['path_checks'] = path_checks(run_dir, meta, rates, floor)
+    if (meta.get('scenario') or {}).get('expect_links'):
+        out['link_checks'] = link_checks(meta, rates, floor)
+    for key, fn in (('sessions', peer_sessions), ('announce', announcements), ('config', config_rows)):
+        found = fn(run_dir, meta)
+        if found is not None:
+            out[key] = found
     out['clock'] = clock(run_dir)
     out['verdicts'] = verdicts(out, meta)
     return out
@@ -642,11 +694,102 @@ def path_checks(run_dir, meta, rates, floor):
     return rows
 
 
+def link_checks(meta, rates, floor):
+    """Each expect_links window: whether any directed link carries the track, from the link counters."""
+    rows = []
+    base = meta.get('t_zero')
+    for exp in meta['scenario']['expect_links']:
+        span = f'{exp["from_s"]:g}-{exp["to_s"]:g} s' + (f' ({exp["label"]})' if exp.get('label') else '')
+        want = exp['carries']
+        row = dict(check=f'links: {"a link carries" if want else "no link carries"} the track, {span}', want=want)
+        if base is None:
+            rows.append(dict(row, status='SKIP', reason='no run start time'))
+            continue
+        t0, t1 = base + exp['from_s'], base + exp['to_s']
+        if not any(t0 <= t <= t1 for series in rates.values() for t, _ in series):
+            rows.append(dict(row, status='SKIP', reason='no link counters in the window'))
+            continue
+        got = sorted('>'.join(edge) for edge in carrying(rates, t0, t1, floor))
+        rows.append(dict(row, status='PASS' if bool(got) == want else 'FAIL', carrying=got))
+    return rows
+
+
+def peer_sessions(run_dir, meta):
+    """Each link's two ends from sessions-<node>.json: each end's row for the other, and every node's identity."""
+    docs = {n: json.loads((Path(run_dir) / f'sessions-{n}.json').read_text()) for n in meta['order']
+            if (Path(run_dir) / f'sessions-{n}.json').is_file()}
+    if not docs:
+        return None
+    links = []
+    for a, b in meta['links']:
+        ends = {}
+        for x, y in ((a, b), (b, a)):
+            doc = docs.get(x) or {}
+            rows = doc.get('peers')
+            row = None
+            if rows is not None:
+                mine = sorted((r for r in rows if r.get('peer') == y), key=lambda r: r.get('status') not in CONNECTED)
+                row = mine[0] if mine else {}
+            ends[x] = dict(peer=y, row=row, reason=doc.get('peers_skipped') or doc.get('peers_error')
+                           or ('no state' if not doc else None))
+        links.append(dict(link=f'{a}-{b}', dialer=(meta.get('dialers') or {}).get(f'{a}-{b}', a), ends=ends))
+    identity = {n: dict(identity=d.get('identity'), reason=d.get('identity_skipped') or d.get('identity_error'))
+                for n, d in docs.items()}
+    return dict(links=links, identity=identity)
+
+
+def announcements(run_dir, meta):
+    """What each discovery client was told: per announce publisher, whether and how long after its
+    announcement; for a late client, anything still announced under the run's namespace."""
+    spec = meta.get('announce')
+    if not spec:
+        return None
+    run_dir = Path(run_dir)
+    at = {key: announced_at(run_dir / f'pub-{key}.log') for key in spec}
+    clients = {}
+    for log in sorted(run_dir.glob('discover-*.log')) + sorted(run_dir.glob('late-*.log')):
+        kind, node = log.stem.split('-', 1)
+        ready, errors, refused, names, tracks, withdrawn = None, [], [], {}, {}, {}
+        for t, ev in discovered(log):
+            kind_ = ev.get('event')
+            if kind_ == 'ready' and ready is None:
+                ready = t
+            elif kind_ == 'error':
+                refused.append(ev.get('request'))
+                errors.append(f'{ev.get("request")}: {ev.get("detail")}'[:200])
+            elif kind_ == 'namespace':
+                names.setdefault(ev['namespace'], []).append(t)
+            elif kind_ == 'publish':
+                tracks.setdefault(f'{ev["namespace"]}/{ev["track"]}', []).append(t)
+            elif kind_ == 'namespace-done':
+                withdrawn.setdefault(ev['namespace'], []).append(t)
+        row = dict(node=node, kind=kind, ready=ready is not None, refused=refused, errors=errors,
+                   namespaces={k: len(v) for k, v in names.items()}, tracks={k: len(v) for k, v in tracks.items()},
+                   withdrawn=sorted(withdrawn))
+        if kind == 'discover':
+            row['found'] = {}
+            for key, a in spec.items():
+                seen = names.get(a['namespace']) if a['pub_ns'] else tracks.get(f'{a["namespace"]}/{a["track"]}')
+                row['found'][key] = dict(seen=bool(seen), after_announce_ms=r3((min(seen) - at[key]) * 1000)
+                                         if seen and at[key] else None)
+        else:
+            ns = meta['namespace']
+            row['left'] = sorted(k for k in [*names, *tracks] if k == ns or k.startswith(ns + '/'))
+        clients[log.stem] = row
+    return dict(announced={k: at[k] is not None for k in spec}, clients=clients)
+
+
+def config_rows(run_dir, meta):
+    """config-check.json: each validation case's rc and output, each refusal's status, or why a node was skipped."""
+    path = Path(run_dir) / 'config-check.json'
+    return json.loads(path.read_text()) if path.is_file() else None
+
+
 def recovers_skip(ev, sub, ingest):
     """Why a recovers verdict does not apply to this subscriber at this node event, or None."""
     if not ev['verb'].startswith('node.'):
         return None
-    if ev.get('on') == ingest:
+    if ev.get('on') == sub.get('publisher', ingest):
         return "the publisher's relay restarted: the publisher reconnects"
     if ev.get('on') == sub['node']:
         return 'its own relay restarted: the subscriber reconnects'
@@ -758,6 +901,130 @@ def verdicts(out, meta):
         res.append(dict(check='namespace reached every relay',
                         status='FAIL' if out['namespace_missing'] else 'PASS', missing=out['namespace_missing']))
     res += out.get('path_checks', [])
+    res += out.get('link_checks', [])
+    res += event_status(out.get('events', []))
+    if out.get('sessions'):
+        res += session_verdicts(out['sessions'])
+    if out.get('announce'):
+        res += announce_verdicts(out['announce'], meta)
+    if out.get('config') is not None:
+        res += config_verdicts(out['config'])
+    return res
+
+
+def event_status(events):
+    """A peer.* event that sets accept: accepted (2xx) or refused (any other status), as expected."""
+    res = []
+    for ev in events:
+        if ev.get('accept') is None or not ev['verb'].startswith('peer.'):
+            continue
+        at = where(ev) + (f' ({ev["label"]})' if ev.get('label') else '')
+        row = dict(check=f'{ev["verb"]} {at}: {"accepted" if ev["accept"] else "refused"}', status_code=ev.get('status'))
+        if ev.get('skipped'):
+            res.append(dict(row, status='SKIP', reason=ev['skipped']))
+            continue
+        accepted = isinstance(ev.get('status'), int) and 200 <= ev['status'] < 300
+        res.append(dict(row, status='PASS' if accepted == ev['accept'] else 'FAIL'))
+    return res
+
+
+def session_verdicts(sessions):
+    """Per link: both ends connected, the harness's dialer dialed and the other end accepted, a round trip
+    measured and the peer identified at both ends; per end, the peer's node id and contact as the peer
+    reports its own."""
+    res = []
+    idents = sessions['identity']
+    for link in sessions['links']:
+        name, ends = link['link'], link['ends']
+        rows = {x: e['row'] for x, e in ends.items()}
+        blind = [f'{x}: {e["reason"] or "no peer state"}' for x, e in ends.items() if e['row'] is None]
+
+        def end_check(check, ok, **fields):
+            if blind:
+                res.append(dict(check=f'session {name}: {check}', status='SKIP', reason='; '.join(blind)))
+            else:
+                res.append(dict(check=f'session {name}: {check}', status='PASS' if ok else 'FAIL', **fields))
+        end_check('both ends connected', all(r.get('status') in CONNECTED for r in rows.values() if r is not None),
+                  status_seen={x: (r or {}).get('status') for x, r in rows.items()})
+        want = {x: 'dialed' if x == link['dialer'] else 'accepted' for x in ends}
+        end_check(f'{link["dialer"]} dialed, {next(x for x in ends if x != link["dialer"])} accepted',
+                  all((r or {}).get('origin') == want[x] for x, r in rows.items()),
+                  origin={x: (r or {}).get('origin') for x, r in rows.items()})
+        end_check('a round trip measured at both ends', all(srtt(r) > 0 for r in rows.values()),
+                  srtt_us={x: (r or {}).get('srtt_us') for x, r in rows.items()})
+        end_check('the peer identified at both ends', all((r or {}).get('identified') is True for r in rows.values()),
+                  identified={x: (r or {}).get('identified') for x, r in rows.items()})
+        for x, e in ends.items():
+            y, row = e['peer'], e['row']
+            own = (idents.get(y) or {}).get('identity')
+            check = f'session {name}: {x} sees {y}\'s node_id and contact as {y} reports them'
+            if row is None or own is None:
+                why = e['reason'] if row is None else (idents.get(y) or {}).get('reason') or f'no identity from {y}'
+                res.append(dict(check=check, status='SKIP', reason=why))
+            elif row.get('node_id') is None and row.get('contact') is None:
+                res.append(dict(check=check, status='SKIP', reason=f'{x} reports no node_id or contact for its peers'))
+            else:
+                seen = {k: row.get(k) for k in ('node_id', 'contact')}
+                told = {k: own.get(k) for k in ('node_id', 'contact')}
+                res.append(dict(check=check, status='PASS' if seen == told else 'FAIL', seen=seen, reported=told))
+    return res
+
+
+def srtt(row):
+    try:
+        return float((row or {}).get('srtt_us'))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def announce_verdicts(ann, meta):
+    """Each discovery client told of each announce publisher's name; each late client told of nothing under the
+    run's namespace."""
+    res = []
+    spec = meta['announce']
+    for name, c in ann['clients'].items():
+        if c['kind'] == 'discover':
+            for key, a in spec.items():
+                what = (f'namespace {a["namespace"]} (PUBLISH_NAMESPACE)' if a['pub_ns']
+                        else f'track {a["namespace"]}/{a["track"]} (PUBLISH)')
+                found = c['found'][key]
+                res.append(dict(check=f'{name}: told of {what}', status='PASS' if found['seen'] else 'FAIL',
+                                after_announce_ms=found['after_announce_ms'], errors=c['errors'] or None))
+            continue
+        check = f'{name}: nothing announced under {meta["namespace"]} after the publishers ended'
+        if not c['ready'] or 'SUBSCRIBE_NAMESPACE' in c['refused']:
+            res.append(dict(check=check, status='FAIL', reason='the discovery client did not subscribe to namespaces',
+                            errors=c['errors'] or None))
+        else:
+            res.append(dict(check=check, status='FAIL' if c['left'] else 'PASS', left=c['left']))
+    return res
+
+
+def config_verdicts(rows):
+    """One verdict per config case and per refused verb; SKIP for a relay with no config validation."""
+    res = []
+    for r in rows:
+        if r.get('skipped'):
+            res.append(dict(check=f'config: {r["node"]} ({r["adapter"]}) validation', status='SKIP',
+                            reason=r['skipped']))
+            continue
+        head = f'config {r["case"]} ({r["node"]})'
+        if r.get('error'):
+            res.append(dict(check=head, status='FAIL', reason=r['error'], out=r.get('out')))
+        elif 'expect_body' in r:
+            res.append(dict(check=f'{head}: reports {r["expect_body"]}',
+                            status='PASS' if r['body'] == r['expect_body'] else 'FAIL', body=r['body']))
+        elif 'expect_status' in r:
+            res.append(dict(check=f'{head}: answers {r["expect_status"]}',
+                            status='PASS' if r['status'] == r['expect_status'] else 'FAIL', status_code=r['status'],
+                            out=r.get('out')))
+        else:
+            says = r.get('says')
+            said = says is None or says in (r.get('out') or '')
+            ok = (r['rc'] != 0 if r['expect'] == 'fail' else r['rc'] == 0) and said
+            what = {'pass': 'loads', 'warn': 'loads with a warning', 'fail': 'refused'}[r['expect']]
+            res.append(dict(check=f'{head}: {what}' + (f' ({says})' if says else ''), status='PASS' if ok else 'FAIL',
+                            rc=r['rc'], out=(r.get('out') or '')[-600:]))
     return res
 
 
@@ -765,6 +1032,8 @@ def text(summary):
     """A plain-text table of one run's summary."""
     s = summary
     lines_ = [f'{s["label"]}: {s["scenario"]} on {s["topology"]} ({", ".join(s["links"])}), {s["sent"]} objects sent']
+    if s.get('pub_draft') is not None and (s['pub_draft'], s['sub_draft']) != (s['draft'], s['draft']):
+        lines_.append(f'  MoQT draft: publishers {s["pub_draft"]}, subscribers {s["sub_draft"]}')
     lines_.append(f'  {"subscriber":<12}{"hops":>5}{"objs":>7}{"miss":>6}{"dups":>6}  '
                   f'{"trace p50/p90/p99 ms":<24}{"tool p50/p95/p99 ms":<22}{"jitter":>7}  setup ms (sub/first)')
     for name, r in s['subscribers'].items():
@@ -773,6 +1042,8 @@ def text(summary):
         tool = '/'.join('-' if t.get(k) is None else f'{t[k]:.1f}' for k in ('lat_p50', 'lat_p95', 'lat_p99'))
         mk = r['markers']
         setup = f'{mk.get("subscribed_ms", "-")}/{mk.get("first_object_ms", "-")}'
+        if 'after_announce_ms' in mk:
+            setup += f' ({mk["after_announce_ms"]} after the announcement)'
         hops = r.get('path_hops', r['hops_at_start'])
         lines_.append(f'  {name:<12}{str(hops):>5}{r["unique"]:>7}{str(r["missing"]):>6}{r["dups"]:>6}  '
                       f'{tl:<24}{tool:<22}{t.get("jitter_ms", "-")!s:>7}  {setup}')
@@ -821,6 +1092,17 @@ def text(summary):
                               f'{lat["p99"]} ms, header to first object p50 {t["header_to_first_object_ms"]["p50"]} ms')
             for t in e.get('published', []):
                 lines_.append(f'    published {t["track"]}: {t["objects"]} objects')
+    for name, c in ((s.get('announce') or {}).get('clients') or {}).items():
+        found = ', '.join(f'{k} {v["after_announce_ms"]} ms after its announcement' if v['seen'] else f'{k} not seen'
+                          for k, v in (c.get('found') or {}).items())
+        lines_.append(f'  {name}: ready {c["ready"]}, namespaces {c["namespaces"]}, tracks {c["tracks"]}, '
+                      f'withdrawn {c["withdrawn"]}' + (f'; {found}' if found else ''))
+    for r in s.get('config') or []:
+        if 'rc' in r:
+            tail = (r.get('out') or '').strip().splitlines()[-1:] or ['']
+            lines_.append(f'  config {r["case"]} ({r["node"]}): exit {r["rc"]}: {tail[0][:140]}')
+        elif 'status' in r:
+            lines_.append(f'  config {r["case"]} ({r["node"]}): status {r["status"]}')
     if s.get('clock'):
         lines_.append(f'  clock budget {s["clock"]["budget_us"]} us: {s["clock"]["hosts"]}')
     if 'namespace_seen' in s:

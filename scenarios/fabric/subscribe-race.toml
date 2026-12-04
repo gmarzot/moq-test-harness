@@ -1,0 +1,20 @@
+description = "Subscribers that race the announcement: one on every relay but the publisher's starts before the publisher exists, and the publisher starts 4 s later. Each subscriber must receive every object from its first, with the time from the announcement to its first object. At 30 s every subscriber leaves while the publisher keeps sending: the links must stop carrying the track."
+mode        = "stream"
+publisher   = "ingest"
+subscribers = ["others"]
+sub_start_s = 0
+pub_start_s = 4
+sub_stop_s  = 30
+peering_poll_s = 1
+
+[[expect_links]]
+from_s  = 10
+to_s    = 28
+carries = true
+label   = "while the subscribers run"
+
+[[expect_links]]
+from_s  = 42
+to_s    = 56
+carries = false
+label   = "after the last subscriber left"

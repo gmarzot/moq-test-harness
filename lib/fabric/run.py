@@ -11,28 +11,48 @@ import json
 from pathlib import Path
 import re
 import shlex
+import shutil
 import time
 import uuid
 
 import config
-from fabric import faults, topology
+from fabric import certs, faults, topology
 from fabric.adapter import Unsupported
 from fabric.docker import DockerFabric, FabricError, link_delays
 from fabric.moqx_peering import PEERING_PORT
 
-MODES = {'stream', 'setup', 'media', 'fetch', 'tuples'}
+MODES = {'stream', 'setup', 'media', 'fetch', 'tuples', 'announce', 'sessions', 'config'}
 # Namespaces that concatenate alike under the run's namespace, and each publisher's extra object size.
 TUPLES = (('a', ('a', 'bc'), 0), ('b', ('ab', 'c'), 300))
 SCENARIO_KEYS = {'description', 'mode', 'publisher', 'subscribers', 'pub_ns', 'sub_start_s', 'peering_poll_s',
                  'state_poll_ms', 'settle_s', 'gap_s', 'warm_s', 'cold_order', 'namespace_check', 'netdev_s',
                  'event', 'population', 'audio_frames_per_group', 'fetch_history', 'expect_across', 'datagram',
-                 'expect_remote', 'subscriber', 'expect_path'}
+                 'expect_remote', 'subscriber', 'expect_path', 'pub_start_s', 'sub_stop_s', 'expect_links',
+                 'back_publisher', 'track', 'late_s'}
 EXPECT_REMOTE_KEYS = {'publisher_adapter', 'expect', 'defect'}
 POPULATION_KEYS = {'edge', 'subs', 'subs_per_proc'}
 SUBSCRIBER_KEYS = {'name', 'on', 'expect'}
 PATH_KEYS = {'node', 'from_s', 'to_s', 'carries', 'subscribed', 'own_subscribe', 'label'}
 PATH_STATES = ('carries', 'subscribed', 'own_subscribe')
+LINK_KEYS = {'from_s', 'to_s', 'carries', 'label'}
 DEFAULTS = dict(object_size=1000, rate=30, group_size=30)
+# Where config-check mounts its files in the relay's image.
+CHECK_DIR = '/check'
+
+
+def seconds(value, positive=False):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and (value > 0 if positive else value >= 0)
+
+
+def window(at, exp, keys):
+    """Check an expectation window from_s-to_s and its boolean keys."""
+    t0, t1 = exp.get('from_s'), exp.get('to_s')
+    if not all(isinstance(t, (int, float)) for t in (t0, t1)) or not 0 <= t0 < t1:
+        raise config.ConfigError(f'{at}: from_s and to_s are seconds from the run start, from_s first')
+    states = [k for k in keys if k in exp]
+    if not states or any(not isinstance(exp[k], bool) for k in states):
+        named = ', '.join(keys[:-1]) + ' or ' + keys[-1] if len(keys) > 1 else keys[0]
+        raise config.ConfigError(f'{at}: give {named} as true or false')
 
 
 def load_scenario(name):
@@ -70,23 +90,41 @@ def load_scenario(name):
         config.only_keys(at, exp, PATH_KEYS)
         if not isinstance(exp.get('node'), str):
             raise config.ConfigError(f'{at}: node must name a relay or a role')
-        t0, t1 = exp.get('from_s'), exp.get('to_s')
-        if not all(isinstance(t, (int, float)) for t in (t0, t1)) or not 0 <= t0 < t1:
-            raise config.ConfigError(f'{at}: from_s and to_s are seconds from the run start, from_s first')
-        states = [k for k in PATH_STATES if k in exp]
-        if not states or any(not isinstance(exp[k], bool) for k in states):
-            raise config.ConfigError(f'{at}: give carries, subscribed or own_subscribe as true or false')
-    if (data.get('subscriber') or data.get('expect_path')) and data['mode'] != 'stream':
-        raise config.ConfigError(f'{where}: subscriber and expect_path tables need mode = "stream"')
-    for key in ('event', 'population', 'subscriber', 'expect_path'):
+        window(at, exp, PATH_STATES)
+    for i, exp in enumerate(data.get('expect_links', []), 1):
+        at = f'{where}: expect_links {i}'
+        config.only_keys(at, exp, LINK_KEYS)
+        window(at, exp, ('carries',))
+    stream_only = [k for k in ('subscriber', 'expect_path', 'expect_links', 'back_publisher', 'pub_start_s',
+                               'sub_stop_s') if data.get(k)]
+    if stream_only and data['mode'] != 'stream':
+        raise config.ConfigError(f'{where}: {", ".join(stream_only)} need mode = "stream"')
+    if data.get('pub_ns', False) not in (True, False, 'both'):
+        raise config.ConfigError(f'{where}: pub_ns must be true, false or "both"')
+    if not isinstance(data.get('track', ''), str):
+        raise config.ConfigError(f'{where}: track must be a track name, which may be empty')
+    for key in ('pub_start_s', 'sub_start_s', 'sub_stop_s'):
+        if key in data and not seconds(data[key]):
+            raise config.ConfigError(f'{where}: {key} must be seconds from the run start')
+    if 'sub_stop_s' in data and data['sub_stop_s'] <= data.get('sub_start_s', 2):
+        raise config.ConfigError(f'{where}: sub_stop_s must come after sub_start_s')
+    if 'late_s' in data and not seconds(data['late_s'], positive=True):
+        raise config.ConfigError(f'{where}: late_s must be seconds above 0')
+    if not isinstance(data.get('back_publisher', ''), str):
+        raise config.ConfigError(f'{where}: back_publisher must name a relay or a role')
+    for key in ('event', 'population', 'subscriber', 'expect_path', 'expect_links'):
         data.setdefault(key, [])
     return data
 
 
 def subscriber_nodes(scen, order):
+    """The relays subscribers run on: every relay (all), every relay but the publisher's (others), or those named."""
     want = scen.get('subscribers', ['all'])
     if want == ['all']:
         return list(order)
+    if want == ['others']:
+        publisher = topology.resolve(scen.get('publisher', 'ingest'), order)
+        return [n for n in order if n != publisher]
     return [topology.resolve(n, order) for n in want]
 
 
@@ -108,32 +146,44 @@ class Run:
             self.subs = {s['name']: dict(on=topology.resolve(s['on'], spec.order), expect=s.get('expect', 'complete'))
                          for s in self.scen['subscriber']}
             self.paths = [dict(e, node=topology.resolve(e['node'], spec.order)) for e in self.scen['expect_path']]
+            self.back = (topology.resolve(self.scen['back_publisher'], spec.order)
+                         if self.scen.get('back_publisher') else None)
             faults.validate(self.scen['event'], spec.order, self.subs)
         except (topology.TopologyError, faults.FaultError) as exc:
             raise config.ConfigError(f'{at}: {exc}') from exc
         clash = set(self.subs) & set(spec.order)
         if clash:
             raise config.ConfigError(f'{at}: subscriber names {", ".join(sorted(clash))} are relay names')
-        late = [e['to_s'] for e in self.paths if e['to_s'] > test['seconds']]
-        if late:
-            raise config.ConfigError(f'{at}: expect_path windows end after the test\'s {test["seconds"]} s')
+        late = [e['to_s'] for e in self.paths + self.scen['expect_links'] if e['to_s'] > test['seconds']]
+        if late or self.scen.get('sub_stop_s', 0) > test['seconds']:
+            raise config.ConfigError(f'{at}: expectation windows or sub_stop_s end after the test\'s '
+                                     f'{test["seconds"]} s')
+        if self.back and self.back == topology.resolve(self.scen.get('publisher', 'ingest'), spec.order):
+            raise config.ConfigError(f'{at}: back_publisher is the publisher\'s relay')
         shape = test.get('topology', spec.topology)
         custom = [tuple(p) for p in test.get('links') or spec.custom]
         self.links = topology.links(shape, spec.order, spec.hub, custom)
         spec.check_links(self.links, f'test {test["scenario"]}')
         self.fab = provider(deployment, self.links)
-        draft = test.get('draft', spec.draft)
-        for n in self.fab.order:
+        self.draft = test.get('draft', spec.draft)
+        self.pub_draft = test.get('pub_draft', self.draft)
+        self.sub_draft = test.get('sub_draft', self.draft)
+        try:
+            used = self.client_drafts()
+        except topology.TopologyError as exc:
+            raise config.ConfigError(f'{at}: {exc}') from exc
+        for n, want in used.items():
             drafts = self.fab.adapter_for(n).drafts
-            if drafts and draft not in drafts:
+            bad = sorted(d for d in want if drafts and d not in drafts)
+            if bad:
                 raise config.ConfigError(f'test {test["scenario"]}: {n} ({self.fab.adapter_for(n).name}) takes '
-                                         f'MoQT draft {", ".join(map(str, drafts))} only, not {draft}')
+                                         f'MoQT draft {", ".join(map(str, drafts))} only, not {bad[0]}')
         self.out = Path(out_root) / label
         self.dir = self.fab.results_dir(label)
         self.ns = f'fab-{uuid.uuid4().hex[:6]}'
-        self.track = 'probe'
+        self.back_ns = f'{self.ns}-back'
+        self.track = self.scen.get('track', 'probe')
         self.opts = {k: test.get(k, v) for k, v in DEFAULTS.items()}
-        self.draft = test.get('draft', spec.draft)
         self.where = {}
         self.events = []
         self.t_start = None
@@ -158,15 +208,44 @@ class Run:
     def node(self, role):
         return topology.resolve(self.scen.get(role, 'ingest'), self.fab.order)
 
-    def pub_argv(self, seconds, pub_ns=False, extra=(), ns=None, size=None):
-        argv = [*self.tool('aiomoqt.tools.pub_bench'), self.fab.client_url(self.node('publisher')), '-k',
-                '--draft', self.draft, '-N', ns or self.ns, '-T', self.track, '-s', size or self.opts['object_size'],
+    def client_drafts(self):
+        """{relay: MoQT drafts its clients use}: the publishers' draft where they publish, the subscribers'
+        where they subscribe."""
+        order, mode = self.fab.order, self.scen['mode']
+        if mode in ('sessions', 'config'):
+            return {}
+        out = {}
+        for n in [self.node('publisher')] + ([self.back] if self.back else []):
+            out.setdefault(n, set()).add(self.pub_draft)
+        subs = set(subscriber_nodes(self.scen, order)) | {s['on'] for s in self.subs.values()}
+        for pop in self.scen['population']:
+            subs |= set(order) if pop.get('edge') == 'each' else {topology.resolve(pop['edge'], order)}
+        if mode == 'fetch':
+            subs.add(self.node('publisher'))
+        for n in subs:
+            out.setdefault(n, set()).add(self.sub_draft)
+        return out
+
+    def pub_ns(self, default):
+        """The publisher's announcement: the test's pub_ns, else the scenario's, else default."""
+        return self.test.get('pub_ns', self.scen.get('pub_ns', default))
+
+    def pub_argv(self, seconds, pub_ns=False, extra=(), ns=None, size=None, node=None):
+        """pub_bench on node (the publisher's relay); pub_ns True announces the namespace only, "both" the
+        namespace and the track."""
+        argv = [*self.tool('aiomoqt.tools.pub_bench'), self.fab.client_url(node or self.node('publisher')), '-k',
+                '--draft', self.pub_draft, '-N', ns or self.ns, '-T', self.track, '-s', size or self.opts['object_size'],
                 '-r', self.opts['rate'], '-g', self.opts['group_size'], '-t', int(seconds), '--log', 'data=trace']
-        return argv + (['--pub-ns'] if pub_ns else []) + (['-D'] if self.scen.get('datagram') else []) + list(extra)
+        announce = {True: ['--pub-ns'], 'both': ['--pub-both']}.get(pub_ns, [])
+        return argv + announce + (['-D'] if self.scen.get('datagram') else []) + list(extra)
 
     def sub_argv(self, node, seconds, ns=None):
-        return [*self.tool('aiomoqt.tools.sub_bench'), self.fab.client_url(node), '-k', '--draft', self.draft,
+        return [*self.tool('aiomoqt.tools.sub_bench'), self.fab.client_url(node), '-k', '--draft', self.sub_draft,
                 '-N', ns or self.ns, '-T', self.track, '-t', int(seconds), '-i', 1, '--log', 'data=trace']
+
+    def discover_argv(self, node, seconds):
+        return [self.fab.python, f'{self.fab.bin_dir}/discover.py', self.fab.client_url(node), '-k',
+                '--draft', self.sub_draft, '--prefix', self.ns, '-t', int(seconds)]
 
     def peer_argv(self, name, seconds):
         """A peer node's command from its template: {peers} dials each relay it names."""
@@ -220,7 +299,7 @@ class Run:
                 where = targets[k % len(targets)]
                 k += 1
                 name = f'pop-{edge}-{k}'
-                argv = [*self.tool('aiomoqt.tools.load_sim'), self.fab.client_url(edge), '-k', '--draft', self.draft,
+                argv = [*self.tool('aiomoqt.tools.load_sim'), self.fab.client_url(edge), '-k', '--draft', self.sub_draft,
                         '--role', 'sub', '-N', self.ns, '-T', self.track, '-s', self.opts['object_size'],
                         '-r', self.opts['rate'], '-g', self.opts['group_size'], '--subs', pop['subs'],
                         '--subs-per-proc', pop.get('subs_per_proc', 100), '-t', int(seconds), '-i', 1,
@@ -238,20 +317,31 @@ class Run:
             time.sleep(1)
 
     def stream(self):
+        """The publisher at pub_start_s (and a second one on back_publisher, whose track every subscriber
+        relay also receives), reference subscribers from sub_start_s to sub_stop_s, and the events."""
         secs = self.test['seconds']
-        sub_start = self.scen.get('sub_start_s', 2)
+        sub_start, pub_start = self.scen.get('sub_start_s', 2), self.scen.get('pub_start_s', 0)
+        sub_end = self.scen.get('sub_stop_s', secs - 2)
         self.fab.telemetry(self.label, secs + 10, peering_s=self.test.get('peering_poll_s', self.scen.get('peering_poll_s', 5)),
                            netdev_s=self.scen.get('netdev_s', 0.25))
         self.t_zero = self.fab.now()
         start = self.t_start = time.monotonic()
-        self.launch('pub', self.pub_argv(secs + 5, self.scen.get('pub_ns', False)))
-        self.start_peers(secs)
-        time.sleep(sub_start)
         subs = subscriber_nodes(self.scen, self.fab.order)
-        for n in subs:
-            self.launch(f'sub-{n}', self.sub_argv(n, secs - sub_start - 2))
-        if self.scen['population']:
-            self.populations(secs - sub_start - 4)
+        for at, step in sorted(((pub_start, 'pub'), (sub_start, 'subs')), key=lambda s: (s[0], s[1] != 'pub')):
+            time.sleep(max(0.0, start + at - time.monotonic()))
+            if step == 'pub':
+                self.launch('pub', self.pub_argv(secs + 5 - pub_start, self.pub_ns(False)))
+                if self.back:
+                    self.launch('pub-back', self.pub_argv(secs + 5 - pub_start, self.pub_ns(False), ns=self.back_ns,
+                                                          node=self.back))
+                self.start_peers(secs)
+                continue
+            for n in subs:
+                self.launch(f'sub-{n}', self.sub_argv(n, sub_end - sub_start))
+                if self.back:
+                    self.launch(f'back-{n}', self.sub_argv(n, sub_end - sub_start, ns=self.back_ns))
+            if self.scen['population']:
+                self.populations(sub_end - sub_start - 2)
         self.events = faults.Timeline(self.scen['event'], self.out / 'faults.jsonl').run(self.fab, start,
                                                                                          subs=self.sub_action)
         return self.wait(list(self.where), secs + 90)
@@ -271,7 +361,7 @@ class Run:
                            state_ms=self.scen.get('state_poll_ms', 20) if self.scen.get('namespace_check') else None,
                            state_s=settle + 2)
         time.sleep(0.5)
-        self.launch('pub', self.pub_argv(total + 5, self.scen.get('pub_ns', True)))
+        self.launch('pub', self.pub_argv(total + 5, self.pub_ns(True)))
         self.start_peers(total)
         time.sleep(settle)
         if self.scen.get('namespace_check'):
@@ -292,14 +382,14 @@ class Run:
         self.fab.telemetry(self.label, total + 5, peering_s=self.scen.get('peering_poll_s', 5),
                            netdev_s=self.scen.get('netdev_s', 0.25))
         argv = [*self.tool('aiomoqt.tools.pub_media'), self.fab.client_url(self.node('publisher')), '-k',
-                '--draft', self.draft, '-N', self.ns, '-t', int(total + 5)]
+                '--draft', self.pub_draft, '-N', self.ns, '-t', int(total + 5)]
         if self.scen.get('audio_frames_per_group'):
             argv += ['--audio-frames-per-group', self.scen['audio_frames_per_group']]
         self.launch('pub', argv)
         time.sleep(settle)
         for n in subs:
             self.launch(f'media-{n}', [*self.tool('aiomoqt.tools.sub_media'), self.fab.client_url(n), '-k',
-                                       '--draft', self.draft, '-N', self.ns, '--analyze', '--inspect', 3,
+                                       '--draft', self.sub_draft, '-N', self.ns, '--analyze', '--inspect', 3,
                                        '-i', 1, '-t', int(warm), '--report', f'{self.dir}/media-{n}.csv'])
             time.sleep(gap)
         return self.wait(list(self.where), total + 60)
@@ -320,7 +410,7 @@ class Run:
         time.sleep(settle)
         for n in subs:
             self.launch(f'fetch-{n}', [*self.tool('aiomoqt.examples.join_example'), self.fab.client_url(n), '-k',
-                                       '--draft', self.draft, '-N', self.ns, '-T', self.track, '-d'],
+                                       '--draft', self.sub_draft, '-N', self.ns, '-T', self.track, '-d'],
                         limit_s=warm)
             time.sleep(warm + gap)
         return self.wait(list(self.where), 60)
@@ -347,12 +437,148 @@ class Run:
                 self.launch(f'tuple-{key}-{n}', self.sub_argv(n, warm, ns=t['namespace']))
         return self.wait(list(self.where), total + 60)
 
+    def announce_spec(self):
+        """{key: {namespace, track, pub_ns}} of the announce mode's publishers: one PUBLISH_NAMESPACE, one PUBLISH."""
+        return {'namespace': dict(namespace=f'{self.ns}/namespace', track=self.track, pub_ns=True),
+                'track': dict(namespace=f'{self.ns}/track', track=self.track, pub_ns=False)}
+
+    def announce(self):
+        """A discovery client on every subscriber relay, then the publishers on the publisher's relay for warm_s;
+        gap_s after they end, a late discovery client per relay for late_s."""
+        settle, warm = self.scen.get('settle_s', 3), self.scen.get('warm_s', 10)
+        gap, late = self.scen.get('gap_s', 5), self.scen.get('late_s', 5)
+        total = settle + warm + gap + late + 4
+        self.fab.telemetry(self.label, total + 5,
+                           peering_s=self.test.get('peering_poll_s', self.scen.get('peering_poll_s', 5)),
+                           netdev_s=self.scen.get('netdev_s', 0.25))
+        self.t_zero = self.fab.now()
+        nodes = subscriber_nodes(self.scen, self.fab.order)
+        for n in nodes:
+            self.launch(f'discover-{n}', self.discover_argv(n, settle + warm + gap))
+        time.sleep(settle)
+        for key, a in self.announce_spec().items():
+            self.launch(f'pub-{key}', self.pub_argv(warm, a['pub_ns'], ns=a['namespace'],
+                                                    extra=['--log', 'control=info']))
+        time.sleep(warm + gap)
+        for n in nodes:
+            self.launch(f'late-{n}', self.discover_argv(n, late))
+        return self.wait(list(self.where), late + 60)
+
+    def sessions(self):
+        """Each relay's peer sessions and its own identity, settle_s after the links are up, as sessions-<node>.json."""
+        fab = self.fab
+        self.t_zero = fab.now()
+        time.sleep(self.scen.get('settle_s', 5))
+        for n in fab.order:
+            ad = fab.adapter_for(n)
+            doc = {'t': fab.now()}
+            for key, call in (('peers', ad.peer_state), ('identity', ad.node_identity)):
+                try:
+                    doc[key] = call(fab, n)
+                except Unsupported as exc:
+                    doc.update({key: None, f'{key}_skipped': str(exc)})
+                except (FabricError, ValueError) as exc:
+                    doc.update({key: None, f'{key}_error': str(exc)})
+            (self.out / f'sessions-{n}.json').write_text(json.dumps(doc, indent=1) + '\n')
+        return []
+
+    def check_folder(self, node, files):
+        """A local folder of config variants and certificates for config_check: the node's own certificate and key,
+        that key readable by its group, and an expired certificate from the testbed CA."""
+        fab = self.fab
+        folder = fab.local_dir / 'check' / node
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(parents=True)
+        own = fab.local_dir / 'stack' / 'nodes' / node / 'certs'
+        pem, key = certs.expired_leaf(fab.local_dir / 'certs', 'expired')
+        for src, name, mode in ((own / 'relay.pem', 'relay.pem', 0o644), (own / 'relay.key', 'relay.key', 0o600),
+                                (own / 'relay.key', 'group.key', 0o640), (pem, 'expired.pem', 0o644),
+                                (key, 'expired.key', 0o600)):
+            (folder / name).write_bytes(Path(src).read_bytes())
+            (folder / name).chmod(mode)
+        for name, text in files.items():
+            (folder / name).write_text(text)
+        return folder
+
+    def config_check(self):
+        """Each relay image's config validation, once per image: variants of a node's rendered config through the
+        relay's validator, and a node started with its other peering method, whose peer verbs must be refused."""
+        fab = self.fab
+        self.t_zero = fab.now()
+        rows, checked, ctx = [], set(), fab.ctx()
+        for n in fab.order:
+            ad, image = fab.adapter_for(n), fab.spec.node_image(n)
+            try:
+                cases = ad.config_cases(n, ctx, CHECK_DIR)
+            except Unsupported as exc:
+                rows.append(dict(node=n, adapter=ad.name, skipped=str(exc)))
+                continue
+            if image in checked:
+                continue
+            checked.add(image)
+            try:
+                other = ad.other_method(n, ctx, CHECK_DIR)
+            except Unsupported:
+                other = None
+            files = {f'{c["case"]}.yaml': c['config'] for c in cases}
+            if other:
+                files[other['name']] = other['config']
+            folder = self.check_folder(n, files)
+            for c in cases:
+                r = fab.image_run(n, image, folder, ad.validate_argv(f'{CHECK_DIR}/{c["case"]}.yaml'), CHECK_DIR)
+                rows.append(dict(node=n, adapter=ad.name, image=image, case=c['case'], expect=c['expect'],
+                                 says=c['says'], rc=r['rc'], out=r['out']))
+            if other:
+                rows += self.other_method_check(n, ad, image, folder, other)
+        (self.out / 'config-check.json').write_text(json.dumps(rows, indent=1) + '\n')
+        return []
+
+    def other_method_check(self, node, ad, image, folder, other, limit_s=30):
+        """Start the node's image on its other peering method beside the relay, and send it the peer verbs."""
+        fab = self.fab
+        name = f'{fab.relay(node)}-{other["method"]}'
+        head = dict(node=node, adapter=ad.name, image=image)
+        rows = []
+        r = fab.image_run(node, image, folder, other['argv'], CHECK_DIR, name=name)
+        try:
+            end = time.time() + limit_s
+            up = None
+            while r['rc'] == 0 and up is None and time.time() < end:
+                try:
+                    got = fab.admin(node, 'GET', other['ready'], base=other['base'])
+                    up = got if got['status'] == 200 else None
+                except (FabricError, ValueError):
+                    up = None
+                if up is None:
+                    time.sleep(1)
+            if up is not None:
+                try:
+                    body = json.loads(up['body'])
+                except ValueError:
+                    body = {}
+                reports = other.get('reports') or {}
+                rows.append(dict(head, case=f'{other["ready"]} on a {other["method"]} node', expect_body=reports,
+                                 body={k: (body or {}).get(k) for k in reports}, out=up['body'][:500]))
+                peer = next(p for p in fab.order if p != node)
+                for v in ad.other_method_verbs(fab, node, peer, other['base']):
+                    rows.append(dict(head, case=f'{v["verb"]} on a {other["method"]} node', expect_status=v['expect'],
+                                     status=v['status'], out=v['body'][:500]))
+        finally:
+            logs = fab.image_remove(node, name)
+        if not rows:
+            rows.append(dict(head, case=f'a {other["method"]} node starts', error=f'no answer within {limit_s} s',
+                             out=f'{r["out"]}\n{logs}'.strip()[-2000:]))
+        return rows
+
     def execute(self, keep=False):
         self.out.mkdir(parents=True, exist_ok=True)
         fab = self.fab
         meta = dict(label=self.label, deployment=self.dep.name, provider=fab.kind, test=self.test,
                     scenario=self.scen, links=self.links, order=fab.order, namespace=self.ns, track=self.track,
-                    draft=self.draft, options=self.opts, adapter=fab.adapter.name,
+                    draft=self.draft, pub_draft=self.pub_draft, sub_draft=self.sub_draft, options=self.opts,
+                    adapter=fab.adapter.name, back_publisher=self.back,
+                    back_namespace=self.back_ns if self.back else None,
+                    announce=self.announce_spec() if self.scen['mode'] == 'announce' else None,
                     adapters={n: fab.adapter_for(n).name for n in fab.order},
                     dialers={'-'.join(p): topology.dialer(*p, fab.order, fab.spec.dialers) for p in self.links},
                     metrics={f'{a}>{b}': m for (a, b), m in fab.spec.metrics.items()},
@@ -381,8 +607,9 @@ class Run:
         fab.clock(self.label, 'start')
         missing = []
         try:
-            missing = {'setup': self.setup, 'media': self.media, 'fetch': self.fetch,
-                       'tuples': self.tuples}.get(self.scen['mode'], self.stream)()
+            missing = {'setup': self.setup, 'media': self.media, 'fetch': self.fetch, 'tuples': self.tuples,
+                       'announce': self.announce, 'sessions': self.sessions,
+                       'config': self.config_check}.get(self.scen['mode'], self.stream)()
         finally:
             try:
                 meta['unfinished'] = missing

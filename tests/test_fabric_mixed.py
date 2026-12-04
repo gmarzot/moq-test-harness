@@ -179,7 +179,9 @@ class Examples(unittest.TestCase):
         suite = config.load_suite('example-mixed-fabric')
         self.assertEqual([t['scenario'] for t in suite.fabric_tests],
                          ['steady', 'propagation', 'metric-flip', 'datagram-transit-origin', 'datagram-through-transit',
-                          'datagram-through-transit-control'])
+                          'datagram-through-transit-control', 'config-check', 'peer-session', 'announce-delivery',
+                          'subscribe-race', 'peer-verbs', 'relay-restart-both-ways', 'cross-draft', 'cross-draft',
+                          'empty-track-name'])
 
 
 class FollowUps(unittest.TestCase):

@@ -89,7 +89,9 @@ class Config(unittest.TestCase):
     def test_fabric_suite(self):
         suite = config.load_suite('example-fabric')
         self.assertEqual({t['scenario'] for t in suite.fabric_tests},
-                         {'steady', 'propagation', 'subscribe-setup', 'peer-churn'})
+                         {'steady', 'propagation', 'subscribe-setup', 'peer-churn', 'config-check', 'peer-session',
+                          'announce-delivery', 'subscribe-race', 'peer-verbs', 'relay-restart-both-ways', 'cross-draft',
+                          'empty-track-name'})
         with self.assertRaisesRegex(config.ConfigError, 'scenario'):
             config.Suite('s', dict(test=[dict(type='fabric', scenario='nope', seconds=10)]))
         with self.assertRaisesRegex(config.ConfigError, 'unknown'):
