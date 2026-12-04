@@ -12,6 +12,12 @@ from fabric.adapter import Adapter
 PEERING_PORT = 33434
 ADMIN = 'http://127.0.0.1:8000'
 CERT_DIR = '/etc/moqx/certs'
+BINARY = '/usr/local/bin/moqx'
+# A cluster-method node beside the relay, in its namespace, on ports of its own.
+CLUSTER_CLIENT_PORT = 4434
+CLUSTER_ADMIN_PORT = 8001
+# A documentation address: validation never dials it.
+TEST_HOST = '192.0.2.10'
 
 
 class MoqxPeering(Adapter):
@@ -78,6 +84,65 @@ class MoqxPeering(Adapter):
         r = fab.admin(node, 'GET', '/peering')
         return r['status'] == 200
 
+    def node_identity(self, fab, node):
+        r = fab.admin(node, 'GET', '/peering')
+        return identity(json.loads(r['body'])) if r['status'] == 200 else None
+
+    def config_cases(self, node, ctx, where):
+        cfg = self.config(node, ctx)
+        tls = {'cert_file': f'{where}/relay.pem', 'key_file': f'{where}/relay.key'}
+        cfg['listeners']['relay']['tls'].update(tls)
+        cfg['fabric']['tls'] = dict(tls)
+        port = cfg['fabric']['listen_port']
+
+        def peers(*entries):
+            return lambda c: c['fabric'].update(peers=list(entries))
+        cases = [
+            ('stock', lambda c: None, 'pass', None),
+            ('fabric-method-without-block', lambda c: c.pop('fabric'), 'fail', 'fabric is required'),
+            ('fabric-with-cluster-enabled', lambda c: c.update(cluster={'enabled': True}), 'fail',
+             'cluster is enabled'),
+            ('cluster-method-with-fabric', lambda c: c.update(peering={'method': 'cluster'}), 'fail',
+             'peering.method is cluster'),
+            ('default-method-with-fabric', lambda c: c.pop('peering'), 'fail', 'peering.method is cluster'),
+            ('expired-cert', lambda c: c['fabric'].update(tls={'cert_file': f'{where}/expired.pem',
+                                                               'key_file': f'{where}/expired.key'}),
+             'fail', 'certificate is expired'),
+            ('check-interval-1000', lambda c: c['fabric'].update(check_interval_ms=1000), 'fail', 'check_interval_ms'),
+            ('url-peer-host', peers({'host': f'http://{TEST_HOST}/fabric', 'port': port}), 'fail', 'fabric.peers[0]'),
+            ('duplicate-peer', peers({'host': TEST_HOST, 'port': port}, {'host': TEST_HOST, 'port': port}), 'fail',
+             'duplicates'),
+            ('localhost-own-port', peers({'host': '127.0.0.1', 'port': port}), 'fail', 'own listen port'),
+            ('group-readable-key', lambda c: c['fabric']['tls'].update(key_file=f'{where}/group.key'), 'warn',
+             'readable by group or others'),
+        ]
+        out = []
+        for case, change, expect, says in cases:
+            variant = json.loads(json.dumps(cfg))
+            change(variant)
+            out.append(dict(case=case, config=json.dumps(variant, indent=2) + '\n', expect=expect, says=says))
+        return out
+
+    def validate_argv(self, path):
+        return [BINARY, 'validate-config', '--config', path]
+
+    def other_method(self, node, ctx, where):
+        cfg = self.config(node, ctx)
+        for key in ('fabric', 'peering'):
+            cfg.pop(key)
+        cfg['relay_id'] = f'{node}-cluster'
+        relay = cfg['listeners']['relay']
+        relay['udp']['socket']['port'] = CLUSTER_CLIENT_PORT
+        relay['tls'].update(cert_file=f'{where}/relay.pem', key_file=f'{where}/relay.key')
+        cfg['admin']['port'] = CLUSTER_ADMIN_PORT
+        return dict(method='cluster', name='cluster.yaml', config=json.dumps(cfg, indent=2) + '\n',
+                    argv=[BINARY, '--config', f'{where}/cluster.yaml'], base=f'http://127.0.0.1:{CLUSTER_ADMIN_PORT}',
+                    ready='/peering', reports={'method': 'cluster'})
+
+    def other_method_verbs(self, fab, node, peer, base):
+        return [dict(verb=verb, expect=409, **self._post(fab, node, verb, peer, base=base))
+                for verb in ('add-peer', 'remove-peer', 'restart-peer')]
+
     def peer_state(self, fab, node):
         r = fab.admin(node, 'GET', '/peering')
         if r['status'] != 200:
@@ -101,14 +166,14 @@ class MoqxPeering(Adapter):
         r = fab.admin(node, 'GET', '/metrics')
         return r['body'] if r['status'] == 200 else None
 
-    def _post(self, fab, node, verb, peer, metric=None):
-        body = {'host': fab.link_address(node, peer), 'port': PEERING_PORT}
+    def _post(self, fab, node, verb, peer, metric=None, host=None, base=ADMIN):
+        body = {'host': host or fab.link_address(node, peer), 'port': PEERING_PORT}
         if metric is not None:
             body['metric'] = metric
-        return fab.admin(node, 'POST', f'/peering/{verb}', body)
+        return fab.admin(node, 'POST', f'/peering/{verb}', body, base=base)
 
-    def peer_add(self, fab, node, peer, metric=None):
-        return self._post(fab, node, 'add-peer', peer, metric)
+    def peer_add(self, fab, node, peer, metric=None, host=None):
+        return self._post(fab, node, 'add-peer', peer, metric, host)
 
     def peer_remove(self, fab, node, peer):
         return self._post(fab, node, 'remove-peer', peer)
@@ -127,11 +192,17 @@ def peer_rows(doc, names=None):
     for p in (doc or {}).get('peers', []):
         rows.append(dict(peer=names.get(p.get('host'), p.get('contact') or p.get('host')),
                          host=p.get('host'), port=p.get('port'), origin=p.get('origin'), status=p.get('status'),
-                         identified=p.get('identified'), srtt_us=p.get('srtt_us'), metric=p.get('metric'),
+                         identified=p.get('identified'), node_id=p.get('node_id'), contact=p.get('contact'),
+                         node_type=p.get('node_type'), srtt_us=p.get('srtt_us'), metric=p.get('metric'),
                          node_metric=p.get('node_metric'), connect_time_us=p.get('connect_time_us'),
                          subscribe_tracks=p.get('subscribe_tracks'), publishes=p.get('publishes'),
                          active_streams=p.get('active_streams')))
     return rows
+
+
+def identity(doc):
+    """The node itself, from GET /peering's top level."""
+    return {k: (doc or {}).get(k) for k in ('node_id', 'contact', 'node_type', 'node_metric', 'listen_port')}
 
 
 def namespaces_in(doc):

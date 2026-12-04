@@ -428,6 +428,29 @@ class DockerFabric:
     def collect(self, label, out_dir):
         self.host.pull(f'{self.stack}/results/{label}', out_dir)
 
+    def image_run(self, node, image, folder, argv, mount, name=None, timeout=120):
+        """argv (its entrypoint first) in a container of image, in node's network namespace as the stack's user,
+        with the local folder read-only at mount: until it exits, or left running as name. Returns {rc, out}."""
+        q = shlex.quote
+        if self.host.local:
+            src = q(str(Path(folder).resolve()))
+        else:
+            remote = f'{self.stack}/check/{node}'
+            self.host.sh(f'rm -rf {q(remote)}')
+            self.host.push(folder, remote)
+            src = q(remote) if remote.startswith('/') else f'"$HOME"/{q(remote)}'
+        how = f'-d --name {q(name)}' if name else '--rm'
+        r = self.host.sh(f'docker run {how} --network container:{self.holder(node)} --user {self.user} '
+                         f'-v {src}:{mount}:ro --entrypoint {q(argv[0])} {q(image)} '
+                         f'{" ".join(q(str(a)) for a in argv[1:])} 2>&1', check=False, timeout=timeout)
+        return {'rc': r.returncode, 'out': r.stdout.strip()[-4000:]}
+
+    def image_remove(self, node, name):
+        """Remove a container image_run left running; returns the end of its log."""
+        q = shlex.quote(name)
+        r = self.host.sh(f'docker logs --tail 40 {q} 2>&1; docker rm -f {q} >/dev/null 2>&1', check=False)
+        return r.stdout.strip()
+
     def sidecar_exec(self, node, command, timeout=60):
         """Run command in the node's control sidecar, timed on the host: {t0, t1, rc, out}."""
         r = self.host.sh(timed_out(f'docker exec {self.sidecar(node)} sh -c {shlex.quote(command)}'),

@@ -186,7 +186,7 @@ def apply(fab, ev, subs=None):
             a = topology.resolve(ev['on'], fab.order)
             b = topology.resolve(ev['peer'], fab.order)
             ad = fab.adapter_for(a)
-            call = {'peer.add': lambda: ad.peer_add(fab, a, b, ev.get('metric')),
+            call = {'peer.add': lambda: ad.peer_add(fab, a, b, ev.get('metric'), host=ev.get('host')),
                     'peer.remove': lambda: ad.peer_remove(fab, a, b),
                     'peer.restart': lambda: ad.peer_restart(fab, a, b),
                     'peer.metric': lambda: ad.peer_metric(fab, a, b, ev['metric'])}[verb]
@@ -221,6 +221,10 @@ def validate(events, order, subscribers=()):
             raise FaultError(f'{at}: expect must be one of {", ".join(sorted(EXPECTS))}')
         if ev.get('expect') == 'bounded-gap' and not isinstance(ev.get('max_gap_ms'), (int, float)):
             raise FaultError(f'{at}: bounded-gap needs max_gap_ms')
+        if 'accept' in ev and (not ev['verb'].startswith('peer.') or not isinstance(ev['accept'], bool)):
+            raise FaultError(f'{at}: accept is true or false, on a peer.* event')
+        if 'host' in ev and (ev['verb'] != 'peer.add' or not isinstance(ev['host'], str) or not ev['host']):
+            raise FaultError(f'{at}: host is the address a peer.add dials instead of the peer\'s')
         for name in ev.get('subs', []):
             if name not in subscribers:
                 raise FaultError(f'{at}: subs names {name!r}, which is no named subscriber')
