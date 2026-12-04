@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Score a monitor's lanes second by second and write the dashboard's data.
 
-  rollup.py DIR [--loop SECONDS]
+  rollup.py DIR [--loop SECONDS] [--live SECONDS]
 
 DIR/monitor.json (written by `moqbench monitor deploy`) lists the lanes. Inputs per lane:
   relay, moqt: lanes/<lane>/data/*.jsonl[.gz]  sub_media --analyze rows (-i 1), stamped with 'wall'
-  moqt, srt:   lanes/<lane>/tap/<run>/<tap>-sec.csv and -gaps.csv; moqt also playout.jsonl
+  moqt, srt:   lanes/<lane>/tap/<run>/<tap>-sec.csv and -gaps.csv; moqt also playout.jsonl, srt also
+               srt-rcv.json (srt-live-transmit -pf:json stats)
 DIR/events.tsv holds source events, one a line: START END LANES LABEL (epoch seconds or ISO 8601 UTC, END
 - while open; LANES is * or a comma list). Their seconds are left out of availability and counted as source.
 
@@ -13,9 +14,13 @@ A view is one lane at one playout buffer D. A second of a view is errored when i
 continuity error, a lost object or missing group, an output gap, a late packet or break at D, or no
 report while the lane was running. Writes DIR/www/data/{status,minutes,seconds,events}.json; the per-second
 strip marks source seconds S.
+
+With --live, new lines are read every --live seconds and DIR/www/data/live.json holds the last LIVE_S
+seconds per lane; the full outputs above are written every --loop seconds.
 """
 import argparse
 import csv
+import collections
 import datetime
 import glob
 import gzip
@@ -36,6 +41,8 @@ EDGE_S = 5          # seconds at the live edge not yet scored
 STALL_S = 10        # a lane silent this long is down (or without data) up to the edge
 ROW_GAP_S = 3       # a longer gap between report rows is down time
 STATE_VERSION = 1
+LIVE_S = 300        # seconds kept per lane for live.json
+LIVE_EDGE_S = 2     # newest seconds left out of live.json while their rows arrive
 DAY = 86400
 
 ERR_T = bytes(1 if (b & ERR) and (b & (OBS | DOWN)) else 0 for b in range(256))
@@ -112,13 +119,46 @@ class Minutes:
         r = self.rows.get(sec // 60)
         if r is None:
             r = self.rows[sec // 60] = dict.fromkeys(self.FIELDS, 0)
+            r['d99'] = r['d100'] = None
         for k, v in kv.items():
             if v is None:
                 continue
             if k in ('d99', 'd100'):
-                r[k] = max(r[k], v)
+                r[k] = v if r[k] is None else max(r[k], v)
             else:
                 r[k] += v
+
+
+class Ring:
+    """The last n seconds of one lane: a dict of fields per second, in slot sec % n."""
+    __slots__ = ('n', 'slots', 'last')
+
+    def __init__(self, n=LIVE_S):
+        self.n, self.slots, self.last = n, [None] * n, None
+
+    def at(self, sec):
+        """The slot of sec, emptied when it holds an older second; None when sec is too old to keep."""
+        i = sec % self.n
+        s = self.slots[i]
+        if s is not None and s['s'] >= sec:
+            return s if s['s'] == sec else None
+        if self.last is not None and sec <= self.last - self.n:
+            return None
+        s = self.slots[i] = {'s': sec}
+        if self.last is None or sec > self.last:
+            self.last = sec
+        return s
+
+    def get(self, sec):
+        s = self.slots[sec % self.n]
+        return s if s is not None and s['s'] == sec else None
+
+
+def srt_time(s):
+    try:
+        return datetime.datetime.strptime(s, '%Y-%m-%dT%H:%M:%S.%f%z').timestamp()
+    except ValueError:
+        return parse_time(s)
 
 
 def parse_time(s):
@@ -154,6 +194,10 @@ class Rollup:
         self.base = {}        # playout file -> {D: cumulative late}
         self.exits = {}       # lane -> [(sec, rc)]
         self.stalled = {}     # view -> last second stalls() marked
+        self.live = {}        # lane -> Ring
+        self.srt = {}         # lane -> recent srt-live-transmit stats
+        self.srt_prev = {}    # stats file -> (sid, time ms) of its last line
+        self.ha_relays = {}   # lane -> relay URLs of its last --ha row
         for lane in self.spec['lanes']:
             for d in lane['buffers']:
                 v = f"{lane['name']}@{d}"
@@ -161,6 +205,9 @@ class Rollup:
                 self.view_meta[v] = (lane['name'], lane['kind'], d)
             self.minutes[lane['name']] = Minutes()
             self.exits[lane['name']] = []
+            self.live[lane['name']] = Ring()
+            if lane['kind'] == 'srt':
+                self.srt[lane['name']] = collections.deque(maxlen=LIVE_S)
 
     # state
     def state_path(self):
@@ -205,7 +252,7 @@ class Rollup:
     def analyze_rows(self, lane):
         name, kind = lane['name'], lane['kind']
         views = [f'{name}@{d}' for d in lane['buffers']] if kind == 'relay' else []
-        mins = self.minutes[name]
+        mins, ring = self.minutes[name], self.live[name]
         for path in sorted(glob.glob(os.path.join(self.root, 'lanes', name, 'data', '*.jsonl*'))):
             lines, self.offsets[path] = lines_from(path, self.offsets.get(path, 0))
             for line in lines:
@@ -232,6 +279,19 @@ class Rollup:
                     mins.add(sec, n=1, bytes=(row.get('ts_packets') or 0) * 188, cc=cc)
                 mins.add(sec, lost=lost, d99=delay.get('p99'), d100=delay.get('p100'),
                          e2e_sum=e2e.get('p50') or 0, e2e_n=1 if e2e.get('p50') is not None else 0)
+                slot = ring.at(sec)
+                if slot is not None:
+                    slot.update(d50=delay.get('p50'), d99=delay.get('p99'), e2e=e2e.get('p50'), lost=lost)
+                    if kind == 'relay':
+                        bufs = row.get('buffers') or {}
+                        slot.update(bytes=(row.get('ts_packets') or 0) * 188, cc=cc,
+                                    late={d: (bufs.get(str(d)) or {}).get('late') or 0 for d in lane['buffers']})
+                    ha = row.get('ha')
+                    if ha:
+                        relays = ha.get('relays') or []
+                        self.ha_relays[name] = [r.get('url') for r in relays]
+                        slot.update(ha=next((i for i, r in enumerate(relays) if r.get('role') == 'active'), None),
+                                    sw=ha.get('switches') or 0, up=sum(1 for r in relays if r.get('up')))
                 if not views:
                     continue
                 common = (NODATA if not row.get('ts_packets') else 0) | (CC if cc else 0) | (LOST if lost else 0)
@@ -244,8 +304,10 @@ class Rollup:
 
     def tap_rows(self, lane):
         name, kind = lane['name'], lane['kind']
-        mins = self.minutes[name]
+        mins, ring = self.minutes[name], self.live[name]
         for run in sorted(glob.glob(os.path.join(self.root, 'lanes', name, 'tap', '*'))):
+            if kind == 'srt':
+                self.srt_rows(name, os.path.join(run, 'srt-rcv.json'))
             for d in lane['buffers']:
                 tap = f'b{d}' if kind == 'moqt' else 'out'
                 v = f'{name}@{d}'
@@ -267,6 +329,10 @@ class Rollup:
                             self.prev[key] = sec
                         if d == lane['buffers'][0]:
                             mins.add(sec, n=1, bytes=nbytes, cc=cc)
+                            slot = ring.at(sec)
+                            if slot is not None:
+                                slot.update(bytes=nbytes, cc=cc)
+                                slot.setdefault('gaps', 0)
                 path = os.path.join(run, f'{tap}-gaps.csv')
                 if os.path.exists(path):
                     lines, self.offsets[path] = lines_from(path, self.offsets.get(path, 0))
@@ -278,6 +344,9 @@ class Rollup:
                             self.views[v].mark(s, OBS | GAP)
                         if d == lane['buffers'][0]:
                             mins.add(t0, gaps=1)
+                            slot = ring.at(t0)
+                            if slot is not None:
+                                slot['gaps'] = slot.get('gaps', 0) + 1
             path = os.path.join(run, 'playout.jsonl')
             if kind == 'moqt' and os.path.exists(path):
                 lines, self.offsets[path] = lines_from(path, self.offsets.get(path, 0))
@@ -288,6 +357,10 @@ class Rollup:
                     except ValueError:
                         continue
                     sec = int(row['t'] - 0.5)
+                    slot = ring.at(sec)
+                    if slot is not None:
+                        slot['late'] = {d: max(0, ((row.get('outs') or {}).get(str(d)) or {}).get('late', 0)
+                                               - base.get(d, 0)) for d in lane['buffers']}
                     for d in lane['buffers']:
                         late = ((row.get('outs') or {}).get(str(d)) or {}).get('late', 0)
                         if late > base.get(d, 0):
@@ -295,6 +368,36 @@ class Rollup:
                             if d == lane['buffers'][0]:
                                 mins.add(sec, late=late - base.get(d, 0))
                         base[d] = late
+
+    def srt_rows(self, name, path):
+        """srt-live-transmit stats lines: counts per line become rates per second."""
+        if not os.path.exists(path):
+            return
+        offset = self.offsets.get(path, 0)
+        if os.path.getsize(path) < offset:   # rewritten by a restarted srt-live-transmit
+            offset = 0
+        lines, self.offsets[path] = lines_from(path, offset)
+        q = self.srt[name]
+        for line in lines:
+            line = line.strip().rstrip(',')
+            if not line.startswith('{'):
+                continue
+            try:
+                row = json.loads(line)
+                t = srt_time(row['timepoint'])
+            except (ValueError, KeyError, TypeError):
+                continue
+            recv, link = row.get('recv') or {}, row.get('link') or {}
+            sid, ms = row.get('sid'), row.get('time')
+            prev = self.srt_prev.get(path)
+            self.srt_prev[path] = (sid, ms)
+            dt = (ms - prev[1]) / 1000 if prev and prev[0] == sid and ms and prev[1] and ms > prev[1] else 1.0
+
+            def rate(k):
+                return round((recv.get(k) or 0) / dt, 2)
+            q.append((round(t, 3), link.get('rtt'), recv.get('mbitRate'), rate('packetsLost'),
+                      rate('packetsRetransmitted'), rate('packetsDropped'), rate('packetsBelated'),
+                      recv.get('msBuf')))
 
     def stalls(self, now):
         """A view whose newest scored second is old is down (or without data) up to the edge."""
@@ -343,17 +446,61 @@ class Rollup:
                                label=parts[3].strip() if len(parts) > 3 else ''))
         return {lane: union(ws) for lane, ws in out.items()}, labels
 
-    def step(self, now=None):
+    def step(self, now=None, full=True, live=True):
+        """Read new lines; write live.json when live, and score stalls and write the rest when full."""
         for lane in self.spec['lanes']:
             if lane['kind'] in ('relay', 'moqt'):
                 self.analyze_rows(lane)
             if lane['kind'] in ('moqt', 'srt'):
                 self.tap_rows(lane)
         now = time.time() if now is None else now
-        self.stalls(now)
-        self.write(now)
+        if live:
+            self.write_live(now)
+        if full:
+            self.stalls(now)
+            self.write(now)
 
     # outputs
+    def live_data(self, now):
+        end = int(now) - LIVE_EDGE_S
+        ts = list(range(end - LIVE_S + 1, end + 1))
+        lanes = []
+        for lane in self.spec['lanes']:
+            name, kind = lane['name'], lane['kind']
+            ring = self.live[name]
+            slots = [ring.get(s) for s in ts]
+
+            def col(k, digits=None):
+                return [None if x is None or x.get(k) is None else
+                        (x[k] if digits is None else round(x[k], digits)) for x in slots]
+            out = dict(name=name, kind=kind, buffers=lane['buffers'], last=ring.last,
+                       mbps=[None if x is None or x.get('bytes') is None else round(x['bytes'] * 8e-6, 3)
+                             for x in slots],
+                       d50=col('d50', 1), d99=col('d99', 1), e2e=col('e2e', 1), lost=col('lost'),
+                       cc=col('cc'), gaps=col('gaps'), late={})
+            if kind != 'srt':
+                for d in lane['buffers']:
+                    out['late'][str(d)] = [None if x is None or 'late' not in x else x['late'].get(d)
+                                           for x in slots]
+            if name in self.ha_relays:
+                out['ha'] = dict(relays=self.ha_relays[name], active=col('ha'), switches=col('sw'),
+                                 up=col('up'))
+            if kind == 'srt':
+                rows = [r for r in self.srt[name] if ts[0] - 1 < r[0] <= now]
+                out['srt'] = {k: [r[i] for r in rows] for i, k in enumerate(
+                    ('t', 'rtt', 'mbps', 'lost', 'retrans', 'dropped', 'belated', 'ms_buf'))}
+            lanes.append(out)
+        return dict(generated=round(now, 1), monitor=self.spec.get('name'), t=ts, lanes=lanes,
+                    buffers=sorted({d for lane in self.spec['lanes'] for d in lane['buffers']}))
+
+    def write_live(self, now):
+        out = os.path.join(self.root, 'www', 'data')
+        os.makedirs(out, exist_ok=True)
+        tmp = os.path.join(out, 'live.json.tmp')
+        with open(tmp, 'w') as f:
+            json.dump(self.live_data(now), f, separators=(',', ':'))
+        os.replace(tmp, os.path.join(out, 'live.json'))
+
     def write(self, now):
         out = os.path.join(self.root, 'www', 'data')
         os.makedirs(out, exist_ok=True)
@@ -450,24 +597,40 @@ def letter(b):
     return '.'
 
 
+def run(r, loop, live, steps=None, clock=time.monotonic, sleep=time.sleep):
+    """Step every `live` seconds (every `loop` without live); full outputs every `loop` seconds, rounded
+    to a multiple of `live`; state saved every 300 s."""
+    tick = live or loop
+    every = max(1, round(loop / live)) if live else 1
+    saved = nxt = clock()
+    i = 0
+    while steps is None or i < steps:
+        full = i % every == 0
+        r.step(full=full, live=bool(live))
+        if full:
+            r.gzip_old()
+            if clock() - saved > 300:
+                r.save()
+                saved = clock()
+        i += 1
+        nxt += tick
+        sleep(max(0.0, nxt - clock()))
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('dir')
     p.add_argument('--loop', type=float, default=0, metavar='SECONDS')
+    p.add_argument('--live', type=float, default=5, metavar='SECONDS',
+                   help='live.json cadence with --loop; 0 writes no live.json')
     a = p.parse_args(argv)
     r = Rollup(a.dir)
     r.load()
-    saved = time.monotonic()
-    while True:
-        r.step()
-        if not a.loop:
-            r.save()
-            return 0
-        r.gzip_old()
-        if time.monotonic() - saved > 300:
-            r.save()
-            saved = time.monotonic()
-        time.sleep(a.loop)
+    if not a.loop:
+        r.step(live=bool(a.live))
+        r.save()
+        return 0
+    run(r, a.loop, min(a.live, a.loop))
 
 
 if __name__ == '__main__':

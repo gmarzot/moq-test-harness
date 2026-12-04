@@ -59,6 +59,7 @@ and opens the lanes' UDP ports where ufw is active. `cpus` pins every sender uni
 
 Per lane, the receiver keeps `lanes/<lane>/data/<date>.jsonl` (sub_media rows, older days gzipped) and
 `lanes/<lane>/tap/<start>/` (tap and playout files per start). `rollup.py` scores them every 30 s into
-`www/data/`, and keeps its state in `state/`.
+`www/data/`, keeps the last 5 minutes per lane in `www/data/live.json` (every 5 s, `--live`) for the
+dashboard's live section, and keeps its state in `state/`.
 
 The dashboard listens on 127.0.0.1 only. `moqbench monitor tunnel <spec>` prints the ssh command that forwards it.

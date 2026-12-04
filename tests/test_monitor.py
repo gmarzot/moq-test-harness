@@ -1,4 +1,5 @@
 """moqbench monitor: spec checks, generated scripts and units, and the per-second rollup."""
+import datetime
 import json
 import os
 from pathlib import Path
@@ -149,6 +150,13 @@ class ScriptTest(unittest.TestCase):
         self.assertTrue(all(u.startswith('# moqmon-hash ') for u in units.values()))
         self.assertEqual(json.loads(files['monitor.json'])['lanes'][3], dict(name='srt-500', kind='srt', buffers=[500]))
 
+    def test_live_feed_and_srt_stats_cadence(self):
+        files, _ = deploy.receiver_files(self.mon, '/home/u', 'u')
+        self.assertIn('/home/u/mon/bin/rollup.py /home/u/mon --loop 30 --live 5\n', files['run/rollup.sh'])
+        pps = int(self.mon.sender.mux_bps / 8 / 1316)
+        s = deploy.rx_lane_script(self.mon, 3, self.mon.lanes[3], '/home/u')
+        self.assertIn(f'-chunk:1316 -s:{pps} -pf:json -statsout:tap/$run/srt-rcv.json', s)
+
     def test_hash_follows_what_a_unit_runs(self):
         a = deploy.unit('d', 'u', '/w', '/w/run.sh', deps='x')
         self.assertEqual(a, deploy.unit('d', 'u', '/w', '/w/run.sh', deps='x'))
@@ -205,7 +213,7 @@ def interval(wall, packets=13300, cc=0, lost=0, late=None):
                                                 for d in spec.RELAY_BUFFERS})
 
 
-class RollupTest(unittest.TestCase):
+class RollupFixture(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
@@ -243,6 +251,8 @@ class RollupTest(unittest.TestCase):
     def view(self, out, name, window='all'):
         return next(v for v in out['status']['views'] if v['view'] == name)['windows'][window]
 
+
+class RollupTest(RollupFixture):
     def test_relay_seconds(self):
         rows = [interval(T0 + i + 1.002) for i in range(100)]
         rows[10] = interval(T0 + 11.002, cc=2)
@@ -330,6 +340,136 @@ class RollupTest(unittest.TestCase):
         w = next(v for v in out['views'] if v['view'] == 'relay-a@500')['windows']['all']
         self.assertGreater(w['causes']['down'], rollup.STALL_S)
         self.assertEqual(w['errored'], w['causes']['down'])
+
+
+def srt_stats(t, sid=7, ms=None, lost=0, retrans=0, rtt=20.0, msbuf=480):
+    tp = datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%f+0000')
+    return json.dumps(dict(sid=sid, timepoint=tp, time=int((t - T0) * 1000) if ms is None else ms,
+                           link=dict(rtt=rtt, bandwidth=100.0),
+                           recv=dict(packetsLost=lost, packetsRetransmitted=retrans, packetsDropped=0,
+                                     packetsBelated=1, msBuf=msbuf, mbitRate=10.0, msTsbPdDelay=500))) + '\n'
+
+
+class MinutesTest(unittest.TestCase):
+    def test_delay_max_keeps_negative_values(self):
+        m = rollup.Minutes()
+        m.add(120, d99=-80.0, d100=-60.0)
+        m.add(121, d99=-70.0)
+        m.add(122, n=1)
+        r = m.rows[2]
+        self.assertEqual((r['d99'], r['d100'], r['n']), (-70.0, -60.0, 1))
+        m.add(180, n=1)
+        self.assertIsNone(m.rows[3]['d99'])
+
+
+class LiveTest(RollupFixture):
+    def live(self, r, now):
+        r.step(now, full=False)
+        return json.loads((self.root / 'www' / 'data' / 'live.json').read_text())
+
+    def test_live_json(self):
+        ha = dict(mode='failover', relays=[dict(url='moqt://a:1', up=True, role='standby'),
+                                           dict(url='moqt://b:1', up=True, role='active')])
+        rows = []
+        for i in range(rollup.LIVE_S + 40):
+            row = interval(T0 + i + 1.002, packets=1000, lost=1 if i == rollup.LIVE_S + 20 else 0,
+                           late={500: 4} if i == rollup.LIVE_S + 30 else None)
+            row['ha'] = dict(ha, switches=1 if i == rollup.LIVE_S + 10 else 0)
+            rows.append(row)
+        self.rows('relay-a', rows)
+        end = T0 + rollup.LIVE_S + 39
+        self.tap('moqt', 'b500', [(T0 + i, 3 if i == rollup.LIVE_S + 5 else 0) for i in range(rollup.LIVE_S + 40)],
+                 playout=[(T0 + i + 0.9, 0 if i < rollup.LIVE_S + 25 else 6) for i in range(rollup.LIVE_S + 40)])
+        self.tap('srt-500', 'out', [(T0 + i, 0) for i in range(rollup.LIVE_S + 40)],
+                 gaps=[((end - 10) * 10**9, (end - 10) * 10**9 + 300_000_000)])
+        run = self.root / 'lanes' / 'srt-500' / 'tap' / 'run1'
+        (run / 'srt-rcv.json').write_text(''.join(srt_stats(end - 5 + i + 0.5, lost=2 * (i == 1), retrans=4)
+                                                  for i in range(4)))
+        r = rollup.Rollup(str(self.root))
+        out = self.live(r, end + rollup.LIVE_EDGE_S + 0.5)
+        self.assertEqual(len(out['t']), rollup.LIVE_S)
+        self.assertEqual(out['t'][-1], end)
+        lanes = {x['name']: x for x in out['lanes']}
+        self.assertEqual(list(lanes), ['relay-a', 'moqt', 'srt-500'])
+        relay = lanes['relay-a']
+        i = out['t'].index
+        self.assertEqual(relay['mbps'][-1], round(1000 * 188 * 8e-6, 3))
+        self.assertEqual((relay['d99'][-1], relay['d50'][-1], relay['e2e'][-1]), (5.0, None, 40.0))
+        self.assertEqual(relay['lost'][i(T0 + rollup.LIVE_S + 20)], 1)
+        self.assertEqual(relay['late']['500'][i(T0 + rollup.LIVE_S + 30)], 4)
+        self.assertEqual(relay['late']['100'][i(T0 + rollup.LIVE_S + 30)], 0)
+        self.assertEqual(relay['ha']['relays'], ['moqt://a:1', 'moqt://b:1'])
+        self.assertEqual((relay['ha']['active'][-1], relay['ha']['up'][-1]), (1, 2))
+        self.assertEqual(sum(relay['ha']['switches']), 1)
+        self.assertEqual(relay['last'], end)
+        moqt = lanes['moqt']
+        self.assertEqual(moqt['mbps'][-1], round(2500400 * 8e-6, 3))
+        self.assertEqual(moqt['cc'][i(T0 + rollup.LIVE_S + 5)], 3)
+        self.assertEqual(sum(v or 0 for v in moqt['late']['500']), 6)
+        self.assertEqual(moqt['lost'], [None] * rollup.LIVE_S)   # no analyze rows for this lane
+        self.assertNotIn('ha', moqt)
+        srt = lanes['srt-500']
+        self.assertEqual(srt['late'], {})
+        self.assertEqual(srt['gaps'][i(end - 10)], 1)
+        self.assertEqual(srt['srt']['t'], [end - 5 + k + 0.5 for k in range(4)])
+        self.assertEqual(srt['srt']['lost'], [0, 2, 0, 0])
+        self.assertEqual(srt['srt']['retrans'], [4, 4, 4, 4])
+        self.assertEqual((srt['srt']['rtt'][0], srt['srt']['ms_buf'][0], srt['srt']['mbps'][0]), (20.0, 480, 10.0))
+        self.assertNotIn('srt', relay)
+
+        with open(run / 'srt-rcv.json', 'a') as f:     # read incrementally; counts per second over 2 s
+            f.write(srt_stats(end + 0.5, retrans=8))
+        self.rows('relay-a', [interval(end + 2.002, packets=0)])
+        out = self.live(r, end + 2 + rollup.LIVE_EDGE_S + 0.5)
+        lanes = {x['name']: x for x in out['lanes']}
+        self.assertEqual(lanes['srt-500']['srt']['retrans'][-1], 4)
+        self.assertEqual(len(lanes['srt-500']['srt']['t']), 5)
+        self.assertEqual(lanes['relay-a']['mbps'][-2:], [0, None])   # the newest second has no row yet
+
+    def test_srt_stats_restart(self):
+        run = self.root / 'lanes' / 'srt-500' / 'tap' / 'run1'
+        run.mkdir(parents=True)
+        (run / 'srt-rcv.json').write_text(srt_stats(T0 + 10, retrans=5) + srt_stats(T0 + 11, retrans=5))
+        r = rollup.Rollup(str(self.root))
+        r.step(T0 + 15, full=False)
+        (run / 'srt-rcv.json').write_text(srt_stats(T0 + 12, sid=8, ms=100, retrans=3))
+        out = self.live(r, T0 + 15)
+        self.assertEqual(out['lanes'][2]['srt']['retrans'], [5, 5, 3])
+
+    def test_ring_bound(self):
+        ring = rollup.Ring(10)
+        for sec in range(T0, T0 + 1000):
+            ring.at(sec)['x'] = sec
+        self.assertEqual(len(ring.slots), 10)
+        self.assertEqual(sorted(s['s'] for s in ring.slots), list(range(T0 + 990, T0 + 1000)))
+        self.assertIsNone(ring.at(T0 + 980))                     # older than the ring: dropped
+        self.assertIsNone(ring.get(T0 + 989))
+        self.assertEqual(ring.get(T0 + 995)['x'], T0 + 995)
+        ring.at(T0 + 1005)
+        self.assertIsNone(ring.get(T0 + 995))                    # its slot was reused
+        r = rollup.Rollup(str(self.root))
+        self.rows('relay-a', [interval(T0 + i + 1.002) for i in range(3 * rollup.LIVE_S)])
+        r.step(T0 + 3 * rollup.LIVE_S + 5, full=False)
+        self.assertEqual(len(r.live['relay-a'].slots), rollup.LIVE_S)
+        self.assertEqual(r.srt['srt-500'].maxlen, rollup.LIVE_S)
+
+    def test_full_outputs_on_loop_cadence(self):
+        r = rollup.Rollup(str(self.root))
+        calls = []
+        r.write = lambda now: calls.append('full')
+        r.write_live = lambda now: calls.append('live')
+        r.stalls = lambda now: None
+        r.gzip_old = lambda: calls.append('gzip')
+        clock = [0.0]
+        rollup.run(r, 30, 5, steps=13, clock=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s))
+        self.assertEqual(calls.count('live'), 13)
+        self.assertEqual(calls.count('full'), 3)                 # steps 0, 6 and 12
+        self.assertEqual(calls.count('gzip'), 3)
+        self.assertEqual([i for i, c in enumerate(x for x in calls if x != 'gzip') if c == 'full'], [1, 8, 15])
+        self.assertEqual(clock[0], 65.0)
+        calls.clear()
+        rollup.run(r, 30, 0, steps=2, clock=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s))
+        self.assertEqual(calls, ['full', 'gzip', 'full', 'gzip'])
 
 
 if __name__ == '__main__':
