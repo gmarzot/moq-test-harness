@@ -76,7 +76,7 @@ def rx_lane_script(mon, i, lane, home):
     fc, buf = srt_buffers(lane.latency_ms, lane.rtt_ms, mon.sender.mux_bps)
     srt = path(home, rx.srt)
     pps = int(mon.sender.mux_bps / 8 / 1316)
-    listen = (f'{srt} -chunk:1316 -s:{pps * 10} -pf:json -statsout:tap/$run/srt-rcv.json '
+    listen = (f'{srt} -chunk:1316 -s:{pps} -pf:json -statsout:tap/$run/srt-rcv.json '
               f'"srt://:{lane.port}?mode=listener&latency={lane.latency_ms}&lossmaxttl=32&fc={fc}&rcvbuf={buf}" '
               f'"udp://127.0.0.1:{p0}"')
     return head + run + (
@@ -152,7 +152,7 @@ def receiver_files(mon, home, user):
         units[unit_name(mon, 'rx', lane.name)] = unit(f'moqbench monitor {mon.name}: {lane.name}', user,
                                                       f'{d}/lanes/{lane.name}', f'{d}/run/rx-{lane.name}.sh',
                                                       deps=deps, nice=LANE_NICE)
-    files['run/rollup.sh'] = f'#!/bin/bash\nexec {py} {d}/bin/rollup.py {d} --loop 30\n'
+    files['run/rollup.sh'] = f'#!/bin/bash\nexec {py} {d}/bin/rollup.py {d} --loop 30 --live 5\n'
     files['run/web.sh'] = (f'#!/bin/bash\nexec {py} -m http.server {rx.web_port} --bind 127.0.0.1 '
                            f'--directory {d}/www\n')
     units[unit_name(mon, 'rx', 'rollup')] = unit(f'moqbench monitor {mon.name}: rollup', user, d,
