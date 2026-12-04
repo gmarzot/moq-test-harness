@@ -23,7 +23,8 @@ SRT_PASSPHRASE = 'moqbench-contribution'
 SRT_CRYPTO = {'none': '', 'aes-ctr': f'&passphrase={SRT_PASSPHRASE}&pbkeylen=16',
               'aes-gcm': f'&passphrase={SRT_PASSPHRASE}&pbkeylen=16&cryptomode=2'}
 # SRT FEC per variant (SRT's built-in packet filter), with ARQ for what it cannot repair.
-SRT_FEC = {'none': '', 'fec-10x5': '&packetfilter=fec,cols:10,rows:5,layout:staircase,arq:onreq'}
+SRT_FEC = {'none': '', 'fec-10x5': '&packetfilter=fec,cols:10,rows:5,layout:staircase,arq:onreq',
+           'fec-row10': '&packetfilter=fec,cols:10,rows:1,arq:always'}
 PY = 'python3 /contrib/bin'
 
 

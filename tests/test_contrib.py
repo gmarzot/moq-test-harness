@@ -239,6 +239,13 @@ class Lanes(unittest.TestCase):
             self.assertIn('&packetfilter=fec,cols:10,rows:5,layout:staircase,arq:onreq"', cmd)
         self.assertIn('&oheadbw=100&', fec['srt-snd'])
         self.assertIn('&oheadbw=50&', plain['srt-snd'])
+        row = {p.name: p.cmd for p in srt.procs(ctx(dict(D=320, fec='fec-row10')))}
+        for cmd in row.values():
+            self.assertIn('&packetfilter=fec,cols:10,rows:1,arq:always"', cmd)
+        self.assertIn('&oheadbw=100&', row['srt-snd'])
+        self.assertEqual(len(srt.variants(make_test(lanes=['srt'], rtt_multiples=[4], budgets_ms=[],
+                                                    srt_fec=['none', 'fec-10x5', 'fec-row10']),
+                                          profiles.load('transcontinental'))), 3)
         with self.assertRaises(config.ConfigError):
             make_test(srt_fec=['fec-2d'])
 
