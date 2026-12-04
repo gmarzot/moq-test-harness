@@ -298,6 +298,15 @@ class RollupTest(unittest.TestCase):
         self.assertEqual((w['observed'], w['errored']), (30, 0))
         self.assertGreater(w['source'], 60)
 
+    def test_overlapping_events_count_once(self):
+        self.tap('srt-500', 'out', [(T0 + i, 0) for i in range(60) if i not in (12, 13)])
+        (self.root / 'events.tsv').write_text(f'{T0 + 10}\t{T0 + 30}\tsrt-500\tpaused\n'
+                                              f'{T0 + 12}\t{T0 + 14}\tsrt-500\trestart\n'
+                                              f'{T0 + 25}\t{T0 + 35}\t*\tbooking\n')
+        w = self.view(self.run_rollup(T0 + 59 + rollup.EDGE_S + 1), 'srt-500@500')
+        self.assertEqual((w['observed'], w['errored'], w['source']), (35, 0, 25))
+        self.assertEqual(rollup.union([(5, 9), (0, 3), (2, 4), (9, 10)]), [(0, 4), (5, 10)])
+
     def test_covered(self):
         self.assertTrue(rollup.covered(5, 10, [(0, 6), (6, 12)]))
         self.assertFalse(rollup.covered(5, 10, [(0, 6), (7, 12)]))
