@@ -106,9 +106,10 @@ def moq2ts_receiver(ctx, url, namespace):
                 'subscriber', settle_s=1)
 
 
-def sub_media_ts(sub, repair_ms=None):
+def sub_media_ts(sub, repair_ms=None, deadline_ms=None):
     """sub_media (command `sub`) writing TS on arrival to the local playout port, reconnecting."""
     repair = f' --repair {repair_ms}' if repair_ms else ''
+    repair += f' --delivery-timeout {deadline_ms}' if deadline_ms else ''
     return again(f'{sub} --ts-out udp://127.0.0.1:{LOCAL_TS}{repair} --analyze -i 5 '
                  f'--report /out/sub-analyze-{STAMP}.jsonl --arrival-log /out/arrival-{STAMP}.jsonl', 'sub_media')
 
@@ -257,6 +258,24 @@ def repair_variants(test, profile):
 def packets_variants(test):
     """MSFTS TS packets per object as variant keys, left out for the default."""
     return [{} if n == MSFTS_PACKETS else {'pkts': n} for n in test.msfts_packets]
+
+
+def cc_options_variants(test, profile):
+    """pub_media --cc-options strings as variant keys, {D} filled with each budget; none left out."""
+    out = []
+    for o in test.pub_cc_options:
+        if o == 'none':
+            out.append({})
+        elif '{D}' in o:
+            out += [{'cco': o.replace('{D}', str(b))} for b in test.budgets(profile.rtt_ms)]
+        else:
+            out.append({'cco': o})
+    return out
+
+
+def sub_deadline_variants(test, profile):
+    """sub_media delivery timeouts as variant keys."""
+    return per_budget('sdl', test.sub_deadline, test, profile)
 
 
 def slice_variants(test):
@@ -424,16 +443,18 @@ class AiomoqtMsfts(AiomoqtLoc):
              'msfts': ('aiomoqt', f'{PUB_MEDIA} -h', '--msfts'),
              'delivery_timeout': AiomoqtLoc.needs['delivery_timeout'],
              'repair': ('aiomoqt', f'{SUB_MEDIA} -h', '--repair'),
-             'msfts_subgroup': ('aiomoqt', f'{PUB_MEDIA} -h', '--msfts-subgroup-ms')}
+             'msfts_subgroup': ('aiomoqt', f'{PUB_MEDIA} -h', '--msfts-subgroup-ms'),
+             'cc_options': ('aiomoqt', f'{PUB_MEDIA} -h', '--cc-options'),
+             'sub_delivery_timeout': ('aiomoqt', f'{SUB_MEDIA} -h', '--delivery-timeout')}
     namespace = 'test/msfts'
     pub_extra = f' --msfts --msfts-packets {MSFTS_PACKETS}'
 
     def variants(self, test, profile):
-        return [dict(relay_variant(test), pub_cc=p, **relay_cc_variant(r), timing=t, **dl, **rp, **pk, **sl)
-                for p, r, t, dl, rp, pk, sl in itertools.product(test.pub_cc, test.relay_cc, test.pub_timing,
-                                                                 deadline_variants(test, profile),
-                                                                 repair_variants(test, profile),
-                                                                 packets_variants(test), slice_variants(test))]
+        return [dict(relay_variant(test), pub_cc=p, **relay_cc_variant(r), timing=t, **dl, **rp, **pk, **sl, **co, **sd)
+                for p, r, t, dl, rp, pk, sl, co, sd in itertools.product(
+                    test.pub_cc, test.relay_cc, test.pub_timing, deadline_variants(test, profile),
+                    repair_variants(test, profile), packets_variants(test), slice_variants(test),
+                    cc_options_variants(test, profile), sub_deadline_variants(test, profile))]
 
     def pub_cmd(self, ctx, url):
         cmd = super().pub_cmd(ctx, url)
@@ -445,6 +466,9 @@ class AiomoqtMsfts(AiomoqtLoc):
             cmd = cmd.replace(self.pub_extra, f' --msfts --msfts-packets {ctx.variant["pkts"]}')
         if ctx.variant.get('slice'):
             cmd += f' --msfts-subgroup-ms {ctx.variant["slice"]}'
+        if ctx.variant.get('cco'):
+            cmd = cmd.replace(f' --cc-algo {ctx.variant["pub_cc"]}',
+                              f' --cc-algo {ctx.variant["pub_cc"]} --cc-options {ctx.variant["cco"]}')
         return cmd
 
     def in_tap_hash(self, ctx):
@@ -464,10 +488,14 @@ class AiomoqtMsfts(AiomoqtLoc):
             return 'aiomoqt lacks sub_media --repair'
         if (variant or {}).get('slice') and not features.get('msfts_subgroup'):
             return 'aiomoqt lacks pub_media --msfts-subgroup-ms'
+        if (variant or {}).get('cco') and not features.get('cc_options'):
+            return 'aiomoqt lacks pub_media --cc-options'
+        if (variant or {}).get('sdl') and not features.get('sub_delivery_timeout'):
+            return 'aiomoqt lacks sub_media --delivery-timeout'
         return super().pending(features, variant)
 
     def receiver_procs(self, ctx, url, env):
-        rx = sub_media_ts(self.sub_cmd(url, ctx), ctx.variant.get('repair'))
+        rx = sub_media_ts(self.sub_cmd(url, ctx), ctx.variant.get('repair'), ctx.variant.get('sdl'))
         return [self.sub_proc(ctx, self.tls(ctx) + rx, env), ts_playout(ctx)]
 
 
@@ -531,6 +559,10 @@ class AiomoqtMoq2ts(AiomoqtMsfts):
             return f'aiomoqt lacks {", ".join(missing)} (pub_media --ts udp:// and --msfts)'
         if (variant or {}).get('slice') and not features.get('msfts_subgroup'):
             return 'aiomoqt lacks pub_media --msfts-subgroup-ms'
+        if (variant or {}).get('cco') and not features.get('cc_options'):
+            return 'aiomoqt lacks pub_media --cc-options'
+        if (variant or {}).get('sdl') and not features.get('sub_delivery_timeout'):
+            return 'aiomoqt lacks sub_media --delivery-timeout'
         return AiomoqtLoc.pending(self, features, variant)
 
     def receiver_procs(self, ctx, url, env):

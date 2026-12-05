@@ -6,6 +6,7 @@ lanes, profiles and the parameters to sweep; a scenario sets the run shape (leng
 source mode). Each file is found over the MOQBENCH_CONFIG folders, like every other config.
 """
 import ipaddress
+import re
 
 import config
 
@@ -23,7 +24,7 @@ RELAYS = {'moqx': 'bbr2', 'aiomoqt': 'bbr', 'none': None}
 TEST_KEYS = {'type', 'lanes', 'profiles', 'source', 'scenario', 'repeats', 'placement', 'rtt_multiples',
              'rtt_floor_ms', 'budgets_ms', 'playout_ms', 'relay_cc', 'pub_cc', 'seconds', 'note', 'suffix',
              'dual_path', 'ingest', 'pub_timing', 'pub_deadline', 'sub_repair', 'srt_crypto', 'srt_fec', 'relay', 'capture',
-             'msfts_packets', 'msfts_subgroup_ms'}
+             'msfts_packets', 'msfts_subgroup_ms', 'pub_cc_options', 'sub_deadline'}
 CAPTURES = ('none', 'headers', 'full')
 SUITE_KEYS = {'description', 'requires', 'test', 'lane'}
 SCENARIO_KEYS = {'description', 'seconds', 'join_s', 'drain_s', 'source_mode', 'gap_ms', 'break_ms',
@@ -34,7 +35,8 @@ TEST_DEFAULTS = dict(source='mpeg2-20m', scenario='standard', repeats=1, placeme
                      rtt_multiples=[2, 3, 4, 6], rtt_floor_ms=20, budgets_ms=[200, 300], playout_ms=[300, 200],
                      relay='moqx', relay_cc=None, pub_cc=['bbr'], dual_path=False, ingest='srt',
                      pub_timing=['none'], pub_deadline=['none'], sub_repair=['none'], srt_crypto=['none'], srt_fec=['none'],
-                     capture='none', msfts_packets=[7], msfts_subgroup_ms=[0])
+                     capture='none', msfts_packets=[7], msfts_subgroup_ms=[0], pub_cc_options=['none'],
+                     sub_deadline=['none'])
 
 
 class Deployment:
@@ -151,6 +153,11 @@ class Test:
             raise config.ConfigError(f'{where}: msfts_packets lists TS packets per object, 1-5000')
         if not self.msfts_subgroup_ms or not all(isinstance(n, int) and 0 <= n <= 1000 for n in self.msfts_subgroup_ms):
             raise config.ConfigError(f'{where}: msfts_subgroup_ms lists subgroup spans in ms, 0 (one per group)-1000')
+        if not self.pub_cc_options or not all(isinstance(o, str) and re.fullmatch(r'none|[A-Za-z0-9.{}]+', o)
+                                                  for o in self.pub_cc_options):
+            raise config.ConfigError(f'{where}: pub_cc_options lists none or --cc-options strings, {{D}} for the budget')
+        if not set(self.sub_deadline) <= {'none', 'budget'} or not self.sub_deadline:
+            raise config.ConfigError(f'{where}: sub_deadline lists none and/or budget')
         config.positive_int(where, 'repeats', self.repeats)
         self.seconds = data.get('seconds')
         self.note = data.get('note', '')
