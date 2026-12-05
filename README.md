@@ -12,6 +12,7 @@ belong in ignored local files.
 The existing `bin/moqbench` command and `MOQBENCH_CONFIG` variable remain compatible.
 For short tests against an already running relay, see [MANAGED-HOSTS.md](MANAGED-HOSTS.md).
 For a repeatable run journal and evidence handoff, see [TEST-RECORDS.md](TEST-RECORDS.md).
+For short catalog/audio/video cases and per-track checks, see [VIEWER-SCALE.md](VIEWER-SCALE.md).
 
 ## Running a series
 
@@ -184,6 +185,13 @@ AIOMOQT_EXTRA="-P 1 --cc-algo bbr --latency-threshold 500" \
 `SUBS` is the total ceiling across clients. Adaptive mode can back off before
 reaching it and ends on reaching the ceiling; the duration is a maximum,
 not a guaranteed hold at that population.
+
+For short synthetic video or full-viewer A/V cases, see
+[VIEWER-SCALE.md](VIEWER-SCALE.md). A/V cases use one publisher connection per
+namespace, attach catalog/video/audio before one announcement, and require
+per-track publisher and receiver evidence. The source-hash-guarded overlay in
+`patches/aiomoqt-track-report/` provides the opt-in namespace mode; it must be
+validated and installed explicitly before running those cases.
 
 ## Running from container images
 

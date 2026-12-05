@@ -1,0 +1,377 @@
+--- load_sim.py
++++ load_sim.py
+@@ -336,6 +336,8 @@
+     reaped_bytes = 0
+     reaped_objs = 0
+     reaped_track_objs = {n: 0 for n in cfg["tracknames"]}
++    track_report = cfg.get('track_report', False)
++    reaped_track_bytes = {n: 0 for n in cfg["tracknames"]} if track_report else None
+ 
+     async def _stats_loop():
+         nonlocal reaped_bytes, reaped_objs
+@@ -353,11 +355,18 @@
+                     reaped_bytes += snap["total_bytes"]
+                     reaped_objs += snap["total_objs"]
+                     reaped_track_objs[name] += snap["total_objs"]
++                    if track_report:
++                        reaped_track_bytes[name] += snap["total_bytes"]
+                 del slots[sid]
+             rx_bytes = rx_objs = live = 0
+             total_bytes = reaped_bytes
+             total_objs = reaped_objs
+             track_objs = dict(reaped_track_objs)
++            track_metrics = {n: dict(total_bytes=reaped_track_bytes[n],
++                                    total_objects=reaped_track_objs[n],
++                                    active_viewers=0, timed_viewers=0,
++                                    lat_n=0, p90_ms=0.0, p99_ms=0.0)
++                             for n in cfg["tracknames"]} if track_report else None
+             worst_p90 = worst_p99 = 0.0
+             for s in slots.values():
+                 for name, st in s["stats"].items():
+@@ -367,6 +376,15 @@
+                     total_bytes += snap["total_bytes"]
+                     total_objs += snap["total_objs"]
+                     track_objs[name] += snap["total_objs"]
++                    if track_report:
++                        tm = track_metrics[name]
++                        tm['total_bytes'] += snap['total_bytes']
++                        tm['total_objects'] += snap['total_objs']
++                        tm['active_viewers'] += int(s['live'])
++                        tm['timed_viewers'] += int(s['live'] and snap['lat_n'] > 0)
++                        tm['lat_n'] += snap['lat_n']
++                        tm['p90_ms'] = max(tm['p90_ms'], snap['lat_p90_ms'])
++                        tm['p99_ms'] = max(tm['p99_ms'], snap['lat_p99_ms'])
+                     worst_p90 = max(worst_p90, snap["lat_p90_ms"])
+                     worst_p99 = max(worst_p99, snap["lat_p99_ms"])
+                 if s["live"]:
+@@ -378,6 +396,7 @@
+                 "lat_p90_ms": worst_p90, "lat_p99_ms": worst_p99,
+                 "total_bytes": total_bytes,
+                 "total_objs": total_objs, "track_objs": track_objs,
++                **({"track_metrics": track_metrics} if track_report else {}),
+                 "t": time.monotonic(),
+             })
+ 
+@@ -485,6 +504,104 @@
+             self.leave_early = clamped
+ 
+ 
++def publisher_batches(specs):
++    """Opt-in bounded namespace owners; preserve each track's exact shape."""
++    batches = {}
++    keys = set()
++    for spec in specs:
++        if spec.key in keys:
++            raise ValueError('Duplicate publisher track in namespace mode')
++        keys.add(spec.key)
++        if (not math.isfinite(spec.start_delay) or spec.start_delay < 0 or
++                not math.isfinite(spec.duration) or spec.duration <= 0):
++            raise ValueError('Namespace publishers need finite bounded timelines')
++        batch = batches.setdefault(spec.namespace, [])
++        if batch and (spec.start_delay, spec.duration) != (batch[0].start_delay, batch[0].duration):
++            raise ValueError('Namespace publisher tracks need identical start and duration')
++        batch.append(spec)
++    return list(batches.values())
++
++
++async def _namespace_publisher_task(cfg, stop_event, events_q):
++    """One transport/namespace announcement; all tracks attached before discovery."""
++    from aiomoqt.track import PublishedTrack
++    from aiomoqt.types import ForwardingPreference
++    relay = parse_relay_url(cfg['relay_url'], force_quic=cfg.get('force_quic', False))
++    stop = _bridge_stop_event(stop_event)
++    tracks = []
++    def snapshot(state, detail=None):
++        event = dict(kind='namespace_pub_stats', namespace=cfg['namespace'],
++                     state=state, t=time.monotonic(), transport_connections=1,
++                     tracks={track.trackname: dict(
++                         queued_objects=int(track._total_sent),
++                         queued_bytes=int(track._total_bytes)) for track in tracks})
++        if detail is not None: event['detail'] = detail
++        _post(events_q, event)
++    try:
++        client = MOQTClient(relay.host, relay.port, path=relay.path or '',
++                            use_quic=relay.use_quic, verify_tls=not cfg.get('insecure', False),
++                            supported_drafts=cfg.get('draft'),
++                            keylog_filename=cfg.get('keylogfile'),
++                            libquicr_compat=apply_compat(cfg.get('compat')),
++                            **_transport_options(cfg))
++        async with client.connect() as session:
++            await session.client_session_init()
++            for spec in cfg['namespace_tracks']:
++                track = PublishedTrack(session, namespace=cfg['namespace'],
++                    trackname=spec['track'], object_size=spec['object_size'],
++                    group_size=spec['group_size'], num_subgroups=spec['streams'],
++                    rate=spec['fps'], forwarding=(ForwardingPreference.DATAGRAM
++                        if spec['delivery']=='datagram' else ForwardingPreference.SUBGROUP))
++                track._stats_header_printed = True
++                track._quiet = True
++                track.attach()
++                tracks.append(track)
++            # Every track can answer a SUBSCRIBE that overtakes namespace acceptance.
++            for index, track in enumerate(tracks):
++                if cfg.get('pub_ns') and index:
++                    continue  # attached above; namespace-only flow needs no PUBLISH
++                await track.publish(announce_namespace=(index == 0),
++                                    publish_track=not cfg.get('pub_ns', False))
++            snapshot('registration_complete')
++            while not stop.is_set():
++                try:
++                    await asyncio.wait_for(stop.wait(), timeout=STATS_INTERVAL_S)
++                except asyncio.TimeoutError:
++                    snapshot('running')
++            snapshot('stopping')
++            session.close()
++    except Exception as exc:
++        snapshot('failed', f'{type(exc).__name__}: {exc}')
++
++
++def namespace_pub_worker_entry(cfg, stop_event, _rate_queue, events_q):
++    _setup_quiet_logging(cfg.get('logdir'), 'namespace-pub', cfg.get('debug', False))
++    signal.signal(signal.SIGINT, signal.SIG_IGN)
++    asyncio.run(_namespace_publisher_task(cfg, stop_event, events_q))
++
++
++def apply_namespace_publisher_event(prt, msg, publishers):
++    """Registration and bytes queued are distinct; neither implies delivery."""
++    expected = {ps.track for ps in prt.namespace_specs}
++    if msg.get('namespace') != prt.spec.namespace or set(msg.get('tracks', {})) != expected:
++        for ps in prt.namespace_specs:
++            publishers[ps.key].namespace_failure = 'Incomplete namespace publisher telemetry'
++        return
++    for ps in prt.namespace_specs:
++        member = publishers[ps.key]
++        counts = msg['tracks'][ps.track]
++        if any(type(counts.get(k)) is not int or counts[k] < 0
++               for k in ('queued_objects', 'queued_bytes')):
++            member.namespace_failure = 'Invalid namespace publisher counters'
++            continue
++        member.queued_objects = counts['queued_objects']
++        member.queued_bytes = counts['queued_bytes']
++        if msg['state'] == 'failed':
++            member.namespace_failure = msg.get('detail', 'Namespace publisher failed')
++        if member.queued_objects > 0 and member.queued_bytes > 0:
++            member.published = True
++
++
+ class PubRT:
+     def __init__(self, spec: PubSpec):
+         self.spec = spec
+@@ -494,6 +611,9 @@
+         self.rate_q = None
+         self.published = False
+         self.ended = False
++        self.namespace_failure = None
++        self.queued_objects = None
++        self.queued_bytes = None
+ 
+ 
+ class ShardRT:
+@@ -682,6 +802,37 @@
+     return group_stats.get("rx_bytes", 0) / max(group_stats.get("dt", 1.0), 1e-3)
+ 
+ 
++def track_report_rows(groups, elapsed_s, observed_at):
++    """Cumulative per-track evidence; a missing shard stays explicitly missing.
++
++    active_viewers counts subscribed slots, timed_viewers those with a latency
++    sample in TrackStats' current rolling window. Neither is a decoded player.
++    Reported tails are maxima of slot tails, not pooled percentiles.
++    """
++    for group in groups.values():
++        tracks = {}
++        missing_shards = 0
++        for shard in group.shards:
++            metrics = shard.stats.get('track_metrics')
++            if metrics is None:
++                missing_shards += 1
++                continue
++            for name, source in metrics.items():
++                dest = tracks.setdefault(name, dict(total_bytes=0, total_objects=0,
++                    active_viewers=0, timed_viewers=0, lat_n=0, p90_ms=0.0, p99_ms=0.0,
++                    counter_time_s=0.0, max_sample_age_s=0.0))
++                dest['counter_time_s'] += shard.stats['t'] * source['active_viewers']
++                dest['max_sample_age_s'] = max(dest['max_sample_age_s'], observed_at - shard.stats['t'])
++                for key in ('total_bytes', 'total_objects', 'active_viewers', 'timed_viewers', 'lat_n'):
++                    dest[key] += source[key]
++                for key in ('p90_ms', 'p99_ms'):
++                    dest[key] = max(dest[key], source[key])
++        for metrics in tracks.values():
++            metrics['counter_time_s'] /= max(1, metrics['active_viewers'])
++        yield dict(t=elapsed_s, group=group.spec.key, complete_viewers=group.live(),
++                   missing_shards=missing_shards, tracks=tracks)
++
++
+ def _accrue_expected(groups: Dict[int, GroupRT], pubs: Dict[str, PubRT],
+                      t: float, dt: float):
+     """Add dt seconds of objects owed to each group's live subscribers: per
+@@ -804,8 +955,14 @@
+                    help="Report interval seconds (default: 5)")
+     p.add_argument("--report", default=None, metavar="PATH",
+                    help="Write per-interval per-track CSV to PATH")
++    p.add_argument("--track-report", default=None, metavar="PATH",
++                   help="Write per-group cumulative track counters and timing coverage as JSONL; new file only")
+     p.add_argument("--seed", type=int, default=None,
+                    help="RNG seed for reproducible churn")
++    p.add_argument("--publisher-mode", choices=("track", "namespace"), default="track",
++                   help="Opt-in namespace mode uses one publisher transport for tracks with identical timelines")
++    p.add_argument("--publisher-report", default=None, metavar="PATH",
++                   help="Namespace-mode per-track queued counters/health JSONL; new file only")
+     p.add_argument("--pub-ns", action="store_true",
+                    help="Publishers use PUB_NS only (default: PUB_NS + "
+                         "PUBLISH, the moxygen flow)")
+@@ -870,6 +1027,9 @@
+     rng = random.Random(args.seed)
+     pub_specs = [PubSpec(c, args.duration_scale)
+                  for c in scenario.get("publishers", [])]
++    if args.publisher_report and args.publisher_mode != "namespace":
++        p.error("--publisher-report requires --publisher-mode namespace")
++    batches = publisher_batches(pub_specs) if args.publisher_mode == "namespace" else []
+     by_key = {ps.key: ps for ps in pub_specs}
+     group_specs = []
+     for i, c in enumerate(scenario.get("subscribers", [])):
+@@ -934,6 +1094,13 @@
+ 
+     pubs = {ps.key: PubRT(ps) for ps in pub_specs} \
+         if args.role in ("both", "pub") else {}
++    publisher_runtimes = list(pubs.values())
++    if batches and pubs:
++        publisher_runtimes = []
++        for batch in batches:
++            owner = pubs[batch[0].key]
++            owner.namespace_specs = batch
++            publisher_runtimes.append(owner)
+     groups: Dict[int, GroupRT] = {}
+     # 32767 = macOS SEM_VALUE_MAX; a larger bound fails with EINVAL there.
+     sub_events_q = MP_CTX.Queue(maxsize=32767)
+@@ -948,6 +1115,7 @@
+                 cfg = dict(common, group=gs.gid, shard=si,
+                            namespace=gs.pub.namespace,
+                            tracknames=[ps.track for ps in gs.pubs],
++                           track_report=bool(args.track_report),
+                            stagger=args.stagger)
+                 proc = MP_CTX.Process(
+                     target=group_host_entry,
+@@ -964,6 +1132,8 @@
+                     f"joins,leaves,fails,{','.join(CPU_FIELDS)},p99_ms\n")
+         cpu_csv = _csv_line(cpu_fields())
+ 
++    track_f = None
++    publisher_f = None
+     start = time.monotonic()
+     last_report = start
+     last_tick = start
+@@ -972,12 +1142,16 @@
+         return ps.fps
+ 
+     try:
++        if args.track_report:
++            track_f = open(args.track_report, 'x')
++        if args.publisher_report:
++            publisher_f = open(args.publisher_report, 'x')
+         while True:
+             now = time.monotonic()
+             t = now - start
+ 
+             # --- publisher timeline ---
+-            for prt in pubs.values():
++            for prt in publisher_runtimes:
+                 ps = prt.spec
+                 if (prt.proc is None and not prt.ended
+                         and t >= ps.start_delay):
+@@ -993,11 +1167,21 @@
+                                initial_rate_ops=_pub_rate_ops(ps),
+                                pub_ns=args.pub_ns,
+                                pub_both=not args.pub_ns)
++                    if args.publisher_mode == 'namespace':
++                        cfg['namespace_tracks'] = [dict(track=item.track,
++                            object_size=item.object_size, group_size=item.group_size,
++                            streams=item.streams, fps=item.fps, delivery=item.delivery)
++                            for item in prt.namespace_specs]
+                     prt.proc = MP_CTX.Process(
+-                        target=pub_worker_entry,
++                        target=(namespace_pub_worker_entry if args.publisher_mode == 'namespace'
++                                else pub_worker_entry),
+                         args=(cfg, prt.stop_ev, prt.rate_q, prt.events_q),
+                         daemon=True)
+                     prt.proc.start()
++                    if args.publisher_mode == 'namespace':
++                        for item in prt.namespace_specs:
++                            member=pubs[item.key]
++                            member.proc,member.stop_ev=prt.proc,prt.stop_ev
+                     print(f"  T+{t:>5.0f}s  pub UP    {ps.key} "
+                           f"({fmt_bps(ps.bps)})")
+                 if prt.proc is not None and not prt.ended:
+@@ -1007,6 +1191,11 @@
+                         except Exception:
+                             break
+                         kind = msg.get("kind")
++                        if kind == 'namespace_pub_stats':
++                            apply_namespace_publisher_event(prt, msg, pubs)
++                            if publisher_f:
++                                publisher_f.write(json.dumps(dict(elapsed_s=t, **msg))+'\n')
++                                publisher_f.flush()
+                         # pub_stats only flows after a successful
+                         # publish, so it confirms too — a single missed
+                         # pub_health can't flag a healthy publisher.
+@@ -1017,6 +1206,8 @@
+                     if t >= ps.start_delay + ps.duration:
+                         prt.stop_ev.set()
+                         prt.ended = True
++                        if args.publisher_mode == 'namespace':
++                            for item in prt.namespace_specs:pubs[item.key].ended=True
+                         print(f"  T+{t:>5.0f}s  pub DOWN  {ps.key}")
+ 
+             # --- subscriber population ---
+@@ -1076,6 +1267,10 @@
+                                     f"{row[3]:.1f},,,,{cpu_csv},"
+                                     f"{row[4]:.1f}\n")
+                     csv_f.flush()
++                if track_f:
++                    for row in track_report_rows(groups, t, now):
++                        track_f.write(json.dumps(row, allow_nan=False) + '\n')
++                    track_f.flush()
+ 
+             # --- end conditions ---
+             if _no_data_forever(groups, horizon, t):
+@@ -1103,7 +1298,7 @@
+     finally:
+         signal.signal(signal.SIGINT, signal.SIG_DFL)
+         print("  Shutting down...")
+-        for prt in pubs.values():
++        for prt in publisher_runtimes:
+             if prt.proc is not None and not prt.ended:
+                 prt.stop_ev.set()
+         for grt in groups.values():
+@@ -1114,7 +1309,7 @@
+                     pass
+                 s.stop_ev.set()
+         deadline = time.monotonic() + 8.0
+-        procs = [prt.proc for prt in pubs.values() if prt.proc] + \
++        procs = [prt.proc for prt in publisher_runtimes if prt.proc] + \
+                 [s.proc for g in groups.values() for s in g.shards]
+         for proc in procs:
+             proc.join(timeout=max(0.1, deadline - time.monotonic()))
+@@ -1129,6 +1324,10 @@
+             q.cancel_join_thread()
+         if csv_f:
+             csv_f.close()
++        if track_f:
++            track_f.close()
++        if publisher_f:
++            publisher_f.close()
+ 
+     # --- summary + verdict ---
+     lines, failed = _verdict(groups, pubs)
+@@ -1198,6 +1397,11 @@
+             f"rx={total_rx / 1e6:.0f}MB{note}")
+         lines.extend(track_lines)
+     for prt in pubs.values():
++        if prt.queued_objects is not None:
++            lines.append(f"  Publisher track {prt.spec.key}: queued_objects={prt.queued_objects} queued_bytes={prt.queued_bytes}; delivery not inferred")
++        if prt.namespace_failure:
++            lines.append(f"  {prt.spec.key} << NAMESPACE PUBLISHER FAILED: {prt.namespace_failure}")
++            failed = True
+         if not prt.published:
+             lines.append(f"  {prt.spec.key:<28} << PUBLISHER NEVER CONFIRMED")
+             failed = True

@@ -1,0 +1,17 @@
+{
+  "original_sha256": "1485e911d075f0d4202d44d9dd1d68461f26cbd6de4595ac98ec1e3109cf3307",
+  "candidate_sha256": "2d420026b91914c61cf6237db8cbcf580f8355e7ac9122ab72ca89d2558cdd10",
+  "source_revision": "120edd92a922ecedb38d17dcf08bfb47c0a65ab7",
+  "scope": "Opt-in namespace publisher ownership plus per-track publisher and receiver evidence; default track publisher behavior preserved.",
+  "validation": "45 canonical offline integration tests; exact hash-guarded overlay reconstruction. Prepared candidate previously passed local stream and mixed 4-Mbps smokes with two viewers, three tracks, and one publisher source port; no new cloud test.",
+  "apply_requirement": "Refuse source SHA mismatch. Rebase explicitly against any other deployed source; do not blind copy or install into active workload.",
+  "patch_sha256": "f09bfe3646405ede941ebc85c8cfa0db70a5a8a58e4587af36964a5dcd24e988",
+  "publisher_mode": "namespace",
+  "grouped_publisher_validated": true,
+  "required_capabilities": [
+    "multi-track-subscriber-groups",
+    "one-publisher-session-per-namespace",
+    "per-track-receiver-evidence",
+    "per-track-publisher-queued-evidence"
+  ]
+}
