@@ -149,6 +149,38 @@ def quic_sender(run, lost=(), resend_after_ms=150, stream=4):
     qlog(run.dir / 'qlog-aiomoqt-pub' / 'c1.client.qlog.gz', ev)
 
 
+def quic_sender_04(run, lost=(), resend_after_ms=150, stream=4):
+    """quic_sender's run in picoquic's qlog 0.4 shape: ISO epoch reference, float ms times, named events."""
+    import datetime
+    ref = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc) + datetime.timedelta(microseconds=T0 // 1000)
+    ms = lambda t_ns: (t_ns - T0) / MS  # noqa: E731
+    ev = [dict(time=0.0, name='quic:tuple_assigned', data=dict(tuple_id='a', tuple_remote=dict(address_v4=dict(ip=DST, port=1))))]
+    pn = 0
+    for i in range(N):
+        t = t_in(i) + MS
+        ev.append(dict(time=ms(t), name='quic:packet_sent', data=dict(
+            header=dict(packet_type='1RTT', packet_number=pn), raw=dict(length=UNIT_BYTES),
+            frames=[dict(frame_type='stream', stream_id=stream, offset=i * UNIT_BYTES, raw=dict(length=UNIT_BYTES))])))
+        if i in lost:
+            ev.append(dict(time=ms(t) + 40.0, name='quic:packet_lost', data=dict(header=dict(packet_number=pn))))
+            ev.append(dict(time=ms(t + resend_after_ms * MS), name='quic:packet_sent', data=dict(
+                header=dict(packet_type='1RTT', packet_number=10_000 + pn), raw=dict(length=UNIT_BYTES),
+                frames=[dict(frame_type='stream', stream_id=stream, offset=i * UNIT_BYTES, raw=dict(length=UNIT_BYTES))])))
+        if i % 10 == 0:
+            ev.append(dict(time=ms(t), name='quic:recovery_metrics_updated', data=dict(
+                congestion_window=100_000, bytes_in_flight=5_000, pacing_rate=10_000_000, smoothed_rtt=20.0)))
+        pn += 1
+    ev.sort(key=lambda e: e['time'])
+    text = json.dumps(dict(file_schema='urn:ietf:params:qlog:file:contained', traces=[dict(
+        common_fields=dict(time_format='relative_to_epoch', reference_time=dict(
+            clock_type='system', epoch=ref.strftime('%Y-%m-%dT%H:%M:%S.%fZ'))),
+        vantage_point=dict(name='x', type='client'), events=ev)]))
+    path = run.dir / 'qlog-aiomoqt-pub' / 'c1.client.qlog.gz'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(path, 'wt') as f:
+        f.write(text)
+
+
 def explained(run):
     explain.main([str(run.dir)])
     return json.loads((run.dir / 'explain.json').read_text())
@@ -313,6 +345,21 @@ class Causes(Base):
         self.assertEqual(ev['qlog']['cwnd_min'], 100_000)
         self.assertEqual(ev['qlog']['pacing_mbit_min'], 10.0)   # picoquic logs pacing_rate in bits/s
         self.assertEqual(ev['egress_from'], 'qlog bytes sent')
+        self.assertIn('qlog (WAN sender)', e['inputs']['present'])
+
+    def test_qlog_04_format_reads_like_the_old_one(self):
+        r = Run(self.root, '001-moqt', lane='moqt-aiomoqt-msfts')
+        r.late(300, 306, delay_ms=200)
+        r.write()
+        r.arrival_log()
+        quic_sender_04(r, lost={300})
+        e = explained(r)
+        ev = self.one(r, 100, 'head-of-line')['evidence']
+        self.assertEqual(ev['losses_from'], 'qlog')
+        self.assertEqual(ev['repair_ms_p50'], 150.0)
+        self.assertEqual(ev['qlog']['cwnd_min'], 100_000)
+        self.assertEqual(ev['qlog']['pacing_mbit_min'], 10.0)
+        self.assertEqual(ev['qlog']['srtt_ms_max'], 20.0)
         self.assertIn('qlog (WAN sender)', e['inputs']['present'])
 
     def test_repair_when_the_late_units_lost_their_own_data(self):

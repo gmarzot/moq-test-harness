@@ -90,12 +90,27 @@ QLOG_UNITS = re.compile(r'"time_units"\s*:\s*"(\w+)"')
 QLOG_TYPE = re.compile(r'"vantage_point"\s*:\s*\{[^}]*"type"\s*:\s*"(\w+)"')
 QLOG_PEER = {'client': re.compile(r'"datagram_sent",\s*\{[^}]*"addr_to"\s*:\s*\{\s*"ip_v4"\s*:\s*"([\d.]+)"'),
              'server': re.compile(r'"datagram_received",\s*\{[^}]*?"addr_from"\s*:\s*\{\s*"ip_v4"\s*:\s*"([\d.]+)"')}
+# qlog 0.4: reference_time holds an ISO epoch, times are float ms, events are {time, name, data},
+# the peer is in tuple_assigned.
+QLOG_EPOCH = re.compile(r'"reference_time"\s*:\s*\{[^}]*"epoch"\s*:\s*"([^"]+)"')
+QLOG_TUPLE_PEER = re.compile(r'"tuple_remote"\s*:\s*\{\s*"address_v4"\s*:\s*\{\s*"ip"\s*:\s*"([\d.]+)"')
+QLOG_METRICS = {'cwnd': 'cwnd', 'congestion_window': 'cwnd', 'bytes_in_flight': 'bytes_in_flight',
+                'pacing_rate': 'pacing_rate', 'smoothed_rtt': 'smoothed_rtt'}
 
 
 def qlog_head(text):
     """(reference time ns, vantage type, peer ip, ns per time unit) of a picoquic qlog."""
-    ref, units, vt = QLOG_REF.search(text), QLOG_UNITS.search(text[:4096]), QLOG_TYPE.search(text[:4096])
-    if not ref or not vt:
+    vt = QLOG_TYPE.search(text[:4096])
+    if not vt:
+        return None
+    ep = QLOG_EPOCH.search(text[:4096])
+    if ep:
+        d = datetime.datetime.fromisoformat(ep[1].replace('Z', '+00:00'))
+        ref = (d - datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)) // datetime.timedelta(microseconds=1) * 1000
+        m = QLOG_TUPLE_PEER.search(text, 0, 1 << 20)
+        return ref, vt[1], m[1] if m else None, MS
+    ref, units = QLOG_REF.search(text), QLOG_UNITS.search(text[:4096])
+    if not ref:
         return None
     scale = 1000 if not units or units[1] == 'us' else MS
     peer = QLOG_PEER.get(vt[1])
@@ -122,6 +137,9 @@ def qlog_events(text):
             return
         if isinstance(ev, list) and len(ev) >= 4:
             yield ev
+        elif isinstance(ev, dict) and 'name' in ev and 'time' in ev:
+            cat, _, name = ev['name'].partition(':')
+            yield [ev['time'], cat, name, ev.get('data') or {}]
 
 
 class Conn:
@@ -136,19 +154,24 @@ class Conn:
         self.cc_changes = []
         self.initial_t = None
         last = dict(cwnd=None, bytes_in_flight=None, pacing_rate=None, smoothed_rtt=None)
+        rtt_us = 1000 if scale == MS else 1     # smoothed_rtt is in the trace's time unit
         for rel, _, name, data in qlog_events(text):
-            t = self.ref + int(rel) * scale
+            t = self.ref + int(float(rel) * scale)
             if name == 'packet_sent':
-                frames = [(f['id'], f.get('offset', 0), f.get('length', 0)) for f in data.get('frames') or ()
-                          if f.get('frame_type') == 'stream']
+                frames = [(f.get('id', f.get('stream_id')), f.get('offset', 0),
+                           f.get('length', (f.get('raw') or {}).get('length', 0)))
+                          for f in data.get('frames') or () if f.get('frame_type') == 'stream']
                 h = data.get('header') or {}
-                self.sent.append((t, h.get('packet_number'), h.get('packet_size', 0), frames))
-                if self.initial_t is None and data.get('packet_type') == 'initial':
+                size = h.get('packet_size') or (data.get('raw') or {}).get('length', 0)
+                self.sent.append((t, h.get('packet_number'), size, frames))
+                if self.initial_t is None and 'initial' in (data.get('packet_type'), h.get('packet_type')):
                     self.initial_t = t
             elif name == 'packet_lost':
-                self.lost.append((t, data.get('packet_number')))
-            elif name == 'metrics_updated':
-                last.update({k: v for k, v in data.items() if k in last})
+                self.lost.append((t, data.get('packet_number', (data.get('header') or {}).get('packet_number'))))
+            elif name in ('metrics_updated', 'recovery_metrics_updated'):
+                last.update({QLOG_METRICS[k]: v for k, v in data.items() if k in QLOG_METRICS})
+                if 'smoothed_rtt' in data:
+                    last['smoothed_rtt'] = data['smoothed_rtt'] * rtt_us
                 self.metrics.append((t, last['cwnd'], last['bytes_in_flight'], last['pacing_rate'], last['smoothed_rtt']))
             elif name == 'congestion_state_updated':
                 self.cc_changes.append(t)
