@@ -223,7 +223,8 @@ class Playout(unittest.TestCase):
         self.assertGreaterEqual(got, total - (playout.CHUNK - 1))
 
 
-def write_run(d, delays, lost=(), gap_at=None, lane='srt', taps=('out',), step=None, wall_clock=False):
+def write_run(d, delays, lost=(), gap_at=None, lane='srt', taps=('out',), step=None, wall_clock=False,
+              budgets=(100, 300)):
     """A run folder with source and output taps fed synthetic datagrams: one PCR per frame at 25 fps,
     output delayed per frame, some frames lost, an optional output gap and a backward clock step."""
     data, meta = stream(len(delays))
@@ -256,7 +257,7 @@ def write_run(d, delays, lost=(), gap_at=None, lane='srt', taps=('out',), step=N
         (run / 'clock-dst.csv').write_text(f't_ns,kind,ms\n{step[0]},step,{step[1] / 1e6}\n')
     meta = dict(label='001-x', lane=lane, variant={}, repeat=0, placement='last-mile', profile_id='transcontinental', rtt_ms=80,
                 source=dict(tier='mpeg2-20m'), seconds=len(delays) * 0.04 - 0.5, join_s=0.2, break_ms=200,
-                budgets_ms=[100, 300], playout_ms=[300, 200], taps=list(taps), topology=dict(links=[]),
+                budgets_ms=list(budgets), playout_ms=[300, 200], taps=list(taps), topology=dict(links=[]),
                 emulator_final={}, wall_clock=wall_clock)
     (run / 'meta.json').write_text(json.dumps(meta))
     return run
@@ -299,10 +300,18 @@ class Analysis(unittest.TestCase):
                  outputs=dict(raw=dict(out, late_or_lost_pct={'320': 2.9}), po300=dict(out, late_or_lost_pct={'320': 0.0})))
         text = report.line(s)
         self.assertIn('po300: delay p50/p99/max 400/450/500 ms', text)
-        self.assertIn("late|lost@D (raw) {'320': 2.9}", text)
+        self.assertIn("late|lost@D (raw) 320: 2.9%", text)
         s['outputs'] = dict(out=dict(out, late_or_lost_pct={'320': 0.1}))
         self.assertIn("out: delay", report.line(s))
-        self.assertIn("late|lost@D {'320': 0.1}", report.line(s))
+        self.assertIn("late|lost@D 320: 0.1%", report.line(s))
+        s['outputs'] = dict(raw=dict(out, pcrs=1000, late_or_lost_pct={'320': 2.9}, late_or_lost_n={'320': 29},
+                                     anchor_offset_ms=12.5, late_or_lost_abs={'320': dict(pct=4.0, late=40, total=1000)}),
+                            po300=dict(out, pcrs=1000, pcr_missing=0))
+        s['short_run'] = True
+        text = report.line(s)
+        self.assertIn('PCR lost 0.0% (0/1000)', text)
+        self.assertIn('late|lost@D (raw) 320: 2.9% (29/1000), anchor +12.5 ms over owd, owd+D 320: 4.0% (40/1000)', text)
+        self.assertTrue(text.endswith('OK  SHORT'))
 
     def test_wire_bytes_against_the_source_over_the_scored_seconds(self):
         with tempfile.TemporaryDirectory() as d:
@@ -342,6 +351,57 @@ class Analysis(unittest.TestCase):
         self.assertEqual(s['clock']['dst']['largest_step_ms'], -60.0)
         with tempfile.TemporaryDirectory() as d:
             self.assertFalse(report.analyze(write_run(d, [100.0] * 50, step=(1_000_000_500_000, -60_000_000)))['clock_disturbed'])
+
+    def test_absolute_deadline_sees_the_backlog_the_live_edge_hides(self):
+        with tempfile.TemporaryDirectory() as d:
+            s = report.analyze(write_run(d, [500.0] * 200, lane='moqt-aiomoqt-msfts', taps=('raw', 'po300')))
+        raw = s['outputs']['raw']
+        n = raw['pcrs']
+        self.assertEqual(raw['owd_ms'], 40.0)
+        self.assertAlmostEqual(raw['anchor_offset_ms'], 460.0, delta=1)
+        self.assertEqual(raw['late_or_lost_pct'], {'100': 0.0, '300': 0.0})
+        self.assertEqual(raw['late_or_lost_n'], {'100': 0, '300': 0})
+        self.assertEqual(raw['late_or_lost_abs']['300'], dict(pct=100.0, late=n, total=n))
+        self.assertNotIn('late_or_lost_abs', s['outputs']['po300'])
+        self.assertIn('anchor_offset_ms', s['outputs']['po300'])
+
+    def test_lossless_pictures_need_their_whole_gop_on_time(self):
+        """Keyframes every 25 pictures; frame 80's datagram is lost; from frame 150 on, 300 ms more delay."""
+        with tempfile.TemporaryDirectory() as d:
+            s = report.analyze(write_run(d, [100.0] * 200, lost={80}, gap_at=150, lane='moqt-aiomoqt-msfts',
+                                         taps=('raw', 'po300'), budgets=[100, 400]))
+        raw = s['outputs']['raw']['pictures']
+        self.assertEqual(raw['rule'], 'owd+D')
+        at400, at100 = raw['400'], raw['100']
+        lost_gop = at400['damaged']
+        self.assertTrue(19 <= lost_gop <= 22, at400)
+        self.assertEqual(at400['damaged_gops'], 1)
+        self.assertAlmostEqual(at400['damaged_gop_s'], 1.0)
+        self.assertAlmostEqual(at400['longest_damaged_s'], lost_gop * 0.04)
+        self.assertEqual(at400['lossless'] + lost_gop, at400['total'])
+        # Frame 149 may end in the delayed datagram 150.
+        late = at100['damaged'] - lost_gop
+        frames = {first: [k for k in range(first, 200) if 0.2 <= k * 0.04 < 0.2 + 7.5] for first in (149, 150)}
+        first = next(f for f, ks in frames.items() if len(ks) == late)
+        self.assertEqual(at100['longest_damaged_s'], round(late * 0.04, 3))
+        self.assertEqual(at100['damaged_gops'], 1 + len({k // 25 for k in frames[first]}))
+        po = s['outputs']['po300']['pictures']
+        self.assertEqual(po['rule'], 'arrived whole')
+        self.assertEqual(po['playout']['damaged'], lost_gop)
+        self.assertIn('lossless 100: ', report.line(s))
+
+    def test_short_run_is_flagged(self):
+        with tempfile.TemporaryDirectory() as d:
+            run = write_run(d, [100.0] * 200)
+            self.assertFalse(report.analyze(run)['short_run'])
+            m = json.loads((run / 'meta.json').read_text())
+            m['seconds'] = 20
+            (run / 'meta.json').write_text(json.dumps(m))
+            s = report.analyze(run)
+        self.assertTrue(s['short_run'])
+        self.assertEqual(s['units']['expected'], 500)
+        self.assertLess(s['units']['observed'], 200)
+        self.assertIn('SHORT', report.line(s))
 
     def test_offline_playout_breaks(self):
         units = [(i * 20_000_000, i * 20_000_000 + 100_000_000) for i in range(100)]

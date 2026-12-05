@@ -26,8 +26,10 @@ docker pull ghcr.io/openmoq/moqx:v0.3.7-amd64
 
 Results land in `results/contrib/<deployment>-<stamp>/<NNN>-<lane>-<profile>-<variant>-r<repeat>/`,
 with `suite.json` and `host.json` beside them. `results/` is ignored by git. Each run prints one
-line: delay, PCR loss and breaks at its first output (for a MoQT lane, the first playout buffer), and
-late or lost at each D from raw arrivals when the lane has them.
+line: delay, PCR loss and breaks at its first output (for a MoQT lane, the first playout buffer), late
+or lost at each D from raw arrivals when the lane has them, the anchor's offset over the one-way delay,
+the absolute score (for SRT, from the captures) and lossless pictures, each with its counts. A short run
+is flagged `SHORT` and warned about.
 
 ## Topology
 
@@ -76,7 +78,10 @@ root 1:  netem limit 100000 delay D [slot MIN MAX] rate 1gbit [loss gemodel p r 
 - **Jitter** uses `slot`. `rate 1gbit` keeps the delay line FIFO, so jitter does not reorder;
   reordering is a separate, small stage.
 - **Events** change the tree in place (`tc qdisc change`, restating every netem parameter). Outages
-  add the direction's ingress interface to an nft set that one counted drop rule matches.
+  add the direction's ingress interface to an nft set that one counted drop rule matches. Outages run
+  on their own timeline thread, so qdisc changes planned at the same moment do not delay their end;
+  an outage of up to 1 s runs as one command that adds the block, sleeps and removes it, so it lasts
+  its planned length plus one nft call.
 - **Bottleneck buffer.** `cap_latency_ms` sizes the tbf FIFO as queueing delay at the cap rate (60 ms
   by default). The bloat profiles deepen it to bloated sizes; with `cap_aqm = "fq_codel"` FQ-CoDel at its
   defaults manages that queue instead.
@@ -272,7 +277,12 @@ The input tap sits on the source group in `src`; output taps sit on the output g
 | PCR lost, programme lost | PCRs of the window never output; × the PCR interval |
 | residual TS loss | 1 − output/input non-null packets between the first and last PCR both taps saw |
 | output breaks | gaps ≥ `break_ms` (200) at an output, on each playout buffer and offline from raw arrivals; and the longest stretch without one (the soak headline) |
-| late or lost at D | units missing, or with delay above the live-edge delay + D |
+| late or lost at D | units missing, or with delay above the live-edge delay + D (`late_or_lost_pct`, counts in `late_or_lost_n`) |
+| anchor offset | the live-edge delay minus the one-way delay floor (`anchor_offset_ms`, every tap): a standing backlog the anchor-relative score does not see |
+| late or lost at owd + D | on arrival taps (`raw`, the LOC frame log): units missing, or with delay above the one-way delay + D (`late_or_lost_abs`: pct, late, total) |
+| SRT from the captures | `srt_pcap`, see below |
+| lossless pictures | per output with frames (`pictures`): pictures lossless, damaged GOPs, their media seconds, and the longest damaged run, see below |
+| short run | `short_run`: the window holds under 90 % of the input units its seconds imply at the source's PCR interval (`units`: observed, expected) |
 | wire bytes, goodput | bytes each way on the WAN over the scored seconds (nft, before any qdisc) against the source's; on-time source bytes per forward wire byte at each D (`wire` in `summary.json`; the run line prints both ratios) |
 | applied impairment | netem, cap, AQM and outage drops per direction, and cross-traffic packets; the events as applied, with host times |
 | queue fill | the bottleneck's largest backlog as queueing delay against the depth it was given, from the 100 ms qdisc samples (`capture = "headers"`) |
@@ -284,6 +294,31 @@ The input tap sits on the source group in `src`; output taps sit on the output g
 | clock | 1 ms timer probe in `src` and `dst`: pauses, and wall-clock steps |
 
 - **Window.** The measurement window opens `join_s` after the first source datagram, for `seconds`.
+- **Two scores.** The anchor-relative score measures each unit against the least-delayed unit 3 to 5 s
+  into the run, as a playout locked at the live edge would; a sender that carries a standing backlog
+  moves that edge, and the score hides the backlog. The absolute score measures against the one-way
+  delay floor, the profile's RTT / 2 (plus half the measured base RTT on VMs), so `anchor_offset_ms`
+  and the gap between the two scores show the backlog. Every percentage carries its late units and
+  total.
+- **SRT from the captures.** SRT's output tap sits after TSBPD (latency D), so its delay already holds
+  D and an absolute deadline on it marks almost every unit late. With `capture` on, `srt_pcap` scores
+  SRT from the WAN captures: a data packet is on time at D when its first copy of any kind reaches the
+  dst capture within owd + D of its first send in the src capture (`packets`). A PCR unit is timed from
+  the input tap, moved onto the capture clock by the PCRs at the front of SRT payloads, so queueing in
+  the sender counts as it does for MoQT (`pcr_units`, comparable with MoQT's `raw` score). A unit's
+  packet comes from interpolating sequence numbers on the PCR between those PCRs: SRT numbers packets
+  in input order and the multiplex is constant-rate, so this lands within a few packets. Packet-filter
+  (FEC) packets (message number 0, R clear) are left out; a unit that no copy delivered but SRT's
+  output has was rebuilt by FEC and is on time (`rebuilt_units`), while `packets` counts rebuilds lost.
+- **Lossless pictures.** A picture is whole when the output has it (matched on PTS) with the source's
+  size, and hash when both taps hash, without a continuity break; on an arrival tap its last byte must
+  also arrive within owd + D of the source's last byte, per D. On a playout output, SRT's included, the
+  output's own buffer sets the deadline, so arriving whole is enough (key `playout`). A picture is
+  lossless when it and every picture back to the most recent keyframe are whole: one lost TS packet
+  damages the rest of its GOP. The MPEG-2 sources have no B pictures, so this is what an exact decode
+  shows. Each entry reports `lossless_pct` with `lossless` and `total`, `damaged_gops` of `gops`,
+  `damaged_gop_s` (media seconds of damaged GOPs) and `longest_damaged_s` (the longest run of
+  non-lossless pictures). The LOC lane has no picture score.
 - **Clock steps.** Taps, the playout and the calibration probe run on CLOCK_MONOTONIC (on VMs the
   taps stamp CLOCK_REALTIME; see VM deployments). The LOC
   lane matches against `sub_media`'s wall-clock frame log, so its source tap stamps wall-clock time
@@ -307,8 +342,8 @@ at 20 Mb/s a 5-minute `headers` run keeps a few tens of MB per interface and per
 adds about 750 MB per interface.
 
 **Explaining a run.** `moqbench contrib explain <results or run folder> ...` finds, at each D, the
-units late or lost exactly as the score counts them, groups consecutive ones into stretches, and
-gives each stretch the first cause that fits, with the numbers that decided it:
+units late or lost exactly as the anchor-relative score counts them, groups consecutive ones into
+stretches, and gives each stretch the first cause that fits, with the numbers that decided it:
 
 | cause | means | needs |
 |---|---|---|
@@ -326,9 +361,9 @@ gives each stretch the first cause that fits, with the numbers that decided it:
   taps stamp CLOCK_REALTIME (`wall_clock` in `meta.json`) only qlog is moved, by the first Initial.
 - **Output.** Each run gets `explain.json`: stretches with start, end, units, D, cause and
   evidence, and totals by cause per D, checked against `summary.json`. Each results folder gets
-  `explain.md`: per profile, late-or-lost % by arm and D with the share by cause, and, at each D
-  where the SRT run at latency D has fewer late units than a MoQT arm, the difference and the
-  causes behind it.
+  `explain.md`: per profile, late-or-lost % (late units / units) by arm and D with the share by
+  cause, and, at each D where the SRT run at latency D has fewer late units than a MoQT arm, the
+  difference and the causes behind it.
 
 ## Calibration
 
@@ -421,7 +456,7 @@ way and reports offloads, chrony and what the deployment has left on each node, 
 - Budgets and SRT buffers follow the profile's RTT, not the real path's: add the measured RTT by
   hand when it is not small.
 - The `dst0.pcap` capture is taken on dst's ifb, after the forward tree but before the outage drop,
-  so packets an outage drops still appear in it.
+  so packets an outage drops still appear in it, and SRT's capture score counts them as arrived.
 - The VM interface keeps its MTU; cloud networks often run jumbo frames, which TCP cross traffic
   uses.
 - `render-vm` prints the commands `up` runs on each node.

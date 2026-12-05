@@ -1,4 +1,5 @@
 """Contribution mode: profiles, configuration, topology, lanes and the emulator, without Docker."""
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -569,6 +570,24 @@ class FakeWan:
         return 0, ''
 
 
+class ShellWan:
+    """A wan namespace stand-in that runs each command in sh, with nft and tc as 5 ms stubs and each call
+    taking `overhead` more seconds, split around it, as a container exec does."""
+
+    def __init__(self, overhead=0.0):
+        self.overhead = overhead
+
+    def __call__(self, cmd):
+        import subprocess
+        import time
+        time.sleep(self.overhead / 2)
+        stubs = ('nft() { cat >/dev/null 2>&1 </dev/null; sleep 0.005; [ "$1" = -j ] && echo \'{"nftables": []}\'; true; }; '
+                 'tc() { sleep 0.005; }; ')
+        r = subprocess.run(['sh', '-c', stubs + cmd], capture_output=True, text=True)
+        time.sleep(self.overhead / 2)
+        return r.returncode, r.stdout
+
+
 class Delivered(unittest.TestCase):
     def test_loss_periods_and_distances(self):
         got = set(range(20)) - {3, 4, 5, 10, 17}
@@ -647,6 +666,33 @@ class Emulator(unittest.TestCase):
         self.assertEqual(seen, [dict(name='c#1', port=5201)])
         self.assertEqual([r['action'] for r in done], ['cross_on', 'rate'])
         self.assertIn('tbf rate 25797872bit', wan.cmds[-1])
+
+
+    def test_an_outage_lasts_its_plan_when_qdisc_changes_share_its_time(self):
+        """starlink-business at 27 s: a 60 ms outage, a rate change and a delay change planned together."""
+        import time
+        wan = ShellWan()
+        e = emu.Emulator(topology.Paths('10.79.0.0/16'), wan, 20e6)
+        p = profiles.load('starlink-business')
+        e.build(p)
+        wan.overhead = 0.08
+        acts = [a for a in p.timeline(28) if a[0] < 28]
+        self.assertEqual([a for t, a, _ in acts if t >= 27], ['outage_on', 'rate', 'delay', 'outage_off'])
+        wall, mono = time.time(), time.monotonic()
+        start = mono - 26.7
+        with tempfile.TemporaryDirectory() as d:
+            done = e.run_timeline(acts, start, f'{d}/faults.jsonl')
+            logged = [json.loads(ln) for ln in Path(f'{d}/faults.jsonl').read_text().splitlines()]
+        self.assertEqual(len(logged), len(acts))
+        by = {(r['action'], r['name']): r for r in done}
+        for name in ('reconfiguration#1', 'reconfiguration#2'):
+            on, off = by[('outage_on', name)], by[('outage_off', name)]
+            self.assertLessEqual(off['t1'] - on['t1'], 0.060 + 0.040, name)
+            self.assertGreaterEqual(off['t1'] - on['t1'], 0.060, name)
+            self.assertEqual((on['at_s'], off['at_s']), (on['at_s'], round(on['at_s'] + 0.06, 6)))
+        planned = wall + (start + 27 - mono)
+        for action, name in (('rate', 'capacity-2#1'), ('delay', 'delay-2#1')):
+            self.assertLess(abs(by[(action, name)]['t1'] - planned), 0.25, action)
 
 
 class RemoteWork(unittest.TestCase):
