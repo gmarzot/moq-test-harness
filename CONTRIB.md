@@ -245,6 +245,10 @@ exits. Each exit is logged and counted as a reconnection.
   publishers also run once per `msfts_packets`, TS packets per object (default 7; label `pkts<n>`
   for any other) and once per `msfts_subgroup_ms`: 0 (default, one subgroup per group) or N for
   `pub_media --msfts-subgroup-ms N`, a new subgroup every N ms within the group (label `slice<N>`).
+  The MSFTS lane also runs once per `pub_cc_options`: `none`, or a `pub_media --cc-options` string
+  with `{D}` filled with each budget (e.g. `L{D}O{D}` for the floor controllers; label `cco<opts>`),
+  and once per `sub_deadline`: `none`, or `budget` for `sub_media --delivery-timeout D`, which also
+  caps the subscriber's reorder hold where supported (label `sdl<ms>`).
   Each run is scored at every D from the raw arrival times.
 - **Filters.** `--variant D=4xRTT`, `--variant relay_cc=bbr2`, `--lane` and `--profile` narrow a
   suite.

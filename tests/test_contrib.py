@@ -473,6 +473,35 @@ class Lanes(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(config.ConfigError):
                 make_test(msfts_subgroup_ms=bad)
 
+    def test_cc_options_and_sub_deadline_arms(self):
+        t = make_test(lanes=['moqt-aiomoqt-msfts'], relay='none', placement='first-mile', rtt_multiples=[4],
+                      budgets_ms=[], pub_cc=['bbr1-floor'], pub_deadline=['budget'],
+                      pub_cc_options=['none', 'L{D}O{D}'], sub_deadline=['budget'])
+        msfts = lanes.LANES['moqt-aiomoqt-msfts']
+        vs = msfts.variants(t, profiles.load('transcontinental'))
+        base = dict(relay='none', pub_cc='bbr1-floor', timing='none', deadline=320)
+        self.assertEqual(vs, [dict(base, sdl=320), dict(base, cco='L320O320', sdl=320)])
+        self.assertEqual(msfts.label(vs[1]),
+                         'relaynone-pub_ccbbr1-floor-timingnone-deadline320-ccoL320O320-sdl320')
+        feats = dict(ts_udp=True, msfts=True, ts_out=True, delivery_timeout=True, cc_options=True,
+                     sub_delivery_timeout=True)
+        c = ctx(vs[1], placement='first-mile', features=feats)
+        c.relay = 'none'
+        procs = {p.name: p for p in msfts.procs(c)}
+        self.assertIn('--cc-algo bbr1-floor --cc-options L320O320 ', procs['aiomoqt-pub'].cmd)
+        self.assertIn(' --delivery-timeout 320 ', procs['aiomoqt-sub'].cmd)
+        c0 = ctx(vs[0], placement='first-mile', features=feats)
+        c0.relay = 'none'
+        self.assertNotIn('--cc-options', {p.name: p for p in msfts.procs(c0)}['aiomoqt-pub'].cmd)
+        self.assertIn('--cc-options', msfts.pending(dict(feats, cc_options=False), vs[1]))
+        self.assertIn('sub_media --delivery-timeout', msfts.pending(dict(feats, sub_delivery_timeout=False), vs[1]))
+        t = make_test(lanes=['moqt-aiomoqt-msfts'], pub_cc_options=['K1.3'])
+        self.assertEqual({v.get('cco') for v in msfts.variants(t, profiles.load('transcontinental'))}, {'K1.3'})
+        for bad in (dict(pub_cc_options=[]), dict(pub_cc_options=['L 3']), dict(sub_deadline=['half']),
+                    dict(sub_deadline=[])):
+            with self.subTest(bad=bad), self.assertRaises(config.ConfigError):
+                make_test(**bad)
+
     def test_direct_lane_needs_first_mile_and_a_direct_lane(self):
         for over in (dict(placement='last-mile'), dict(placement='first-mile', relay_cc=['bbr']),
                      dict(placement='first-mile', lanes=['moqt-aiomoqt-msfts', 'moqt-moq2ts']),
