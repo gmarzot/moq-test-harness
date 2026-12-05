@@ -23,6 +23,38 @@ These are synthetic track payloads. The catalog is not MSF JSON; subscribers
 use fixed track names, not catalog discovery. The video shape is constant-sized,
 not the I/B/P burst model selected by `moq-adaptive-bench --video`.
 
+## Find a capacity candidate, then confirm it
+
+Use an adaptive subscriber ramp to find a useful operating point. Fixed cases
+are reference checks or short confirmations of a level selected by that ramp;
+their requested population is not an estimate of maximum capacity. Choose a
+fixed reference count from the complete per-viewer payload budget, including
+audio and catalog, and divide the global count across the load clients.
+
+For example, a 2.4 Gbps payload reference with two clients gives 1,124 viewers
+at 2 Mbps video, 580 at 4 Mbps, or 236 at 10 Mbps after rounding to equal client
+populations. Each viewer still opens three track subscriptions on one session.
+These counts come from the workload budget, not measured relay limits.
+
+Keep the adaptive search short, with explicit latency and delivery thresholds,
+small payload steps, and separate host-bandwidth and load-generator guards.
+Record why it ended: latency or delivery failure, requested population cap,
+bandwidth guard, or time budget. Reaching a cap is not proof of a relay maximum.
+Ensure the adaptive receiver consumes the same publisher and all required side
+tracks; the built-in video presets described below have different byte shapes.
+
+Across independent client controllers, add counts observed at the same time.
+Do not add historical peaks or independently confirmed levels from different
+intervals. A brief healthy plateau that is later rejected by a controller must
+not remain the recommended capacity. Report recovery and an unfinished final
+confirmation explicitly.
+
+Confirm the selected level with the per-track delivery and latency assessment
+below. Native adaptive aggregate health alone does not establish every track's
+delivery floor or p99. Also retain the generator configuration: load-sim and
+adaptive bench organize native workers differently, so a failed confirmation
+needs load-host evidence before attributing the failure to the relay.
+
 ## Prepare and run
 
 ```sh
