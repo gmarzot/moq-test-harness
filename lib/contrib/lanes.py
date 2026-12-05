@@ -259,6 +259,11 @@ def packets_variants(test):
     return [{} if n == MSFTS_PACKETS else {'pkts': n} for n in test.msfts_packets]
 
 
+def slice_variants(test):
+    """MSFTS subgroup spans in ms as variant keys, left out for 0 (one subgroup per group)."""
+    return [{} if ms == 0 else {'slice': ms} for ms in test.msfts_subgroup_ms]
+
+
 def self_signed_tls():
     """Shell that writes a self-signed certificate to /tmp/cert.pem and /tmp/priv.key, ahead of a
     listener's command."""
@@ -418,16 +423,17 @@ class AiomoqtMsfts(AiomoqtLoc):
     needs = {'ts_udp': AiomoqtLoc.needs['ts_udp'], 'ts_out': ('aiomoqt', f'{SUB_MEDIA} -h', '--ts-out'),
              'msfts': ('aiomoqt', f'{PUB_MEDIA} -h', '--msfts'),
              'delivery_timeout': AiomoqtLoc.needs['delivery_timeout'],
-             'repair': ('aiomoqt', f'{SUB_MEDIA} -h', '--repair')}
+             'repair': ('aiomoqt', f'{SUB_MEDIA} -h', '--repair'),
+             'msfts_subgroup': ('aiomoqt', f'{PUB_MEDIA} -h', '--msfts-subgroup-ms')}
     namespace = 'test/msfts'
     pub_extra = f' --msfts --msfts-packets {MSFTS_PACKETS}'
 
     def variants(self, test, profile):
-        return [dict(relay_variant(test), pub_cc=p, **relay_cc_variant(r), timing=t, **dl, **rp, **pk)
-                for p, r, t, dl, rp, pk in itertools.product(test.pub_cc, test.relay_cc, test.pub_timing,
-                                                             deadline_variants(test, profile),
-                                                             repair_variants(test, profile),
-                                                             packets_variants(test))]
+        return [dict(relay_variant(test), pub_cc=p, **relay_cc_variant(r), timing=t, **dl, **rp, **pk, **sl)
+                for p, r, t, dl, rp, pk, sl in itertools.product(test.pub_cc, test.relay_cc, test.pub_timing,
+                                                                 deadline_variants(test, profile),
+                                                                 repair_variants(test, profile),
+                                                                 packets_variants(test), slice_variants(test))]
 
     def pub_cmd(self, ctx, url):
         cmd = super().pub_cmd(ctx, url)
@@ -437,6 +443,8 @@ class AiomoqtMsfts(AiomoqtLoc):
             cmd = cmd.replace(self.pub_extra, f'{self.pub_extra} --fetch-history {REPAIR_HISTORY_S * ctx.tier.mux_bps // 8}')
         if ctx.variant.get('pkts'):
             cmd = cmd.replace(self.pub_extra, f' --msfts --msfts-packets {ctx.variant["pkts"]}')
+        if ctx.variant.get('slice'):
+            cmd += f' --msfts-subgroup-ms {ctx.variant["slice"]}'
         return cmd
 
     def in_tap_hash(self, ctx):
@@ -454,6 +462,8 @@ class AiomoqtMsfts(AiomoqtLoc):
             return f'aiomoqt lacks {", ".join(missing)} (pub_media --ts udp:// and --msfts, sub_media --ts-out)'
         if (variant or {}).get('repair') and not features.get('repair'):
             return 'aiomoqt lacks sub_media --repair'
+        if (variant or {}).get('slice') and not features.get('msfts_subgroup'):
+            return 'aiomoqt lacks pub_media --msfts-subgroup-ms'
         return super().pending(features, variant)
 
     def receiver_procs(self, ctx, url, env):
@@ -506,19 +516,21 @@ class AiomoqtMoq2ts(AiomoqtMsfts):
     """pub_media publishes MSFTS as in moqt-aiomoqt-msfts; moq2ts-receiver writes the TS out to the common
     playout. moq2ts-receiver only dials, so the lane needs a relay."""
     name = 'moqt-aiomoqt-moq2ts'
-    needs = {k: AiomoqtMsfts.needs[k] for k in ('ts_udp', 'msfts', 'delivery_timeout')}
+    needs = {k: AiomoqtMsfts.needs[k] for k in ('ts_udp', 'msfts', 'delivery_timeout', 'msfts_subgroup')}
     direct = False
 
     def variants(self, test, profile):
-        return [dict(relay_variant(test), pub_cc=p, **relay_cc_variant(r), timing=t, **dl, **pk)
-                for p, r, t, dl, pk in itertools.product(test.pub_cc, test.relay_cc, test.pub_timing,
-                                                         deadline_variants(test, profile),
-                                                         packets_variants(test))]
+        return [dict(relay_variant(test), pub_cc=p, **relay_cc_variant(r), timing=t, **dl, **pk, **sl)
+                for p, r, t, dl, pk, sl in itertools.product(test.pub_cc, test.relay_cc, test.pub_timing,
+                                                             deadline_variants(test, profile),
+                                                             packets_variants(test), slice_variants(test))]
 
     def pending(self, features, variant=None):
         missing = [f for f in ('ts_udp', 'msfts') if not features.get(f)]
         if missing:
             return f'aiomoqt lacks {", ".join(missing)} (pub_media --ts udp:// and --msfts)'
+        if (variant or {}).get('slice') and not features.get('msfts_subgroup'):
+            return 'aiomoqt lacks pub_media --msfts-subgroup-ms'
         return AiomoqtLoc.pending(self, features, variant)
 
     def receiver_procs(self, ctx, url, env):

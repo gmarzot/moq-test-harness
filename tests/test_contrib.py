@@ -448,6 +448,31 @@ class Lanes(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(config.ConfigError):
                 make_test(msfts_packets=bad)
 
+    def test_msfts_subgroup_arm(self):
+        t = make_test(lanes=['moqt-aiomoqt-msfts'], relay='none', placement='first-mile', rtt_multiples=[4],
+                      budgets_ms=[], pub_deadline=['budget'], msfts_subgroup_ms=[0, 100])
+        msfts = lanes.LANES['moqt-aiomoqt-msfts']
+        vs = msfts.variants(t, profiles.load('transcontinental'))
+        self.assertEqual(vs, [dict(relay='none', pub_cc='bbr', timing='none', deadline=320),
+                              dict(relay='none', pub_cc='bbr', timing='none', deadline=320, slice=100)])
+        self.assertEqual(msfts.label(vs[1]), 'relaynone-pub_ccbbr-timingnone-deadline320-slice100')
+        feats = dict(ts_udp=True, msfts=True, ts_out=True, delivery_timeout=True, msfts_subgroup=True)
+        cmds = []
+        for v in vs:
+            c = ctx(v, placement='first-mile', features=feats)
+            c.relay = 'none'
+            cmds.append({p.name: p for p in msfts.procs(c)}['aiomoqt-pub'].cmd)
+        self.assertNotIn('--msfts-subgroup-ms', cmds[0])
+        self.assertIn(' --delivery-timeout 320 --msfts-subgroup-ms 100', cmds[1])
+        self.assertIn('--msfts-subgroup-ms', msfts.pending(dict(feats, msfts_subgroup=False), vs[1]))
+        self.assertIsNone(msfts.pending(dict(feats, msfts_subgroup=False), vs[0]))
+        a2m = lanes.LANES['moqt-aiomoqt-moq2ts']
+        t = make_test(lanes=['moqt-aiomoqt-moq2ts'], msfts_subgroup_ms=[100])
+        self.assertEqual([v.get('slice') for v in a2m.variants(t, profiles.load('transcontinental'))], [100])
+        for bad in ([], [-1], [1001], ['100']):
+            with self.subTest(bad=bad), self.assertRaises(config.ConfigError):
+                make_test(msfts_subgroup_ms=bad)
+
     def test_direct_lane_needs_first_mile_and_a_direct_lane(self):
         for over in (dict(placement='last-mile'), dict(placement='first-mile', relay_cc=['bbr']),
                      dict(placement='first-mile', lanes=['moqt-aiomoqt-msfts', 'moqt-moq2ts']),
