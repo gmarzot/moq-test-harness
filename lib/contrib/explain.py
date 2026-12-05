@@ -132,7 +132,7 @@ class Conn:
         self.ref, self.vantage, self.peer, scale = head
         self.sent = []       # (t, pn, size, [(stream, offset, length)])
         self.lost = []       # (t, pn)
-        self.metrics = []    # (t, cwnd, bytes_in_flight, pacing_rate, smoothed_rtt), carried forward
+        self.metrics = []    # (t, cwnd, bytes_in_flight, pacing_rate b/s, smoothed_rtt), carried forward
         self.cc_changes = []
         self.initial_t = None
         last = dict(cwnd=None, bytes_in_flight=None, pacing_rate=None, smoothed_rtt=None)
@@ -602,7 +602,7 @@ class Evidence:
         return dict(cwnd_min=min(cw) if cw else None, cwnd_max=max(cw) if cw else None,
                     bytes_in_flight_max=max(bif) if bif else None,
                     cwnd_limited_share=r3(sum(1 for m in limited if m[2] >= 0.9 * m[1]) / len(limited)) if limited else None,
-                    pacing_mbit_min=r3(min(pace) * 8 / 1e6) if pace else None,
+                    pacing_mbit_min=r3(min(pace) / 1e6) if pace else None,
                     srtt_ms_max=r3(max(rtt) / 1000) if rtt else None,
                     cc_state_changes=sum(1 for c in self.conns for t in c.cc_changes if t0 <= t <= t1))
 
