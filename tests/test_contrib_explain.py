@@ -311,6 +311,7 @@ class Causes(Base):
         self.assertEqual(ev['losses_from'], 'qlog')
         self.assertEqual(ev['repair_ms_p50'], 150.0)
         self.assertEqual(ev['qlog']['cwnd_min'], 100_000)
+        self.assertEqual(ev['qlog']['pacing_mbit_min'], 10.0)   # picoquic logs pacing_rate in bits/s
         self.assertEqual(ev['egress_from'], 'qlog bytes sent')
         self.assertIn('qlog (WAN sender)', e['inputs']['present'])
 
