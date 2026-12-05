@@ -17,14 +17,13 @@ only qlog is moved, by its first Initial against the src pcap. Standard library 
 """
 import bisect
 import datetime
-import gzip
 import json
 from pathlib import Path
 import re
 import statistics
-import struct
 
 from contrib import report
+from contrib.capture import anchor_pcr, ip4, opener, pcap, read_bytes, srt_data
 from fabric.report import pct, r3
 
 NS = report.NS
@@ -42,48 +41,6 @@ PAD_NS = 50 * MS        # half a qdisc sample period, added around delay windows
 
 
 # ---------------------------------------------------------------- inputs
-
-def opener(path):
-    p = Path(path)
-    for cand in (p, p.with_name(p.name + '.gz')):
-        if cand.is_file():
-            return cand
-    return None
-
-
-def read_bytes(path):
-    with (gzip.open(path, 'rb') if str(path).endswith('.gz') else open(path, 'rb')) as f:
-        return f.read()
-
-
-def pcap(path):
-    """(t_ns, src ip, dst ip, sport, dport, udp length, payload prefix) of each IPv4/UDP packet of an Ethernet pcap."""
-    d = read_bytes(path)
-    if len(d) < 24:
-        return
-    magic = d[:4]
-    end = '<' if magic in (b'\xd4\xc3\xb2\xa1', b'\x4d\x3c\xb2\xa1') else '>'
-    frac = 1 if magic in (b'\x4d\x3c\xb2\xa1', b'\xa1\xb2\x3c\x4d') else 1000
-    hdr = struct.Struct(end + 'IIII')
-    i = 24
-    while i + 16 <= len(d):
-        sec, sub, incl, _ = hdr.unpack_from(d, i)
-        i += 16
-        pkt = d[i:i + incl]
-        i += incl
-        if len(pkt) < 42 or pkt[12:14] != b'\x08\x00' or pkt[23] != 17:
-            continue
-        ihl = (pkt[14] & 15) * 4
-        u = 14 + ihl
-        if len(pkt) < u + 8:
-            continue
-        sport, dport, ulen = struct.unpack_from('>HHH', pkt, u)
-        yield sec * NS + sub * frac, pkt[26:30], pkt[30:34], sport, dport, ulen, pkt[u + 8:]
-
-
-def ip4(s):
-    return bytes(int(x) for x in s.split('.'))
-
 
 QLOG_REF = re.compile(r'"reference_time"\s*:\s*"?(\d+)')
 QLOG_UNITS = re.compile(r'"time_units"\s*:\s*"(\w+)"')
@@ -276,21 +233,6 @@ def anchor_qlog(conns, src_pkts, meta):
     first = next((t for t, _, d, _, _, _, pay in src_pkts if d in dst_ips and pay and pay[0] & 0xF0 == 0xC0), None)
     t_q = min((c.initial_t for c in conns if c.initial_t is not None), default=None)
     return (first - t_q, t_q) if first is not None and t_q is not None else None
-
-
-def anchor_pcr(src_pkts, ins):
-    """SRT carries TS in the clear: a PCR at the front of a datagram leaves the sender just after the input tap saw it."""
-    by_pcr = {pcr: t for (_, pcr), t in ins.items()}
-    best = None
-    for t, _, _, _, _, _, pay in src_pkts:
-        ts = pay[16:]
-        if len(ts) < 12 or pay[0] & 0x80 or ts[0] != 0x47 or not ts[3] & 0x20 or ts[4] < 7 or not ts[5] & 0x10:
-            continue
-        b = ts[6:12]
-        pcr = ((b[0] << 25) | (b[1] << 17) | (b[2] << 9) | (b[3] << 1) | (b[4] >> 7)) * 300 + (((b[4] & 1) << 8) | b[5])
-        if pcr in by_pcr and (best is None or t - by_pcr[pcr] < best[0]):
-            best = (t - by_pcr[pcr], by_pcr[pcr])
-    return best
 
 
 def anchor_arrival(run):
@@ -549,19 +491,15 @@ class Evidence:
 
     def srt_losses(self, src_pkts, dst_pkts):
         """Losses by SRT sequence number: a first copy that never reached dst; repair runs from its due arrival to
-        the first retransmitted copy (R flag) at dst."""
-        def data(pay):
-            if len(pay) < 16 or pay[0] & 0x80:
-                return None
-            seq, word = struct.unpack_from('>II', pay)
-            return seq & 0x7FFFFFFF, (word >> 26) & 1
+        the first retransmitted copy (R flag) at dst. Packet-filter (FEC) packets reuse data sequence numbers and
+        are left out."""
         first, got = {}, {}
         for t, _, _, _, _, _, pay in src_pkts:
-            d = data(pay)
+            d = srt_data(pay)
             if d and not d[1]:
                 first.setdefault(d[0], t)
         for t, _, _, _, _, _, pay in dst_pkts:
-            d = data(pay)
+            d = srt_data(pay)
             if d:
                 got.setdefault(d[0], []).append((t, d[1]))
         floor = getattr(self, 'owd_floor', self.rtt_ns // 2)
@@ -798,7 +736,7 @@ def arm(e):
 def folder_md(explained, title):
     """explain.md for a results folder: per profile, lanes and arms by D, and where SRT beat a MoQT arm."""
     lines = [f'# Late-or-lost by cause: {title}', '',
-             'Each cell: late-or-lost % at D, then the share of it by cause (% of the late units).', '']
+             'Each cell: late-or-lost % at D (late units / units), then the share of it by cause (% of the late units).', '']
     good = [e for e in explained if 'totals' in e]
     for prof in sorted({e['profile'] for e in good}):
         runs = [e for e in good if e['profile'] == prof]
@@ -839,7 +777,7 @@ def cell(late, n, by):
     if not n:
         return '—'
     parts = ', '.join(f'{SHORT[c]} {share(k, late)}' for c, k in sorted(by.items(), key=lambda x: -x[1]) if k)
-    return f'{100 * late / n:.1f}' + (f' ({parts})' if parts else '')
+    return f'{100 * late / n:.1f} ({late}/{n})' + (f' ({parts})' if parts else '')
 
 
 def share(k, n):
@@ -863,7 +801,7 @@ def compare(arms, agg, budgets):
                 continue
             extra = {c: m_by.get(c, 0) - s_by.get(c, 0) for c in CAUSES}
             top = [f'{c} {v:+d}' for c, v in sorted(extra.items(), key=lambda x: -x[1]) if v > 0][:3]
-            out.append(f'- D={d}: SRT {100 * s_late / s_n:.1f}% vs {k} {100 * m_late / m_n:.1f}% '
+            out.append(f'- D={d}: SRT {100 * s_late / s_n:.1f}% ({s_late}/{s_n}) vs {k} {100 * m_late / m_n:.1f}% ({m_late}/{m_n}) '
                        f'({m_late - s_late:+d} late units, {100 * (m_late / m_n - s_late / s_n):+.1f} pts); '
                        f"MoQT's dominant causes: {', '.join(top) or 'none above SRT'} "
                        f'(SRT: {fmt_by(s_by)}; {k}: {fmt_by(m_by)})')
