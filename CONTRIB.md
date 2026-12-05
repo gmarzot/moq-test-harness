@@ -313,7 +313,9 @@ The input tap sits on the source group in `src`; output taps sit on the output g
 - **Lossless pictures.** A picture is whole when the output has it (matched on PTS) with the source's
   size, and hash when both taps hash, without a continuity break; on an arrival tap its last byte must
   also arrive within owd + D of the source's last byte, per D. On a playout output, SRT's included, the
-  output's own buffer sets the deadline, so arriving whole is enough (key `playout`). A picture is
+  deadline is the output's own live-edge delay (its anchor) plus 50 ms (key `playout`, with `limit_ms`):
+  a buffer that drifts later as a queue grows, as SRT's TSBPD does, delivers late pictures, which do not
+  count. A picture is
   lossless when it and every picture back to the most recent keyframe are whole: one lost TS packet
   damages the rest of its GOP. The MPEG-2 sources have no B pictures, so this is what an exact decode
   shows. Each entry reports `lossless_pct` with `lossless` and `total`, `damaged_gops` of `gops`,

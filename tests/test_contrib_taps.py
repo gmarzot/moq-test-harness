@@ -386,8 +386,10 @@ class Analysis(unittest.TestCase):
         self.assertEqual(at100['longest_damaged_s'], round(late * 0.04, 3))
         self.assertEqual(at100['damaged_gops'], 1 + len({k // 25 for k in frames[first]}))
         po = s['outputs']['po300']['pictures']
-        self.assertEqual(po['rule'], 'arrived whole')
-        self.assertEqual(po['playout']['damaged'], lost_gop)
+        self.assertEqual(po['rule'], 'by own live edge + 50 ms')
+        # The 300 ms step puts po300 behind its own live edge: those pictures are late, as at the raw tap.
+        self.assertEqual(po['playout']['damaged'], lost_gop + late)
+        self.assertGreater(po['limit_ms'], 0)
         self.assertIn('lossless 100: ', report.line(s))
 
     def test_short_run_is_flagged(self):

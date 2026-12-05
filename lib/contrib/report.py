@@ -7,7 +7,8 @@ break_ms or more at an output; late-or-lost at budget D counts units missing, or
 live-edge delay plus D (what a playout locked at the live edge with buffer D would miss). The absolute
 score counts units missing, or later than the one-way delay plus D after input, on arrival taps; SRT,
 whose output sits after its TSBPD buffer, is scored that way from the captures. A picture is lossless
-when it and every picture back to its keyframe arrived whole (on an arrival tap, by that deadline).
+when it and every picture back to its keyframe arrived whole: on an arrival tap by that deadline, on a
+playout output (SRT's included) no later than PLAYOUT_SLACK_MS behind that output's own live-edge delay.
 Taps stamp CLOCK_MONOTONIC; a run matched against a wall-clock log (the LOC lane) whose clock probe saw a
 wall-clock step above CLOCK_STEP_MS is marked clock_disturbed. On two VMs every tap stamps
 CLOCK_REALTIME, and a run is also clock_disturbed when chrony put either node more than
@@ -31,6 +32,8 @@ PCR_HZ = 27_000_000
 ARRIVAL_TAPS = ('raw',)
 # A run whose window holds fewer input units than this share of what its seconds imply is short.
 SHORT_RUN = 0.9
+# A playout output's picture is on time up to this far behind the output's own live-edge delay.
+PLAYOUT_SLACK_MS = 50
 
 
 def rows(path):
@@ -219,14 +222,20 @@ def output_metrics(run, meta, name, ins, in_counts, in_frames, w0, w1, budgets):
     res['programme_lost_s'] = r3(missing * period)
     owd = owd_ns(meta)
     arrival = name in ARRIVAL_TAPS
+    anchor = None
     if units:
         first = live_anchor(match_units(ins, outs, 0, w1))
         if first:
             anchor_fields(res, units, first, owd, budgets, arrival)
+            anchor = first[1] - first[0]
     if in_frames:
         out_frames = frames(run, name, 'pts')
         res['frames'] = frame_metrics(in_frames, out_frames, w0, w1)
-        res['pictures'] = pictures(in_frames, out_frames, w0, w1, owd, budgets if arrival else None)
+        if arrival:
+            res['pictures'] = pictures(in_frames, out_frames, w0, w1, owd, budgets)
+        else:
+            res['pictures'] = pictures(in_frames, out_frames, w0, w1, owd, None,
+                                       None if anchor is None else anchor + PLAYOUT_SLACK_MS * 1e6)
     res['ts'] = ts_residual(ins, in_counts, outs, out_counts, w0, w1)
     res['ts']['cc_errors'] = ts_counts(run, name, w0, w1 + 5 * NS)['cc_errors']
     return res, units
@@ -266,20 +275,28 @@ def frame_metrics(in_frames, out_frames, w0, w1):
                 key_delay_ms=stats(key), other_delay_ms=stats(other), complete_delay_ms=stats(whole))
 
 
-def pictures(in_frames, out_frames, w0, w1, owd, budgets):
+def pictures(in_frames, out_frames, w0, w1, owd, budgets, playout_limit=None):
     """Lossless picture delivery. A picture is whole when the output has it with the source's size (and hash,
-    when both taps hash), unbroken; at D it must also end within owd + D of the source's last byte, and with
-    budgets None (a playout output, whose buffer sets its own deadline) arriving whole is enough. It is
-    lossless when it and every picture back to the most recent keyframe are whole. The MPEG-2 sources have
-    no B pictures, so each picture references only those before it: this is what an exact decode shows."""
+    when both taps hash), unbroken; at D it must also end within owd + D of the source's last byte. With
+    budgets None (a playout output, whose buffer sets its own deadline) it must end within playout_limit:
+    the output's live-edge delay plus PLAYOUT_SLACK_MS, so a buffer that drifts later (SRT's TSBPD as a
+    queue grows) does not count as on time; with no limit, arriving whole is enough. It is lossless when it
+    and every picture back to the most recent keyframe are whole. The MPEG-2 sources have no B pictures, so
+    each picture references only those before it: this is what an exact decode shows."""
     order = sorted(in_frames.items(), key=lambda kv: kv[1]['t_first'])
     if not any(w0 <= f['t_first'] < w1 for _, f in order):
         return None
     pts = [int(k) for k, _ in order]
     steps = [b - a for a, b in zip(pts, pts[1:]) if b > a]
     period = statistics.median(steps) / 90000 if steps else 0.04
-    rules = {str(d): owd + d * 1e6 for d in budgets} if budgets is not None else {'playout': None}
-    out = dict(rule='owd+D' if budgets is not None else 'arrived whole', frame_s=r3(period))
+    if budgets is not None:
+        rules, rule = {str(d): owd + d * 1e6 for d in budgets}, 'owd+D'
+    else:
+        rules = {'playout': playout_limit}
+        rule = 'arrived whole' if playout_limit is None else f'by own live edge + {PLAYOUT_SLACK_MS} ms'
+    out = dict(rule=rule, frame_s=r3(period))
+    if playout_limit is not None and budgets is None:
+        out['limit_ms'] = r3(playout_limit / 1e6)
     for key, limit in rules.items():
         chain, gop, total, good = False, 0, 0, 0
         damaged, gop_len, run, longest = set(), {}, 0, 0
