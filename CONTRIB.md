@@ -76,7 +76,10 @@ root 1:  netem limit 100000 delay D [slot MIN MAX] rate 1gbit [loss gemodel p r 
 - **Jitter** uses `slot`. `rate 1gbit` keeps the delay line FIFO, so jitter does not reorder;
   reordering is a separate, small stage.
 - **Events** change the tree in place (`tc qdisc change`, restating every netem parameter). Outages
-  add the direction's ingress interface to an nft set that one counted drop rule matches.
+  add the direction's ingress interface to an nft set that one counted drop rule matches. Outages run
+  on their own timeline thread, so qdisc changes planned at the same moment do not delay their end;
+  an outage of up to 1 s runs as one command that adds the block, sleeps and removes it, so it lasts
+  its planned length plus one nft call.
 - **Bottleneck buffer.** `cap_latency_ms` sizes the tbf FIFO as queueing delay at the cap rate (60 ms
   by default). The bloat profiles deepen it to bloated sizes; with `cap_aqm = "fq_codel"` FQ-CoDel at its
   defaults manages that queue instead.

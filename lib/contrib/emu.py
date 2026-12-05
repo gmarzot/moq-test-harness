@@ -8,8 +8,13 @@ the lane's. The trees are built once per run; events change them in place.
 VmEmulator builds the same trees on two VMs: the forward tree on dst's ifb, the reverse on src's.
 Accounting counts what each node sends to the other on its egress; an outage adds the far sender's
 address to the receiver's nft set, dropped on ingress after the tree.
+
+The timeline runs outages on their own thread, so qdisc changes planned at the same time never delay
+an outage's end, and an outage of up to HOLD_MAX_S runs as one command that sleeps between adding and
+removing the block, so the round trip of each command does not stretch it either.
 """
 import json
+import threading
 import time
 
 from contrib.profiles import CROSS_MAX, CROSS_PORT
@@ -21,6 +26,8 @@ QDISC_KINDS = ('netem', 'tbf', 'fq_codel')
 
 
 CHANGE_SEED_STEP = 7919
+HOLD_MAX_S = 1.0
+OUTAGE_ACTIONS = ('outage_on', 'outage_off', 'outage')
 
 
 def nft_script(paths):
@@ -51,6 +58,42 @@ def parse_counters(text):
         if counter is not None:
             res[rule.get('comment', '')] = dict(packets=counter['packets'], bytes=counter['bytes'])
     return res
+
+
+def timed_records(out, rc, n):
+    """The last n JSON records that faults.timed printed; missing ones stamped now with a failed rc."""
+    recs = []
+    for ln in out.strip().splitlines():
+        try:
+            recs.append(json.loads(ln))
+        except ValueError:
+            continue
+    now = time.time()
+    recs += [dict(rc=rc or -1, t0=now, t1=now)] * max(0, n - len(recs))
+    return recs[-n:]
+
+
+def held(on_cmd, off_cmd, hold_s):
+    """One shell that blocks, sleeps hold_s and unblocks, printing a timed record for each end."""
+    return f'{faults.timed(on_cmd)}; sleep {hold_s:.3f}; {faults.timed(off_cmd)}'
+
+
+def split_lanes(actions):
+    """(outage lane, other lane): an outage_on whose outage_off follows within HOLD_MAX_S becomes one
+    ('outage', {on, off, hold_s}) action at the outage_on's time."""
+    offs = {(a['name'], a.get('direction')): t for t, act, a in actions if act == 'outage_off'}
+    held_names, outage, other = set(), [], []
+    for t, act, a in actions:
+        if act == 'outage_on':
+            t_off = offs.get((a['name'], a.get('direction')))
+            if t_off is not None and 0 <= t_off - t <= HOLD_MAX_S:
+                held_names.add((a['name'], a.get('direction')))
+                outage.append((t, 'outage', dict(on=a, off=dict(a), hold_s=t_off - t)))
+                continue
+        if act == 'outage_off' and (a['name'], a.get('direction')) in held_names:
+            continue
+        (outage if act in OUTAGE_ACTIONS else other).append((t, act, a))
+    return outage, other
 
 
 def parse_qdiscs(text):
@@ -125,6 +168,22 @@ class Emulator:
             return self.profile.forward.change_rate(self.paths.fwd_dev[0], self.mux_bps, args['factor'])
         raise ValueError(f'unknown emulator action {action!r}')
 
+    def hold_parts(self, on, off, hold_s):
+        """[(on record, off record)] of each command an outage held for hold_s runs."""
+        rc, out = self.exec(held(self.command('outage_on', on), self.command('outage_off', off), hold_s))
+        return [tuple(timed_records(out, rc, 2))]
+
+    def hold(self, on, off, hold_s):
+        """Block, wait hold_s and unblock in one go; returns the outage_on and outage_off records."""
+        parts = self.hold_parts(on, off, hold_s)
+        recs = []
+        for k, (action, args) in enumerate((('outage_on', on), ('outage_off', off))):
+            ps = [p[k] for p in parts]
+            recs.append(dict(action=action, **args, command=self.command(action, args), t0=min(p['t0'] for p in ps),
+                             t1=max(p['t1'] for p in ps), rc=max(abs(p.get('rc') or 0) for p in ps)))
+        recs[1]['drops'] = self.outage_drops()
+        return recs
+
     def apply(self, action, args):
         """Run one action, timed on the host clock; returns the record logged to faults.jsonl."""
         cmd = self.command(action, args)
@@ -140,21 +199,38 @@ class Emulator:
 
     def run_timeline(self, actions, start, log_path, stop=lambda: False, handlers=None):
         """Apply (t_s, action, args) at start + t_s (time.monotonic); every record goes to log_path.
-        handlers maps an action the emulator does not run itself (cross traffic) to fn(args) -> record."""
+        handlers maps an action the emulator does not run itself (cross traffic) to fn(args) -> record.
+        Outages and everything else run on two threads; records are returned in planned order."""
         handlers = handlers or {}
         done = []
+        lock = threading.Lock()
         with open(log_path, 'a') as log:
-            for t_s, action, args in actions:
-                while time.monotonic() < start + t_s:
-                    if stop():
-                        return done
-                    time.sleep(min(0.01, start + t_s - time.monotonic()))
-                rec = handlers[action](args) if action in handlers else self.apply(action, args)
+            def record(rec, t_s):
                 rec['at_s'] = t_s
-                done.append(rec)
-                log.write(json.dumps(rec) + '\n')
-                log.flush()
-        return done
+                with lock:
+                    done.append(rec)
+                    log.write(json.dumps(rec) + '\n')
+                    log.flush()
+
+            def run(lane):
+                for t_s, action, args in lane:
+                    while time.monotonic() < start + t_s:
+                        if stop():
+                            return
+                        time.sleep(min(0.01, start + t_s - time.monotonic()))
+                    if action == 'outage':
+                        on, off = self.hold(args['on'], args['off'], args['hold_s'])
+                        record(on, t_s)
+                        record(off, round(t_s + args['hold_s'], 6))
+                    else:
+                        record(handlers[action](args) if action in handlers else self.apply(action, args), t_s)
+
+            threads = [threading.Thread(target=run, args=(lane,), daemon=True) for lane in split_lanes(actions) if lane]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+        return sorted(done, key=lambda r: r['at_s'])
 
     def counters(self):
         """{comment: {packets, bytes}} from the nft accounting chain."""
@@ -240,6 +316,22 @@ class VmEmulator(Emulator):
 
     def command(self, action, args):
         return '; '.join(f'{ns}: {cmd}' for ns, cmd in self.commands(action, args))
+
+    def hold_parts(self, on, off, hold_s):
+        """Each node holds its own block, all nodes at once."""
+        pairs = list(zip(self.commands('outage_on', on), self.commands('outage_off', off)))
+        parts = [None] * len(pairs)
+
+        def one(i):
+            (ns, on_cmd), (_, off_cmd) = pairs[i]
+            rc, out = self.node_exec(ns, held(on_cmd, off_cmd, hold_s))
+            parts[i] = tuple(timed_records(out, rc, 2))
+        threads = [threading.Thread(target=one, args=(i,)) for i in range(len(pairs))]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        return parts
 
     def apply(self, action, args):
         """Run one action on its nodes in turn; t0 and t1 span them, each on its node's clock."""
