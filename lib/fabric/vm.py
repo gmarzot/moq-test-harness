@@ -64,6 +64,8 @@ def run_args(service, root):
         args += ['--entrypoint', shlex.quote(entry[0])]
     if service.get('init'):
         args.append('--init')
+    if service.get('stop_signal'):
+        args += ['--stop-signal', service['stop_signal']]
     if service.get('stop_grace_period'):
         args += ['--stop-timeout', str(int(str(service['stop_grace_period']).rstrip('s')))]
     tail = [*(entry[1:] if entry else []), *service.get('command', [])]

@@ -12,7 +12,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'lib'))
 import config  # noqa: E402
-from fabric import aiomoqt_relay, certs, faults, laps, report  # noqa: E402
+from fabric import aiomoqt_relay, certs, cli, faults, laps, report  # noqa: E402
 from fabric import run as runmod  # noqa: E402
 from fabric.adapter import Unsupported  # noqa: E402
 from fabric.docker import DockerFabric  # noqa: E402
@@ -451,6 +451,27 @@ def write_stream(folder, subs, rate=10, n=300, pub='pub', ns_track='fab-x', star
              for i in range(first, last)])
 
 
+class EndsEarly(unittest.TestCase):
+    def test_a_subscriber_that_ends_early_misses_the_rest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            write_meta(folder)
+            write_stream(folder, {'sub-r2': (0, 280), 'sub-r3': (0, 5), 'sub-r1': (0, 5)})
+            for name, secs in (('sub-r2', 28), ('sub-r3', 28)):
+                text = (folder / f'{name}.log').read_text()
+                (folder / f'{name}.log').write_text(f'98.500000   duration:    {secs}s\n' + text)
+            s = report.analyze(folder)
+            v = verdicts(folder)
+        self.assertEqual((s['subscribers']['sub-r2']['tail_missing'], s['subscribers']['sub-r3']['tail_missing']),
+                         (0, 256))
+        self.assertEqual(v['sub-r2 delivered every object once']['status'], 'PASS')
+        self.assertEqual((v['sub-r3 delivered every object once']['status'],
+                          v['sub-r3 delivered every object once']['missing']), ('FAIL', 0))
+        self.assertIsNone(s['subscribers']['sub-r1']['tail_missing'])
+        self.assertEqual(v['sub-r1 delivered every object once']['status'], 'PASS')
+        self.assertIn('0+256', report.text(s))
+
+
 class SubscribeRace(unittest.TestCase):
     def test_run_steps(self):
         run = fabric_run('subscribe-race')
@@ -566,6 +587,27 @@ class CrossDraft(unittest.TestCase):
         with self.assertRaisesRegex(config.ConfigError, 'draft 18 only, not 22'):
             fabric_run('datagram-transit-origin', pub_draft=22, **mixed)
         fabric_run('datagram-through-transit-control', draft=16, **mixed)
+
+    def test_a_refused_draft_skips_the_test(self):
+        tests = [dict(type='fabric', scenario='cross-draft', topology='full', seconds=30, sub_draft=16),
+                 dict(type='fabric', scenario='steady', topology='full', seconds=30)]
+        suite = mock.Mock(fabric_tests=tests)
+        ran = []
+
+        class Done(Run):
+            def execute(self, keep=False):
+                ran.append(self.test['scenario'])
+                return Path(self.out)
+        a = mock.Mock(deployment='docker-mixed-fabric-example', suite='s', only=None, keep=False)
+        with mock.patch.object(cli.config, 'load_suite', return_value=suite), mock.patch.object(cli, 'Run', Done), \
+                mock.patch.object(cli.report, 'analyze', return_value={'verdicts': []}), \
+                mock.patch.object(cli.report, 'text', return_value=''), \
+                mock.patch.object(Path, 'write_text'), mock.patch('builtins.print') as out:
+            self.assertEqual(cli.cmd_run(a), 0)
+        self.assertEqual(ran, ['steady'])
+        printed = [c.args[0] for c in out.call_args_list]
+        self.assertTrue(any(p.startswith('SKIP  01-cross-draft-full: test cross-draft: laps (laps) takes MoQT draft 18')
+                            for p in printed))
 
 
 class EmptyTrackName(unittest.TestCase):
