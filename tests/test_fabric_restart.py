@@ -69,6 +69,7 @@ class Recovers(unittest.TestCase):
             self.assertEqual([(e['verb'], e['on']) for e in scen['event']],
                              [(verb, 'transit'), ('node.start', 'transit'), (verb, 'egress'), ('node.start', 'egress'),
                               (verb, 'ingest'), ('node.start', 'ingest')])
+            self.assertEqual([e['at_s'] for e in scen['event']], [15, 25, 45, 55, 75, 85])
             self.assertTrue(all(e['expect'] == 'recovers' for e in scen['event']))
 
 
