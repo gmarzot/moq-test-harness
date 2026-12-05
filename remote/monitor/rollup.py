@@ -40,6 +40,7 @@ LETTER = {DOWN: 'D', NODATA: 'N', CC: 'C', LOST: 'L', GAP: 'G', LATE: 'T'}
 WINDOWS = (('1h', 3600), ('24h', 86400), ('7d', 7 * 86400), ('all', None))
 EDGE_S = 5          # seconds at the live edge not yet scored
 STALL_S = 10        # a lane silent this long is down (or without data) up to the edge
+PROVISIONAL_S = 900  # stall marks this recent are cleared when the second's rows arrive; older ones are final
 ROW_GAP_S = 3       # a longer gap between report rows is down time
 STATE_VERSION = 1
 LIVE_S = 300        # seconds kept per lane for live.json
@@ -196,6 +197,7 @@ class Rollup:
         self.base = {}        # playout file -> {D: cumulative late}
         self.exits = {}       # lane -> [(sec, rc)]
         self.stalled = {}     # view -> last second stalls() marked
+        self.provisional = {}  # view -> {second}: stall marks that arriving rows clear
         self.live = {}        # lane -> Ring
         self.srt = {}         # lane -> recent srt-live-transmit stats
         self.srt_prev = {}    # stats file -> (sid, time ms) of its last line
@@ -226,6 +228,7 @@ class Rollup:
         self.views, self.minutes, self.offsets = st['views'], st['minutes'], st['offsets']
         self.prev, self.base, self.exits = st['prev'], st['base'], st['exits']
         self.stalled = st.get('stalled', {})
+        self.provisional = st.get('provisional', {})
 
     def save(self):
         os.makedirs(os.path.dirname(self.state_path()), exist_ok=True)
@@ -233,10 +236,17 @@ class Rollup:
         with open(tmp, 'wb') as f:
             pickle.dump(dict(version=STATE_VERSION, views_keys=sorted(self.views), views=self.views,
                              minutes=self.minutes, offsets=self.offsets, prev=self.prev, base=self.base,
-                             exits=self.exits, stalled=self.stalled), f)
+                             exits=self.exits, stalled=self.stalled, provisional=self.provisional), f)
         os.replace(tmp, self.state_path())
 
     # inputs
+    def unstall(self, v, sec):
+        """Clear a provisional stall mark on sec, before the rows that cover sec mark it."""
+        p = self.provisional.get(v)
+        if p and sec in p:
+            p.discard(sec)
+            self.views[v].days[sec // DAY][sec % DAY] &= ~(DOWN | NODATA) & 0xFF
+
     def mark_row(self, key, views, sec, bits):
         """Mark sec on views (bits per view), and the seconds since the stream's last row: covered by
         this row when the gap is short, else down."""
@@ -246,8 +256,10 @@ class Rollup:
         start = sec if prev is None else prev + 1
         for s in range(start, sec):
             for v in views:
+                self.unstall(v, s)
                 self.views[v].mark(s, (bits[v] | OBS) if sec - prev <= ROW_GAP_S else DOWN)
         for v in views:
+            self.unstall(v, sec)
             self.views[v].mark(sec, bits[v] | OBS)
         self.prev[key] = sec
 
@@ -325,8 +337,10 @@ class Rollup:
                         prev = self.prev.get(key)
                         if prev is not None and sec > prev + 1:
                             for s in range(prev + 1, sec):
+                                self.unstall(v, s)
                                 self.views[v].mark(s, OBS | NODATA)
                         if prev is None or sec > prev:
+                            self.unstall(v, sec)
                             self.views[v].mark(sec, OBS | bits)
                             self.prev[key] = sec
                         if d == lane['buffers'][0]:
@@ -402,14 +416,22 @@ class Rollup:
                       recv.get('msBuf')))
 
     def stalls(self, now):
-        """A view whose newest scored second is old is down (or without data) up to the edge."""
+        """A view whose newest scored second is old is down (or without data) up to the edge. The marks
+        stay provisional for PROVISIONAL_S, so rows that arrive late (the rollup was behind) clear them."""
         edge = int(now) - EDGE_S
+        for v, p in self.provisional.items():
+            if p and min(p) < edge - PROVISIONAL_S:
+                self.provisional[v] = {sec for sec in p if sec >= edge - PROVISIONAL_S}
         for v, s in self.views.items():
             if s.last is None or edge - s.last <= STALL_S:
                 continue
             bit = DOWN if self.view_meta[v][1] == 'relay' else OBS | NODATA
+            p = self.provisional.setdefault(v, set())
             for sec in range(max(s.last, self.stalled.get(v, 0)) + 1, edge):
-                s.days.setdefault(sec // DAY, bytearray(DAY))[sec % DAY] |= bit
+                a = s.days.setdefault(sec // DAY, bytearray(DAY))
+                if not a[sec % DAY] & (OBS | DOWN) and sec >= edge - PROVISIONAL_S:
+                    p.add(sec)
+                a[sec % DAY] |= bit
             self.stalled[v] = edge - 1
 
     def gzip_old(self):

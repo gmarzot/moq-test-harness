@@ -18,8 +18,12 @@ GAP_MS = 200          # an output gap this long is errored
 SUB_LOG = '--log-level warning'
 WATCHDOG_S = 30      # a relay listener this long without media in time resubscribes
 RETRY_S = 10         # a relay listener that ends sooner than WATCHDOG_S (no track yet) retries after this
-# Receivers and playout run first; taps read kernel receive timestamps, so a late read costs them nothing.
+# Taps read kernel receive timestamps, so a late read costs nothing until the socket overflows. The moqt tap
+# wakes per datagram (playout paces one at a time), so it runs at lane priority.
 LANE_NICE, TAP_NICE, BACKGROUND_NICE = -5, 15, 10
+# cgroup CPU weights (systemd default 100): a moqt lane's unit runs three processes, so it gets three shares;
+# rollup and web yield to every lane.
+MOQT_WEIGHT, BACKGROUND_WEIGHT = 300, 10
 
 
 def path(home, p):
@@ -68,7 +72,7 @@ def rx_lane_script(mon, i, lane, home):
         return head + (
             '[ -s tls/cert.pem ] || { mkdir -p tls && openssl req -x509 -newkey rsa:2048 -nodes -days 3650 '
             '-subj /CN=moqmon -keyout tls/key.pem -out tls/cert.pem 2>/dev/null; }\n' + run +
-            f'nice -n {TAP_NICE} {py} {d}/bin/tstap.py {taps} --clock real --gap-ms {GAP_MS} --out tap/$run &\n'
+            f'{py} {d}/bin/tstap.py {taps} --clock real --gap-ms {GAP_MS} --out tap/$run &\n'
             f'{py} {d}/bin/playout.py --udp 127.0.0.1:{p0} {play} --log tap/$run/playout.jsonl &\n'
             f'( {again(sub)} | {py} {d}/bin/stamp.py data ) &\n'
             'wait -n\nexit 1\n')
@@ -113,7 +117,7 @@ def tx_scripts(mon, home):
     return out
 
 
-def unit(desc, user, workdir, script, cpus='', deps='', stop='', nice=0):
+def unit(desc, user, workdir, script, cpus='', deps='', stop='', nice=0, weight=0):
     """A unit file; its moqmon-hash line covers the unit and what it runs, so install() restarts only
     changed units. `stop` runs before the main process is signalled, and again after it exits."""
     aff = f'CPUAffinity={cpus.replace(",", " ")}\n' if cpus else ''
@@ -122,6 +126,8 @@ def unit(desc, user, workdir, script, cpus='', deps='', stop='', nice=0):
                 'SuccessExitStatus=137 143\n')
     if nice:
         aff += f'Nice={nice}\n'
+    if weight:
+        aff += f'CPUWeight={weight}\n'
     body = (f'[Unit]\nDescription={desc}\nAfter=network-online.target\nWants=network-online.target\n\n'
             f'[Service]\nUser={user}\nWorkingDirectory={workdir}\nExecStart=/bin/bash {script}\n'
             f'Restart=always\nRestartSec=5\nLimitNOFILE=65536\n{aff}\n[Install]\nWantedBy=multi-user.target\n')
@@ -178,16 +184,18 @@ def receiver_files(mon, home, user, builds=None):
         deps = script + ''.join(files[f'bin/{h}'] for h in uses[lane.kind])
         units[unit_name(mon, 'rx', lane.name)] = unit(f'moqbench monitor {mon.name}: {lane.name}', user,
                                                       f'{d}/lanes/{lane.name}', f'{d}/run/rx-{lane.name}.sh',
-                                                      deps=deps, nice=LANE_NICE)
+                                                      deps=deps, nice=LANE_NICE,
+                                                      weight=MOQT_WEIGHT if lane.kind == 'moqt' else 0)
     files['run/rollup.sh'] = f'#!/bin/bash\nexec {py} {d}/bin/rollup.py {d} --loop 30 --live 5\n'
     files['run/web.sh'] = (f'#!/bin/bash\nexec {py} -m http.server {rx.web_port} --bind 127.0.0.1 '
                            f'--directory {d}/www\n')
     units[unit_name(mon, 'rx', 'rollup')] = unit(f'moqbench monitor {mon.name}: rollup', user, d,
                                                  f'{d}/run/rollup.sh',
                                                  deps=files['run/rollup.sh'] + files['bin/rollup.py'] + files['monitor.json'],
-                                                 nice=BACKGROUND_NICE)
+                                                 nice=BACKGROUND_NICE, weight=BACKGROUND_WEIGHT)
     units[unit_name(mon, 'rx', 'web')] = unit(f'moqbench monitor {mon.name}: dashboard', user, d,
-                                              f'{d}/run/web.sh', deps=files['run/web.sh'], nice=BACKGROUND_NICE)
+                                              f'{d}/run/web.sh', deps=files['run/web.sh'], nice=BACKGROUND_NICE,
+                                              weight=BACKGROUND_WEIGHT)
     return files, units
 
 

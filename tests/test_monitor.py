@@ -205,6 +205,19 @@ class ScriptTest(unittest.TestCase):
         s = deploy.rx_lane_script(self.mon, 3, self.mon.lanes[3], '/home/u')
         self.assertIn(f'-chunk:1316 -s:{pps} -pf:json -statsout:tap/$run/srt-rcv.json', s)
 
+    def test_tap_priority_and_cpu_weights(self):
+        files, units = deploy.receiver_files(self.mon, '/home/u', 'u')
+        self.assertIn('\n/home/u/venv/bin/python /home/u/mon/bin/tstap.py ', files['run/rx-moqt.sh'])
+        self.assertNotIn('nice', files['run/rx-moqt.sh'])
+        weight = {n: next((x for x in u.splitlines() if x.startswith('CPUWeight=')), None) for n, u in units.items()}
+        self.assertEqual(weight['moqmon-t-rx-moqt.service'], f'CPUWeight={deploy.MOQT_WEIGHT}')
+        self.assertEqual(weight['moqmon-t-rx-moqt-repair.service'], f'CPUWeight={deploy.MOQT_WEIGHT}')
+        self.assertEqual(weight['moqmon-t-rx-rollup.service'], 'CPUWeight=10')
+        self.assertEqual(weight['moqmon-t-rx-web.service'], 'CPUWeight=10')
+        self.assertIsNone(weight['moqmon-t-rx-relay-a.service'])
+        self.assertIsNone(weight['moqmon-t-rx-srt-500.service'])
+        self.assertTrue(all('CPUWeight' not in u for u in deploy.sender_files(self.mon, '/srv', 'gm')[1].values()))
+
     def test_hash_follows_what_a_unit_runs(self):
         a = deploy.unit('d', 'u', '/w', '/w/run.sh', deps='x')
         self.assertEqual(a, deploy.unit('d', 'u', '/w', '/w/run.sh', deps='x'))
@@ -416,6 +429,37 @@ class RollupTest(RollupFixture):
         w = next(v for v in out['views'] if v['view'] == 'relay-a@500')['windows']['all']
         self.assertGreater(w['causes']['down'], rollup.STALL_S)
         self.assertEqual(w['errored'], w['causes']['down'])
+
+    def bits(self, r, v, a, b):
+        return r.views[v].span(T0 + a, T0 + b)
+
+    def test_late_rows_clear_provisional_stall(self):
+        self.rows('relay-a', [interval(T0 + i + 1.002) for i in range(40)])
+        self.tap('moqt', 'b500', [(T0 + i, 0) for i in range(40)])
+        r = rollup.Rollup(str(self.root))
+        r.step(T0 + 100 + rollup.EDGE_S)                 # the rollup is behind: 40..99 marked
+        self.assertTrue(all(x & rollup.DOWN for x in self.bits(r, 'relay-a@500', 40, 99)))
+        self.assertTrue(all(x & rollup.NODATA for x in self.bits(r, 'moqt@500', 40, 99)))
+        r.save()
+        r = rollup.Rollup(str(self.root))
+        r.load()                                         # provisional marks survive a restart
+        self.rows('relay-a', [interval(T0 + i + 1.002, cc=1 if i == 70 else 0) for i in range(40, 110)])
+        self.tap('moqt', 'b500', [(T0 + i, 0) for i in range(110)])
+        r.step(T0 + 110 + rollup.EDGE_S)
+        relay, moqt = self.bits(r, 'relay-a@500', 0, 110), self.bits(r, 'moqt@500', 0, 110)
+        self.assertEqual([i for i, x in enumerate(relay) if x & rollup.ERR], [70])
+        self.assertEqual([i for i, x in enumerate(moqt) if x & rollup.ERR], [])
+        self.assertTrue(all(x & rollup.OBS for x in relay + moqt))
+
+    def test_stall_final_after_window(self):
+        self.rows('relay-a', [interval(T0 + i + 1.002) for i in range(40)])
+        r = rollup.Rollup(str(self.root))
+        r.step(T0 + 100 + rollup.EDGE_S)
+        r.step(T0 + 100 + rollup.EDGE_S + rollup.PROVISIONAL_S + 60)   # 40..99 now final
+        self.assertTrue(all(sec >= T0 + 160 for sec in r.provisional['relay-a@500']))
+        self.rows('relay-a', [interval(T0 + i + 1.002) for i in range(40, 100)])
+        r.step(T0 + 100 + rollup.EDGE_S + rollup.PROVISIONAL_S + 61)
+        self.assertTrue(all(x & rollup.DOWN for x in self.bits(r, 'relay-a@500', 40, 99)))
 
 
 def srt_stats(t, sid=7, ms=None, lost=0, retrans=0, rtt=20.0, msbuf=480):

@@ -61,10 +61,14 @@ The receiver needs a Python with aiomoqt (`python`) and, for SRT lanes, `srt-liv
 needs the same for its lanes, plus whatever `source` runs. `deploy` copies the scripts under `dir`, installs one
 systemd unit per process (`moqmon-<monitor>-rx-*` and `-tx-*`), restarts only the units whose scripts changed,
 and opens the lanes' UDP ports where ufw is active. `cpus` pins every sender unit to those CPUs.
+On the receiver, a `moqt` lane's unit (sub_media, playout and tap) has `CPUWeight=300`, other lanes the default
+100, and the rollup and dashboard units 10, so a busy receiver starves the rollup before any lane.
 
 Per lane, the receiver keeps `lanes/<lane>/data/<date>.jsonl` (sub_media rows, older days gzipped) and
 `lanes/<lane>/tap/<start>/` (tap and playout files per start). `rollup.py` scores them every 30 s into
 `www/data/`, keeps the last 5 minutes per lane in `www/data/live.json` (every 5 s, `--live`) for the
 dashboard's live section, and keeps its state in `state/`.
+A lane silent for 10 s is marked down (or no data) up to the edge; those marks stay provisional for 15 minutes,
+and rows that arrive within them (the rollup was behind, not the lane) clear them.
 
 The dashboard listens on 127.0.0.1 only. `moqbench monitor tunnel <spec>` prints the ssh command that forwards it.
