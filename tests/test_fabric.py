@@ -1,4 +1,6 @@
 """Fabric rendering, validation, fault commands and run analysis, without Docker or a network."""
+import contextlib
+import io
 import json
 from pathlib import Path
 import shutil
@@ -12,7 +14,7 @@ import config  # noqa: E402
 from fabric import faults, report, topology  # noqa: E402
 from fabric.docker import DockerFabric  # noqa: E402
 from fabric.moqx_peering import MoqxPeering, namespaces_in, peer_rows  # noqa: E402
-from fabric.run import load_scenario  # noqa: E402
+from fabric.run import Run, load_scenario  # noqa: E402
 
 
 def deployment(fabric=None, nodes=None, **over):
@@ -240,6 +242,20 @@ class Report(unittest.TestCase):
             self.assertEqual([v['status'] for v in s['verdicts']], ['FAIL'])
             self.assertIn('sub-r3', report.text(s))
 
+    def test_main_skips_a_partial_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done, running = Path(tmp) / '01-done', Path(tmp) / '02-running'
+            write_run(done)
+            write_run(running)
+            meta = json.loads((running / 'meta.json').read_text())
+            (running / 'meta.json').write_text(json.dumps(dict(meta, partial=True)))
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                report.main([tmp])
+            self.assertTrue((done / 'summary.json').is_file())
+            self.assertFalse((running / 'summary.json').exists())
+            self.assertIn('02-running', err.getvalue())
+
     def test_state_and_peering_parsing(self):
         doc = {'services': {'default': {'namespace_tree': {'full_namespace': [], 'children': {
             'a': {'full_namespace': ['a'], 'publisher': 'x', 'children': {}},
@@ -247,6 +263,28 @@ class Report(unittest.TestCase):
         self.assertEqual(namespaces_in(doc), {'a'})
         rows = peer_rows({'peers': [{'host': '10.0.0.2', 'status': 'connected'}]}, {'10.0.0.2': 'r2'})
         self.assertEqual(rows[0]['peer'], 'r2')
+
+
+class EarlyMeta(unittest.TestCase):
+    def test_partial_meta_while_the_test_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Run(deployment(), dict(type='fabric', scenario='steady', seconds=30), 't', tmp)
+            fab, seen = run.fab, {}
+            fab.up, fab.down, fab.ids, fab.reset, fab.clock = (lambda *a, **k: 1.0,) * 5
+            fab.now, fab.image_info = (lambda *a: 100.0), (lambda *a: {})
+            fab.exec = lambda *a, **k: type('R', (), {'stdout': 'aiomoqt 0\n'})()
+
+            def stream():
+                seen.update(json.loads((run.out / 'meta.json').read_text()))
+                return []
+            run.stream, run.collect = stream, run.write_meta
+            run.execute()
+            final = json.loads((run.out / 'meta.json').read_text())
+        self.assertTrue(seen['partial'])
+        self.assertNotIn('ended', seen)
+        self.assertEqual(seen['client_versions'], ['aiomoqt 0'])
+        self.assertNotIn('partial', final)
+        self.assertEqual(final['ended'], 100.0)
 
 
 if __name__ == '__main__':

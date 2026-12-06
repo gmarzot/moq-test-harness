@@ -250,9 +250,11 @@ stored only when it changed; `poll-net-*` holds interface counters; `cgroup.json
 each relay's and client's container CPU and memory, sampled every second on the
 host), each relay's log and final `/peering` and
 `/state`, the rendered stack, `meta.json` (images, versions, addresses) and
-`summary.json` from `./bin/fabric-report.py`. A `sessions` run adds
-`sessions-<node>.json`; a `config` run adds `config-check.json`, each case's exit
-status and output.
+`summary.json` from `./bin/fabric-report.py`. `meta.json` is first written once
+the fabric is up, with `"partial": true`, and rewritten whole when the test
+ends; the report skips a folder whose `meta.json` is still partial. A `sessions`
+run adds `sessions-<node>.json`; a `config` run adds `config-check.json`, each
+case's exit status and output.
 
 Polling a relay's control API is not free and can change what it measures:
 `peering_poll_s` sets the rate, and the steady scenario polls every 5 s.
@@ -289,11 +291,11 @@ implementation, and shows:
 - **Events**: the scenario's events beside what the data shows: a session lost or regained, a viewer moving
   onto a new path, a stall and its loss.
 
-Live mode starts once the test's `meta.json` exists. It reads that file and `faults.jsonl` from the test's
-results folder. It follows the clients' logs and the pollers' files on the Docker host, or on every VM, with a
-niced `tail -F` over the harness's ssh connections. It starts nothing on a host, and it moves to the next test
-when one starts. Replay has a scrubber, 1×–10× speeds, space to pause, ←/→ to step 5 s and T to switch light
-and dark.
+Live mode starts once the test's fabric is up and its partial `meta.json` exists. It reads that file and
+`faults.jsonl` from the test's results folder. It follows the clients' logs and the pollers' files on the Docker
+host, or on every VM, with a niced `tail -F` over the harness's ssh connections. It starts nothing on a host, and
+it moves to the next test when one starts. Replay has a scrubber, 1×–10× speeds, space to pause, ←/→ to step
+5 s and T to switch light and dark.
 
 The path is inferred from link rates, so it assumes one track per test.
 

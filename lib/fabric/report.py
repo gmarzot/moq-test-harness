@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import re
 import statistics
+import sys
 
 from fabric import adapter as adapters
 from fabric import topology
@@ -1232,6 +1233,9 @@ def main(paths):
         arg = Path(arg)
         runs = [arg] if (arg / 'meta.json').is_file() else sorted(m.parent for m in arg.glob('*/meta.json'))
         for run in runs:
+            if json.loads((run / 'meta.json').read_text()).get('partial'):
+                print(f'{run}: still running or cut short (partial meta.json); skipped', file=sys.stderr)
+                continue
             summary = analyze(run)
             (run / 'summary.json').write_text(json.dumps(summary, indent=1) + '\n')
             print(text(summary))
