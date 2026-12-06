@@ -13,6 +13,7 @@ import statistics
 from fabric import adapter as adapters
 from fabric import topology
 from fabric.moqx_peering import namespaces_in
+import telemetry
 
 SEND = re.compile(r'TRACE: MOQT send: object (\d+)\.(\d+) alias=\d+ (\d+) bytes')
 RECV = re.compile(r'TRACE: MOQT stream\(\d+\): object (\d+)\.(\d+) alias=\d+ \d+ bytes status=(\S+)')
@@ -327,6 +328,79 @@ def population(run_dir, name, opts, slo_ms):
                 ok=bool(steady) and len(good) >= 0.95 * len(steady) and rc == 0)
 
 
+def usage(series, t0, t1):
+    """{cores_mean, cores_peak, mem_peak_mib} from [(t, CPU seconds or None, memory bytes or None)] within t0-t1,
+    or None. A counter that falls (a restart) counts again from zero; the peak is over spans of a second or more."""
+    pts = [p for p in series if t0 <= p[0] <= t1 and p[1] is not None]
+    if len(pts) < 2 or pts[-1][0] <= pts[0][0]:
+        return None
+    used = span_used = 0.0
+    peak, prev, span_t = 0.0, None, None
+    for t, c, _ in (p for p in series if t0 <= p[0] <= t1):
+        if c is None:
+            prev = None
+            continue
+        if prev is None:
+            span_t, span_used = t, 0.0
+        else:
+            inc = c - prev if c >= prev else c
+            used += inc
+            span_used += inc
+            if t - span_t >= 1:
+                peak = max(peak, span_used / (t - span_t))
+                span_t, span_used = t, 0.0
+        prev = c
+    mem = [m for _, _, m in pts if m is not None]
+    return dict(cores_mean=r3(used / (pts[-1][0] - pts[0][0])), cores_peak=r3(peak),
+                mem_peak_mib=round(max(mem) / 2**20, 1) if mem else None)
+
+
+def cpu_series(run_dir):
+    """{name: (basis, series)} for usage(): each relay process (or whole host) on VMs, each container on Docker."""
+    out = {}
+    for path in sorted(Path(run_dir).glob('monitor-*.jsonl')):
+        rows = [json.loads(x) for x in path.read_text().splitlines() if x.strip()]
+        hz = next((r['clock_ticks'] for r in rows if r.get('type') == 'metadata'), 100)
+        rows = [r for r in rows if 'cpu' in r and 't_wall' in r]
+        if any((r.get('comm') or {}).get('count') for r in rows):
+            series = []
+            for r in rows:
+                c = r.get('comm') or {}
+                running = c.get('count')
+                series.append((r['t_wall'], c['ticks'] / hz if running else None, c['rss_bytes'] if running else None))
+            out[path.stem[len('monitor-'):]] = ('process', series)
+        elif rows:
+            series = []
+            for r in rows:
+                total, idle = telemetry.cpu(r['cpu'])['cpu']
+                series.append((r['t_wall'], (total - idle) / hz, None))
+            out[path.stem[len('monitor-'):]] = ('host', series)
+    path = Path(run_dir) / 'cgroup.jsonl'
+    if path.is_file():
+        for raw in path.read_text().splitlines():
+            try:
+                row = json.loads(raw)
+            except ValueError:
+                continue
+            for n, v in row.get('cg', {}).items():
+                point = (row['t'], v[0] / 1e6, v[1]) if v else (row['t'], None, None)
+                out.setdefault(n, ('container', []))[1].append(point)
+    return out
+
+
+def costs(run_dir, order, sent):
+    """{name: {basis, cores_mean, cores_peak, mem_peak_mib}} over the publisher's sends: relays first."""
+    times = sorted(sent.values())
+    t0, t1 = (times[0], times[-1]) if times else (float('-inf'), float('inf'))
+    found = cpu_series(run_dir)
+    out = {}
+    for n in [n for n in order if n in found] + sorted(set(found) - set(order)):
+        u = usage(found[n][1], t0, t1)
+        if u:
+            out[n] = dict(basis=found[n][0], **u)
+    return out
+
+
 def media(run_dir, name):
     """One sub_media --analyze late joiner: time to catalog and to each track's first frame, a refused catalog
     joining FETCH, and its summary."""
@@ -596,6 +670,9 @@ def analyze(run_dir):
         pops[f.stem] = population(run_dir, f.stem, meta.get('options') or {}, slo)
     if pops:
         out['populations'] = pops
+    cost = costs(run_dir, order, sent)
+    if cost:
+        out['cost'] = cost
     medias = {f.stem: media(run_dir, f.stem) for f in sorted(run_dir.glob('media-*.log'))}
     if medias:
         out['media'] = medias
@@ -1095,6 +1172,12 @@ def text(summary):
     for name, p in (s.get('populations') or {}).items():
         lines_.append(f'  {name}: target {p["target"]}, {p["good"]}/{p["steady"]} steady samples at the gate, '
                       f'p90 max {p["p90_max_ms"]} ms, rx min {p["rx_mbps_min"]} Mbps, exit {p["rc"]}')
+    if s.get('cost'):
+        lines_.append("  CPU cores mean/peak and peak memory over the publisher's sends:")
+        for name, c in s['cost'].items():
+            mem = '-' if c['mem_peak_mib'] is None else f'{c["mem_peak_mib"]:.0f}'
+            lines_.append(f'    {name:<12}{c["cores_mean"]:.2f}/{c["cores_peak"]:.2f} cores {mem:>7} MiB  '
+                          f'({c["basis"]})')
     for name, m in (s.get('media') or {}).items():
         refused = f'; catalog joining FETCH refused ({m["fetch_refused"]})' if m.get('fetch_refused') else ''
         lines_.append(f'  {name}: catalog {m["catalog_ms"]} ms, first frames {m["first_frame_ms"]}, tracks {m["tracks"]}'
