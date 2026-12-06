@@ -2,8 +2,9 @@
 
 A contribution deployment names a provider and its nodes: three namespaces (src, wan, dst) on one
 Docker host, or two VMs (src, dst) reached over ssh, each with the address its peer dials; a suite lists
-lanes, profiles and the parameters to sweep; a scenario sets the run shape (length, join window,
-source mode). Each file is found over the MOQBENCH_CONFIG folders, like every other config.
+lanes, profiles and the parameters to sweep, and may declare file sources (recorded TS files) by name;
+a scenario sets the run shape (length, join window, source mode). Each file is found over the
+MOQBENCH_CONFIG folders, like every other config.
 """
 import ipaddress
 import re
@@ -27,7 +28,7 @@ TEST_KEYS = {'type', 'lanes', 'profiles', 'source', 'scenario', 'repeats', 'plac
              'msfts_packets', 'msfts_subgroup_ms', 'pub_cc_options', 'sub_deadline', 'capture_ts', 'srt_latency_ms',
              'srt_oheadbw', 'draft'}
 CAPTURES = ('none', 'headers', 'full')
-SUITE_KEYS = {'description', 'requires', 'test', 'lane'}
+SUITE_KEYS = {'description', 'requires', 'test', 'lane', 'file_source'}
 SCENARIO_KEYS = {'description', 'seconds', 'join_s', 'drain_s', 'source_mode', 'gap_ms', 'break_ms',
                  'calibration_s', 'soak'}
 SCENARIO_DEFAULTS = dict(seconds=300, join_s=10, drain_s=5, source_mode='file', gap_ms=50, break_ms=200,
@@ -101,7 +102,7 @@ def load_deployment(name, root=config.ROOT):
 
 
 class Test:
-    def __init__(self, data, where, lane_opts):
+    def __init__(self, data, where, lane_opts, file_sources=None):
         config.only_keys(where, data, TEST_KEYS)
         if data.get('type') != 'contribution':
             raise config.ConfigError(f'{where}: type must be contribution')
@@ -117,8 +118,10 @@ class Test:
         self.profiles = data.get('profiles') or []
         if not self.profiles:
             raise config.ConfigError(f'{where}: profiles names at least one profile')
-        if self.source not in sources.TIERS:
-            raise config.ConfigError(f'{where}: source is one of {", ".join(sorted(sources.TIERS))}')
+        self.file_sources = file_sources or {}
+        if self.source not in sources.TIERS and self.source not in self.file_sources:
+            raise config.ConfigError(f'{where}: source is one of {", ".join(sorted(sources.TIERS))} or a '
+                                     f'[file_source.<name>] of the suite')
         if self.placement not in PLACEMENTS:
             raise config.ConfigError(f'{where}: placement is last-mile or first-mile')
         if self.relay not in RELAYS:
@@ -176,6 +179,10 @@ class Test:
         self.suffix = data.get('suffix', '')
         self.lane_opts = lane_opts
 
+    def file_source(self):
+        """The test's FileSource, unresolved, or None for a synthetic tier."""
+        return self.file_sources.get(self.source)
+
     def budgets(self, rtt_ms):
         """Latency budgets D in ms for a profile: multiples of max(RTT, floor), plus the fixed budgets."""
         base = max(rtt_ms, self.rtt_floor_ms)
@@ -194,7 +201,10 @@ class Suite:
         self.name = name
         self.description = data.get('description', '')
         lane_opts = data.get('lane', {})
-        self.tests = [Test(t, f'{where}: test {i}', lane_opts) for i, t in enumerate(data.get('test') or [], 1)]
+        from contrib import sources
+        self.file_sources = sources.parse_file_sources(f'{where}: file_source', data.get('file_source'))
+        self.tests = [Test(t, f'{where}: test {i}', lane_opts, self.file_sources)
+                      for i, t in enumerate(data.get('test') or [], 1)]
         if not self.tests:
             raise config.ConfigError(f'{where}: no tests')
 
@@ -212,7 +222,9 @@ def load_scenario(name, root=config.ROOT):
     out = dict(SCENARIO_DEFAULTS, **data)
     if out['source_mode'] not in ('file', 'live'):
         raise config.ConfigError(f'{where}: source_mode is file or live')
-    for key in ('seconds', 'join_s', 'calibration_s'):
+    for key in ('seconds', 'calibration_s'):
         config.positive_int(where, key, out[key])
+    if not (isinstance(out['join_s'], int) and not isinstance(out['join_s'], bool) and out['join_s'] >= 0):
+        raise config.ConfigError(f'{where}: join_s is whole seconds, 0 only for file sources')
     out['name'] = name
     return out

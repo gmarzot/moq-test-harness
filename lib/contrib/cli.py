@@ -85,14 +85,15 @@ def cmd_run(a):
     host = dict(calibrate.host_info(prov), topology=topo)
     (root / 'host.json').write_text(json.dumps(host, indent=1) + '\n')
     print(f'host: {json.dumps(host)}', flush=True)
-    feature_cache, summaries, status = {}, [], 0
+    feature_cache, source_cache, summaries, status = {}, {}, [], 0
     try:
         for k, (test, lane, prof, repeat, variant) in enumerate(cells(suite, a), 1):
             scenario = spec.load_scenario(a.scenario or test.scenario)
             if a.seconds:
                 scenario = dict(scenario, seconds=a.seconds)
             features = run.probe_features(prov, lane, feature_cache)
-            why = lane.pending(features, variant)
+            source, why = run.cell_source(prov, test, lane, source_cache)
+            why = why or run.anchor_pending(prov, prof, source) or lane.pending(features, variant)
             if lane.name == 'moqt-aiomoqt-dual' and not test.dual_path:
                 why = 'needs dual_path = true'
             if not why and hasattr(prov, 'pending'):
@@ -103,7 +104,7 @@ def cmd_run(a):
                 summaries.append(dict(label=label, lane=lane.name, profile=prof.id, variant=variant,
                                       repeat=repeat, verdict='PENDING', reason=why))
                 continue
-            cell = run.Cell(prov, test, scenario, lane, prof, variant, repeat, label, root, features)
+            cell = run.Cell(prov, test, scenario, lane, prof, variant, repeat, label, root, features, source)
             s = cell.execute()
             summaries.append(s)
             print(report.line(s), flush=True)

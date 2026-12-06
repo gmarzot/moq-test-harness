@@ -15,7 +15,12 @@ tracking and the unimpaired RTT before and after the run.
 
 With capture_ts set, the source tap and the arrival outputs (raw, out; not the playout buffers) keep
 their TS bytes and per-datagram receive times for `contrib regrade`.
+
+A file source plays once from an anchor ANCHOR_LEAD_S ahead on the src host's CLOCK_MONOTONIC; its
+events are timed from the anchor (at_s from the first source datagram), and on docker the wan
+actions run in a waiter inside wan, timed on the same clock. The run lasts the file plus drain_s.
 """
+import dataclasses
 import gzip
 import json
 from pathlib import Path
@@ -25,16 +30,79 @@ import shutil
 import threading
 import time
 
-from contrib import lanes, profiles, report, sources
+import config
+from contrib import emu as emulator, lanes, profiles, report, sources
 from contrib.lanes import Proc
 
 STAGES = ('relay', 'receiver', 'sender', 'source', 'subscriber')
 SNAPLEN = {'headers': 96, 'full': 0}
+ANCHOR_LEAD_S = 3.0
+CLOCK_CMD = "python3 -c 'import time; print(time.monotonic(), time.time())'"
 
 
-def source_seconds(scenario, profile, test):
+def source_seconds(scenario, profile, test, tier=None):
+    """(measured seconds, synthetic fixture length or None). A file source is measured from join_s to its
+    end; seconds and run_s do not apply to it."""
+    if isinstance(tier, sources.FileSource):
+        seconds = tier.duration_s - scenario['join_s']
+        if seconds <= 0:
+            raise config.ConfigError(f'file source {tier.name}: {tier.duration_s:.3f} s is not longer than join_s')
+        return seconds, None
+    if scenario['join_s'] < 1:
+        raise config.ConfigError(f'scenario {scenario.get("name")}: join_s = 0 needs a file source')
     seconds = max(test.seconds or scenario['seconds'], profile.run_s)
     return seconds, int(scenario['join_s'] + seconds + scenario['drain_s'] + 10)
+
+
+def resolve_file_source(prov, src):
+    """The FileSource with its size, mux_bps (measured from the PCRs when the suite leaves it out) and
+    duration, after checking the file is in the sources folder with its sha256. Never encodes."""
+    folder = f'{prov.work}/sources'
+    path = shlex.quote(f'{folder}/{src.filename}')
+    if prov.sh(f'test -s {path}', check=False).returncode:
+        raise RuntimeError(f'file source {src.name}: {folder}/{src.filename} is missing; copy the recording '
+                           'there (a file source is never encoded)')
+    r = prov.sh(f'sha256sum {path}', check=False)
+    digest = r.stdout.split()[0] if r.returncode == 0 and r.stdout.split() else ''
+    if digest != src.sha256:
+        raise RuntimeError(f'file source {src.name}: {folder}/{src.filename} has sha256 {digest or "?"}, '
+                           f'not {src.sha256}')
+    size = int(prov.sh(f'stat -c %s {path}').stdout.strip())
+    mux, origin = src.mux_bps, 'config'
+    if not mux:
+        r = prov.sh(sources.scan_cmd(prov.image('tools'), folder, src.filename), check=False, timeout=900)
+        try:
+            mux = sources.mux_from_scan(sources.scan_text(r.stdout))
+        except (ValueError, IndexError) as exc:
+            raise RuntimeError(f'file source {src.name}: cannot measure mux_bps from its PCRs ({exc}); '
+                               f'set mux_bps: {(r.stdout + r.stderr)[-300:]}') from None
+        origin = 'pcr'
+    return dataclasses.replace(src, mux_bps=mux, mux_from=origin, size=size, duration_s=size * 8 / mux)
+
+
+def cell_source(prov, test, lane, cache):
+    """(source tier or resolved FileSource, why the cell cannot run or None); file sources resolve once
+    per run through cache."""
+    src = test.file_source()
+    if src is None:
+        return (sources.TIERS['h264-20m'] if lane.codec == 'h264' else sources.TIERS[test.source]), None
+    if src.name not in cache:
+        cache[src.name] = resolve_file_source(prov, src)
+    src = cache[src.name]
+    if lane.codec == 'h264' and src.codec != 'h264':
+        return src, f'{lane.name} needs an H.264 source; file source {src.name} is {src.codec}'
+    return src, None
+
+
+def anchor_pending(prov, profile, tier):
+    """Why a profile's anchored events cannot run with this source and provider, or None."""
+    if not profile.drop_points():
+        return None
+    if not isinstance(tier, sources.FileSource):
+        return 'drop events need a file source'
+    if not getattr(prov.emulator(tier.mux_bps), 'anchored', False):
+        return 'drop events need the docker provider'
+    return None
 
 
 def ensure_source(prov, tier, length_s):
@@ -62,13 +130,15 @@ def probe_features(prov, lane, cache):
 
 
 class Cell:
-    def __init__(self, prov, test, scenario, lane, profile, variant, repeat, label, out_root, features=None):
+    def __init__(self, prov, test, scenario, lane, profile, variant, repeat, label, out_root, features=None,
+                 source=None):
         self.prov, self.test, self.scen = prov, test, scenario
         self.lane, self.profile, self.variant, self.repeat = lane, profile, variant, repeat
         self.label = label
         self.out = Path(out_root) / label
-        self.tier = sources.TIERS['h264-20m'] if lane.codec == 'h264' else sources.TIERS[test.source]
-        self.seconds, self.length = source_seconds(scenario, profile, test)
+        self.tier = source or (sources.TIERS['h264-20m'] if lane.codec == 'h264' else sources.TIERS[test.source])
+        self.file_source = isinstance(self.tier, sources.FileSource)
+        self.seconds, self.length = source_seconds(scenario, profile, test, self.tier)
         slot = profile.forward.slot_ms
         self.ctx = lanes.Ctx(paths=prov.paths, placement=test.placement, tier=self.tier, rtt_ms=profile.rtt_ms,
                              variant=variant, playout_ms=list(test.playout_ms),
@@ -184,15 +254,43 @@ class Cell:
             except (RuntimeError, ValueError):
                 pass
 
+    def anchor(self):
+        """(anchor on the src host's CLOCK_MONOTONIC, the same on CLOCK_REALTIME, the same on this
+        process's monotonic clock to within one exec), ANCHOR_LEAD_S from now."""
+        c0 = time.monotonic()
+        rc, out = self.prov.exec('src', CLOCK_CMD)
+        c1 = time.monotonic()
+        try:
+            mono, real = map(float, out.split()[-2:])
+        except ValueError:
+            raise RuntimeError(f'src: cannot read the clock: {out[-300:]}') from None
+        return dict(mono=mono + ANCHOR_LEAD_S, real=real + ANCHOR_LEAD_S, local=c1 + ANCHOR_LEAD_S,
+                    lead_s=ANCHOR_LEAD_S, exec_ms=round((c1 - c0) * 1e3, 3))
+
+    def first_datagram(self, anchor):
+        """The input tap's first datagram against the anchor, on the tap's clock."""
+        f = self.out / 'in-summary.json'
+        try:
+            first = json.loads(f.read_text()).get('first_ns')
+        except (OSError, ValueError):
+            return None
+        if not first:
+            return None
+        ref = anchor['real'] if self.wall else anchor['mono']
+        return dict(ns=first, clock='realtime' if self.wall else 'monotonic',
+                    offset_ms=round((first / 1e9 - ref) * 1e3, 3))
+
     def execute(self):
         prov = self.prov
         self.out.mkdir(parents=True, exist_ok=True)
         run_dir = prov.run_dir(self.label, self.out)
         bin_dir = prov.bin_dir()
-        live = self.scen['source_mode'] == 'live'
+        live = self.scen['source_mode'] == 'live' and not self.file_source
         if live:
             folder, name = None, 'live'
             prov.sh(f'mkfifo {shlex.quote(run_dir)}/source.fifo')
+        elif self.file_source:
+            folder, name = f'{prov.work}/sources', self.tier.filename
         else:
             folder, name = ensure_source(prov, self.tier, self.length)
         for fname, text in self.lane.files(self.ctx).items():
@@ -201,7 +299,7 @@ class Cell:
         meta = dict(label=self.label, lane=self.lane.name, variant=self.variant, repeat=self.repeat,
                     profile=self.profile.summary(self.tier.mux_bps), profile_id=self.profile.id,
                     rtt_ms=self.profile.rtt_ms, placement=self.test.placement, ingest=self.test.ingest,
-                    source=dict(tier=self.tier.name, mux_bps=self.tier.mux_bps, file=name, codec=self.tier.codec),
+                    source=self.source_meta(name),
                     seconds=self.seconds, join_s=self.scen['join_s'], break_ms=self.scen['break_ms'],
                     budgets_ms=self.test.budgets(self.profile.rtt_ms),
                     playout_ms=self.ctx.playout_ms, features=self.ctx.features, taps=list(self.lane.taps(self.ctx)),
@@ -216,6 +314,7 @@ class Cell:
         sampler = threading.Thread(target=self.sample_emulator, args=(emu, stop), daemon=True)
         procs = []
         timeline = None
+        anchored = False
         try:
             sampler.start()
             helpers = self.helpers()
@@ -234,21 +333,37 @@ class Cell:
             meta['commands'] = {p.name: dict(ns=p.ns, image=prov.image(p.image), cmd=p.cmd, env=p.env)
                                 for p in helpers + ordered}
             t_source = None
+            actions = local = None
             for p in ordered:
                 if p.stage == 'subscriber' and t_source is not None:
                     while time.monotonic() < t_source + 3:
                         time.sleep(0.1)
+                if p.stage == 'source' and self.file_source:
+                    anchor = meta['anchor'] = self.anchor()
+                    actions = self.profile.timeline(self.tier.duration_s)
+                    local = actions
+                    if emu.anchored:
+                        local = [a for a in actions if a[1] not in emulator.WAN_ACTIONS]
+                        emu.start_anchored([a for a in actions if a[1] in emulator.WAN_ACTIONS], anchor['mono'])
+                        anchored = True
+                    p.cmd = sources.play_cmd(name, anchor['mono'])
+                    meta['commands']['source']['cmd'] = p.cmd
                 n = prov.start(p, run_dir, bin_dir, self.cid(p), sources_dir=folder)
                 procs.append((p, n))
                 self.names.append((n, p.name))
                 if p.stage == 'source':
-                    t_source = time.monotonic()
-                    meta['source_started'] = time.time()
+                    if self.file_source:
+                        t_source = anchor['local']
+                        meta['source_started'] = anchor['real']
+                    else:
+                        t_source = time.monotonic()
+                        meta['source_started'] = time.time()
                 time.sleep(p.settle_s)
-            actions = self.profile.timeline(self.seconds, start_s=self.scen['join_s'])
+            if actions is None:
+                actions = local = self.profile.timeline(self.seconds, start_s=self.scen['join_s'])
             meta['events_planned'] = [dict(t_s=t, action=a, **args) for t, a, args in actions]
             timeline = threading.Thread(target=emu.run_timeline,
-                                        args=(actions, t_source, str(self.out / 'faults.jsonl'), stop.is_set,
+                                        args=(local, t_source, str(self.out / 'faults.jsonl'), stop.is_set,
                                               self.cross_handlers(run_dir, bin_dir)),
                                         daemon=True)
             timeline.start()
@@ -263,6 +378,8 @@ class Cell:
             stop.set()
             if timeline:
                 timeline.join(timeout=10)
+            if anchored:
+                emu.finish_anchored(str(self.out / 'faults.jsonl'), wait_s=1.0)
             meta['ended'] = time.time()
             lane_names = [n for _, n in reversed(procs)]
             prov.stop(lane_names)
@@ -282,10 +399,22 @@ class Cell:
             if self.test.capture != 'none':
                 self.compress_captures()
             (self.out / 'emu-samples.jsonl').write_text(''.join(json.dumps(s) + '\n' for s in self.samples))
+            if 'anchor' in meta:
+                feed = self.out / 'source-feed.json'
+                if feed.is_file():
+                    meta['anchor']['feed'] = json.loads(feed.read_text())
+                meta['first_datagram'] = self.first_datagram(meta['anchor'])
             (self.out / 'meta.json').write_text(json.dumps(meta, indent=1, default=str) + '\n')
         summary = report.analyze(self.out)
         (self.out / 'summary.json').write_text(json.dumps(summary, indent=1) + '\n')
         return summary
+
+    def source_meta(self, name):
+        t = self.tier
+        out = dict(tier=t.name, mux_bps=t.mux_bps, file=name, codec=t.codec)
+        if self.file_source:
+            out.update(kind='file', sha256=t.sha256, size=t.size, duration_s=round(t.duration_s, 6), mux_from=t.mux_from)
+        return out
 
     def cid(self, proc):
         return f'{self.label.split("-", 1)[0]}-{proc.name}'

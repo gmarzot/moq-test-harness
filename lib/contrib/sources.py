@@ -3,8 +3,18 @@
 The primary tier is 1080p25 MPEG-2 at 17 Mb/s with MPEG-1 Layer II audio in a 20 Mb/s null-padded
 multiplex: 1 s closed GOP, PAT/PMT every 100 ms, PCR every 20 ms. The H.264 tier has the same
 structure for lanes that repackage H.264 (LOC).
+
+A file source is a recorded TS a suite declares by name, file and sha256. It is never encoded: it
+must already be in the sources folder with that digest. It plays once, from a scheduled anchor on
+CLOCK_MONOTONIC: tsp starts first, reading a FIFO, and a feeder writes the file into it at the anchor,
+so tsp's start-up does not delay the first datagram.
 """
 from dataclasses import dataclass
+import json
+import re
+import shlex
+
+import config
 
 GROUP_IN = '239.79.0.1'
 PORT_IN = 5000
@@ -46,6 +56,140 @@ TIERS = {t.name: t for t in (
     Tier('mpeg2-40m', 'mpeg2v', '1920x1080', 36000, 40_000_000),
     Tier('h264-20m', 'h264', '1920x1080', 17000, 20_000_000, audio='aac'),
 )}
+
+
+CODECS = ('mpeg2v', 'h264')
+FILE_SOURCE_KEYS = {'file', 'sha256', 'codec', 'mux_bps'}
+PCR_WRAP = (1 << 33) * 300
+
+
+@dataclass(frozen=True)
+class FileSource:
+    """A recorded TS; mux_bps from the suite or, when left out, measured from its PCRs on resolve."""
+    name: str
+    filename: str
+    sha256: str
+    codec: str = 'mpeg2v'
+    mux_bps: int = None
+    mux_from: str = 'config'
+    size: int = None
+    duration_s: float = None
+
+    @property
+    def pps(self):
+        return self.mux_bps / (1316 * 8)
+
+    def file(self, seconds=None):
+        return self.filename
+
+
+def parse_file_sources(where, table):
+    """{name: FileSource} from a suite's [file_source.<name>] tables."""
+    out = {}
+    for name, data in (table or {}).items():
+        at = f'{where}.{name}'
+        if not isinstance(data, dict):
+            raise config.ConfigError(f'{at}: a file source is a table')
+        config.only_keys(at, data, FILE_SOURCE_KEYS)
+        if name in TIERS:
+            raise config.ConfigError(f'{at}: {name} is a synthetic tier')
+        f = data.get('file')
+        if not (isinstance(f, str) and re.fullmatch(r'[A-Za-z0-9._-]+', f) and not f.startswith('.')):
+            raise config.ConfigError(f'{at}: file is a file name in the sources folder')
+        digest = data.get('sha256')
+        if not (isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest)):
+            raise config.ConfigError(f'{at}: sha256 is the file\'s SHA-256, 64 lowercase hex digits')
+        codec = data.get('codec', 'mpeg2v')
+        if codec not in CODECS:
+            raise config.ConfigError(f'{at}: codec is one of {", ".join(CODECS)}')
+        mux = data.get('mux_bps')
+        if mux is not None and not (isinstance(mux, int) and not isinstance(mux, bool) and 100_000 <= mux <= 1_000_000_000):
+            raise config.ConfigError(f'{at}: mux_bps is the multiplex rate in bit/s; leave it out to measure it from the PCRs')
+        out[name] = FileSource(name, f, digest, codec, mux)
+    return out
+
+
+# Prints {packets, pcr_pid, first_pcr, last_pcr, first_pkt, last_pkt} of the TS file argv[1]: the first PID
+# that carries a PCR, and its first and last PCRs (27 MHz) with their packet indices.
+SCAN_PY = r'''
+import json, sys
+pid = first = last = None
+n = first_pkt = last_pkt = 0
+with open(sys.argv[1], 'rb') as f:
+    while True:
+        p = f.read(188)
+        if len(p) < 188:
+            break
+        if p[0] == 0x47 and p[3] & 0x20 and p[4] >= 7 and p[5] & 0x10:
+            this = ((p[1] & 0x1f) << 8) | p[2]
+            if pid is None:
+                pid = this
+            if this == pid:
+                b = p[6:12]
+                pcr = ((b[0] << 25) | (b[1] << 17) | (b[2] << 9) | (b[3] << 1) | (b[4] >> 7)) * 300 + (((b[4] & 1) << 8) | b[5])
+                if first is None:
+                    first, first_pkt = pcr, n
+                last, last_pkt = pcr, n
+        n += 1
+print(json.dumps(dict(packets=n, pcr_pid=pid, first_pcr=first, last_pcr=last, first_pkt=first_pkt, last_pkt=last_pkt)))
+'''
+
+
+def scan_cmd(image, folder, name):
+    """Shell that runs SCAN_PY over a file in the sources folder, in the tools image."""
+    return (f'docker run --rm --network none -v {shlex.quote(folder)}:/sources:ro --entrypoint python3 '
+            f'{shlex.quote(image)} -c {shlex.quote(SCAN_PY)} /sources/{shlex.quote(name)}')
+
+
+def mux_from_scan(scan):
+    """The multiplex rate in bit/s between a scan's first and last PCR."""
+    span = ((scan.get('last_pcr') or 0) - (scan.get('first_pcr') or 0)) % PCR_WRAP
+    pkts = (scan.get('last_pkt') or 0) - (scan.get('first_pkt') or 0)
+    if scan.get('pcr_pid') is None or span <= 0 or pkts <= 0:
+        raise ValueError('no PCR span to measure the multiplex rate from')
+    return int(round(pkts * 188 * 8 * 27_000_000 / span))
+
+
+# The feeder: opens the FIFO (argv[3]) as tsp opens it, sleeps until the anchor (argv[1], CLOCK_MONOTONIC),
+# then writes the file (argv[2]) into it; its start and end go to argv[4] as JSON.
+FEED_PY = r'''
+import json, os, sys, time
+anchor, path, fifo, log = float(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+out = os.open(fifo, os.O_WRONLY)
+src = open(path, 'rb')
+buf = src.read(1 << 16)
+while True:
+    left = anchor - time.monotonic()
+    if left <= 0:
+        break
+    time.sleep(left - 0.002 if left > 0.003 else 0)
+t, r, n = time.monotonic(), time.time(), 0
+def note(**kw):
+    with open(log, 'w') as f:
+        json.dump(dict(anchor=anchor, start_mono=t, start_real=r, late_ms=round((t - anchor) * 1e3, 3), **kw), f)
+while buf:
+    view = memoryview(buf)
+    while view:
+        view = view[os.write(out, view):]
+    if not n:
+        note()
+    n += len(buf)
+    buf = src.read(1 << 16)
+os.close(out)
+note(bytes=n, end_mono=time.monotonic())
+'''
+FIFO = '/tmp/source.ts'
+
+
+def play_cmd(name, anchor, dest=f'{GROUP_IN}:{PORT_IN}'):
+    """Play /sources/<name> once from the anchor: tsp on a FIFO, the feeder writing into it at the anchor."""
+    feed = f'python3 -c {shlex.quote(FEED_PY)} {anchor!r} /sources/{shlex.quote(name)} {FIFO} /out/source-feed.json'
+    return f'mkfifo {FIFO} && {{ {tsp_cmd(FIFO, dest)} & {feed}; wait; }}'
+
+
+def scan_text(text):
+    """The scan's JSON from a command's output (its last line)."""
+    return json.loads(text.strip().splitlines()[-1])
 
 
 def tsp_cmd(path, dest=f'{GROUP_IN}:{PORT_IN}'):

@@ -13,7 +13,10 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'lib'))
 import config  # noqa: E402
-from contrib import emu, lanes, profiles, sources, spec, topology  # noqa: E402
+from contrib import cli, emu, lanes, profiles, run, sources, spec, topology  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+
+SHA = 'ab' * 32
 
 
 def drop_profile(points, direction='fwd', **extra):
@@ -123,6 +126,280 @@ class Knobs(unittest.TestCase):
                 make_test(**over)
         t = make_test()
         self.assertEqual((t.srt_latency_ms, t.srt_oheadbw, t.draft), (['budget'], ['auto'], [18]))
+
+
+def ts_file(path, mux_bps, packets, pcr_every=10, pid=0x100, start_pcr=0):
+    """A TS of null-ish packets with a PCR every pcr_every packets, paced at mux_bps."""
+    out = bytearray()
+    for n in range(packets):
+        if n % pcr_every == 0:
+            pcr = (start_pcr + round(n * 188 * 8 * 27_000_000 / mux_bps)) % sources.PCR_WRAP
+            base, ext = divmod(pcr, 300)
+            af = bytes([7, 0x10, (base >> 25) & 0xff, (base >> 17) & 0xff, (base >> 9) & 0xff, (base >> 1) & 0xff,
+                        ((base & 1) << 7) | 0x7e | (ext >> 8), ext & 0xff])
+            pkt = bytes([0x47, pid >> 8, pid & 0xff, 0x30]) + af
+        else:
+            pkt = bytes([0x47, 0x1f, 0xff, 0x10])
+        out += pkt + bytes(188 - len(pkt))
+    Path(path).write_bytes(bytes(out))
+
+
+def suite(**file_source):
+    data = dict(file_source={'clip': dict(dict(file='clip.ts', sha256=SHA), **file_source)},
+                test=[dict(type='contribution', lanes=['srt', 'moqt-aiomoqt-loc'], profiles=['fifo30-q35-rtt20'],
+                           source='clip')])
+    return spec.Suite('s', data, 's')
+
+
+class ShellProv:
+    """A provider whose work folder is local and whose shell is sh; the tools image runs as local python."""
+
+    def __init__(self, work):
+        self.work = str(work)
+        self.paths = topology.Paths('10.79.0.0/16')
+        self.cmds = []
+
+    def image(self, key):
+        return f'img-{key}'
+
+    def sh(self, script, check=True, timeout=300):
+        self.cmds.append(script)
+        if script.startswith('docker run'):
+            path = script.split()[-1].replace('/sources', f'{self.work}/sources')
+            return subprocess.run([sys.executable, '-c', sources.SCAN_PY, path], capture_output=True, text=True)
+        r = subprocess.run(['sh', '-c', script], capture_output=True, text=True)
+        if check and r.returncode:
+            raise RuntimeError(r.stderr)
+        return r
+
+
+class FileSources(unittest.TestCase):
+    def test_suite_declares_file_sources_tests_name_them(self):
+        st = suite(codec='h264', mux_bps=8_000_000)
+        src = st.tests[0].file_source()
+        self.assertEqual((src.name, src.filename, src.sha256, src.codec, src.mux_bps), ('clip', 'clip.ts', SHA, 'h264', 8_000_000))
+        self.assertIsNone(make_test().file_source())
+        self.assertIn('[file_source.<name>]', str(self.raises(dict(), 'clip')))
+
+    def raises(self, file_source, source='clip'):
+        with self.assertRaises(config.ConfigError) as cm:
+            spec.Suite('s', dict(file_source={'other': dict(file='o.ts', sha256=SHA)} if not file_source else file_source,
+                                 test=[dict(type='contribution', lanes=['srt'], profiles=['lan'], source=source)]), 's')
+        return cm.exception
+
+    def test_rejects(self):
+        for fs in (dict(sha256=SHA), dict(file='clip.ts'), dict(file='clip.ts', sha256='AB' * 32),
+                   dict(file='clip.ts', sha256=SHA[:-1]), dict(file='../clip.ts', sha256=SHA),
+                   dict(file='clip.ts', sha256=SHA, codec='hevc'), dict(file='clip.ts', sha256=SHA, mux_bps=20.5e6),
+                   dict(file='clip.ts', sha256=SHA, mux_bps=10), dict(file='clip.ts', sha256=SHA, loop=True)):
+            with self.subTest(fs=fs):
+                self.raises({'clip': fs})
+        self.raises({'mpeg2-20m': dict(file='clip.ts', sha256=SHA)}, 'mpeg2-20m')
+
+    def test_scenario_join_s_may_be_zero_for_a_file_source_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / 'scenarios' / 'contrib').mkdir(parents=True)
+            (Path(d) / 'scenarios' / 'contrib' / 'replay.toml').write_text('join_s = 0\ndrain_s = 3\n')
+            (Path(d) / 'scenarios' / 'contrib' / 'bad.toml').write_text('join_s = -1\n')
+            with mock.patch.dict(os.environ, {'MOQBENCH_CONFIG': d}):
+                scen = spec.load_scenario('replay')
+                with self.assertRaises(config.ConfigError):
+                    spec.load_scenario('bad')
+        prof = profiles.load('fifo30-q35-rtt20')
+        clip = sources.FileSource('clip', 'clip.ts', SHA, mux_bps=8_000_000, duration_s=12.5)
+        self.assertEqual(run.source_seconds(scen, prof, make_test(seconds=60), clip), (12.5, None))
+        self.assertEqual(run.source_seconds(dict(scen, join_s=2), prof, make_test(), clip), (10.5, None))
+        with self.assertRaises(config.ConfigError):
+            run.source_seconds(scen, prof, make_test(), sources.TIERS['mpeg2-20m'])
+        with self.assertRaises(config.ConfigError):
+            run.source_seconds(dict(scen, join_s=13), prof, make_test(), clip)
+        self.assertEqual(run.source_seconds(dict(scen, join_s=10, seconds=60), prof, make_test(), sources.TIERS['mpeg2-20m']),
+                         (60, 83))
+
+    def test_pcr_scan_measures_the_multiplex_rate(self):
+        with tempfile.TemporaryDirectory() as d:
+            for start in (0, sources.PCR_WRAP - 27_000_000 // 10):
+                ts_file(f'{d}/a.ts', 8_000_000, 2001, start_pcr=start)
+                r = subprocess.run([sys.executable, '-c', sources.SCAN_PY, f'{d}/a.ts'], capture_output=True, text=True)
+                scan = sources.scan_text(r.stdout)
+                self.assertEqual((scan['packets'], scan['pcr_pid'], scan['first_pkt'], scan['last_pkt']), (2001, 0x100, 0, 2000))
+                self.assertAlmostEqual(sources.mux_from_scan(scan), 8_000_000, delta=10)
+        with self.assertRaises(ValueError):
+            sources.mux_from_scan(dict(packets=10, pcr_pid=None))
+
+    def test_resolve_checks_presence_and_digest_and_never_encodes(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as d:
+            prov = ShellProv(d)
+            (Path(d) / 'sources').mkdir()
+            src = suite().tests[0].file_source()
+            with self.assertRaisesRegex(RuntimeError, 'missing; copy the recording there'):
+                run.resolve_file_source(prov, src)
+            ts_file(f'{d}/sources/clip.ts', 4_000_000, 4001)
+            with self.assertRaisesRegex(RuntimeError, f'has sha256 [0-9a-f]{{64}}, not {SHA}'):
+                run.resolve_file_source(prov, src)
+            digest = hashlib.sha256(Path(f'{d}/sources/clip.ts').read_bytes()).hexdigest()
+            got = run.resolve_file_source(prov, sources.FileSource('clip', 'clip.ts', digest))
+            self.assertEqual((got.mux_from, got.size), ('pcr', 4001 * 188))
+            self.assertAlmostEqual(got.mux_bps, 4_000_000, delta=10)
+            self.assertAlmostEqual(got.duration_s, 4001 * 188 * 8 / 4_000_000, places=3)
+            given = run.resolve_file_source(prov, sources.FileSource('clip', 'clip.ts', digest, mux_bps=5_000_000))
+            self.assertEqual((given.mux_from, given.mux_bps), ('config', 5_000_000))
+            self.assertFalse(any('ffmpeg' in c for c in prov.cmds))
+
+    def test_cell_source_and_pending(self):
+        clip = sources.FileSource('clip', 'clip.ts', SHA, mux_bps=8_000_000, duration_s=10.0)
+        test = suite().tests[0]
+        cache = {'clip': clip}
+        self.assertEqual(run.cell_source(None, test, lanes.LANES['srt'], cache), (clip, None))
+        _, why = run.cell_source(None, test, lanes.LANES['moqt-aiomoqt-loc'], cache)
+        self.assertIn('needs an H.264 source', why)
+        self.assertEqual(run.cell_source(None, make_test(), lanes.LANES['moqt-aiomoqt-loc'], {}),
+                         (sources.TIERS['h264-20m'], None))
+        docker = SimpleNamespace(emulator=lambda mux: SimpleNamespace(anchored=True))
+        vm = SimpleNamespace(emulator=lambda mux: SimpleNamespace(anchored=False))
+        drops = drop_profile([1000])
+        self.assertIsNone(run.anchor_pending(docker, drops, clip))
+        self.assertEqual(run.anchor_pending(docker, drops, sources.TIERS['mpeg2-20m']), 'drop events need a file source')
+        self.assertEqual(run.anchor_pending(vm, drops, clip), 'drop events need the docker provider')
+        self.assertIsNone(run.anchor_pending(vm, profiles.load('lan'), sources.TIERS['mpeg2-20m']))
+
+    def test_mux_rate_reaches_srt_and_repair_history(self):
+        clip = sources.FileSource('clip', 'clip.ts', SHA, mux_bps=12_000_000, duration_s=10.0)
+        _, tx = (p.cmd for p in lanes.LANES['srt'].procs(ctx(dict(D=200), tier=clip)))
+        self.assertIn('inputbw=1500000&', tx)
+        self.assertIn(f'-s:{int(clip.pps)} ', tx)
+        pub = lanes.LANES['moqt-aiomoqt-msfts'].pub_cmd(ctx(dict(pub_cc='bbr', repair=100), tier=clip), 'moqt://x')
+        self.assertIn(f'--fetch-history {lanes.REPAIR_HISTORY_S * 12_000_000 // 8}', pub)
+
+
+class Anchor(unittest.TestCase):
+    def test_play_cmd_starts_tsp_on_a_fifo_and_feeds_it_at_the_anchor(self):
+        cmd = sources.play_cmd('clip.ts', 1234.5678901)
+        self.assertTrue(cmd.startswith('mkfifo /tmp/source.ts && { tsp --buffer-size-mb 1 -I file /tmp/source.ts '
+                                       '-P regulate --pcr-synchronous -O ip --packet-burst 7 '))
+        self.assertIn(' 1234.5678901 /sources/clip.ts /tmp/source.ts /out/source-feed.json; wait; }', cmd)
+
+    def test_feeder_writes_the_file_from_the_anchor(self):
+        import time
+        with tempfile.TemporaryDirectory() as d:
+            data = os.urandom(300_000)
+            Path(f'{d}/in.ts').write_bytes(data)
+            os.mkfifo(f'{d}/fifo')
+            reader = subprocess.Popen(['sh', '-c', f'cat {d}/fifo > {d}/out.ts'])
+            anchor = time.monotonic() + 0.3
+            subprocess.run([sys.executable, '-c', sources.FEED_PY, repr(anchor), f'{d}/in.ts', f'{d}/fifo', f'{d}/feed.json'],
+                           check=True, timeout=20)
+            reader.wait(timeout=10)
+            self.assertEqual(Path(f'{d}/out.ts').read_bytes(), data)
+            feed = json.loads(Path(f'{d}/feed.json').read_text())
+            self.assertEqual(feed['bytes'], len(data))
+            self.assertGreaterEqual(feed['start_mono'], anchor)
+            self.assertLess(feed['late_ms'], 20)
+
+    def cell(self, d, exec_out='100.0 1700000000.0'):
+        clip = sources.FileSource('clip', 'clip.ts', SHA, mux_bps=8_000_000, duration_s=10.0, size=10_000_000)
+        prov = SimpleNamespace(paths=topology.Paths('10.79.0.0/16'), exec=lambda ns, cmd: (0, exec_out))
+        scen = dict(spec.SCENARIO_DEFAULTS, join_s=0, name='replay')
+        return run.Cell(prov, suite().tests[0], scen, lanes.LANES['srt'], profiles.load('fifo30-q35-rtt20'),
+                        dict(D=200), 0, 'r001-srt', d, source=clip)
+
+    def test_anchor_and_first_datagram(self):
+        with tempfile.TemporaryDirectory() as d:
+            c = self.cell(d)
+            self.assertEqual((c.seconds, c.length), (10.0, None))
+            a = c.anchor()
+            self.assertEqual((a['mono'], a['real'], a['lead_s']), (100.0 + run.ANCHOR_LEAD_S, 1700000000.0 + run.ANCHOR_LEAD_S,
+                                                                   run.ANCHOR_LEAD_S))
+            self.assertIsNone(c.first_datagram(a))
+            c.out.mkdir(parents=True)
+            (c.out / 'in-summary.json').write_text(json.dumps(dict(first_ns=103_001_500_000)))
+            self.assertEqual(c.first_datagram(a), dict(ns=103_001_500_000, clock='monotonic', offset_ms=1.5))
+            c.wall = True
+            (c.out / 'in-summary.json').write_text(json.dumps(dict(first_ns=1_700_000_003_000_250_000)))
+            self.assertEqual(c.first_datagram(a)['offset_ms'], 0.25)
+            m = c.source_meta('clip.ts')
+            self.assertEqual((m['kind'], m['tier'], m['mux_bps'], m['duration_s'], m['sha256']), ('file', 'clip', 8_000_000, 10.0, SHA))
+            with self.assertRaises(RuntimeError):
+                self.cell(d, exec_out='oops').anchor()
+
+
+class FakeEmu:
+    anchored = True
+
+    def __init__(self):
+        self.calls = []
+
+    def __getattr__(self, name):
+        def call(*args, **kw):
+            self.calls.append((name, args))
+            return {'counters': {}, 'qdisc_stats': [], 'leftovers': []}.get(name)
+        return call
+
+
+class FakeProv:
+    def __init__(self, emu_):
+        self.paths, self.emu, self.started = topology.Paths('10.79.0.0/16'), emu_, []
+        self.work = '/w'
+
+    def run_dir(self, label, out):
+        return str(out)
+
+    def bin_dir(self):
+        return '/bin'
+
+    def emulator(self, mux):
+        return self.emu
+
+    def image(self, key):
+        return key
+
+    def exec(self, ns, cmd):
+        return 0, '500.0 1700000000.0\n'
+
+    def start(self, proc, run_dir, bin_dir, cell, sources_dir=None):
+        self.started.append((proc.name, proc.cmd, sources_dir))
+        return cell
+
+    def state(self, name):
+        return {'Running': False, 'ExitCode': 0}
+
+    def logs(self, name):
+        return ''
+
+    def stop(self, *a, **k):
+        pass
+
+    remove = collect = stop
+
+
+class Execute(unittest.TestCase):
+    def test_a_file_source_cell_anchors_source_and_wan_events_on_one_deadline(self):
+        clip = sources.FileSource('clip', 'clip.ts', SHA, mux_bps=8_000_000, duration_s=4.0, size=4_000_000)
+        prof = profiles.parse(dict(id='t', rtt_ms=20, event=[dict(kind='drop', at_ms=[1500.5]),
+                                                             dict(kind='outage', at_s=2.25, for_ms=50),
+                                                             dict(kind='cross', at_s=1, for_s=1)]), 't')
+        fe = FakeEmu()
+        prov = FakeProv(fe)
+        scen = dict(spec.SCENARIO_DEFAULTS, join_s=0, drain_s=0, name='replay')
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(run.report, 'analyze', return_value={}):
+            c = run.Cell(prov, suite().tests[0], scen, lanes.LANES['srt'], prof, dict(D=200), 0, 'r001-srt', d, source=clip)
+            c.execute()
+            meta = json.loads((c.out / 'meta.json').read_text())
+        src = next(x for x in prov.started if x[0] == 'source')
+        self.assertEqual(src[1], sources.play_cmd('clip.ts', 500.0 + run.ANCHOR_LEAD_S))
+        self.assertEqual(src[2], '/w/sources')
+        calls = dict((n, a) for n, a in fe.calls)
+        wan, anchor = calls['start_anchored']
+        self.assertEqual(anchor, 500.0 + run.ANCHOR_LEAD_S)
+        self.assertEqual([(t, a) for t, a, _ in wan], [(1.5005, 'drop'), (2.25, 'outage_on'), (2.3, 'outage_off')])
+        local = calls['run_timeline'][0]
+        self.assertEqual([a for _, a, _ in local], ['cross_on', 'cross_off'])
+        self.assertIn('finish_anchored', calls)
+        self.assertEqual(meta['anchor']['mono'], 500.0 + run.ANCHOR_LEAD_S)
+        self.assertEqual(meta['source_started'], 1700000000.0 + run.ANCHOR_LEAD_S)
+        self.assertEqual((meta['seconds'], meta['join_s'], meta['source']['kind']), (4.0, 0, 'file'))
+        self.assertEqual([e['action'] for e in meta['events_planned']], ['cross_on', 'drop', 'cross_off', 'outage_on', 'outage_off'])
 
 
 class Wan:
