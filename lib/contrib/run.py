@@ -12,6 +12,9 @@ collection.
 
 On a VM deployment every tap stamps CLOCK_REALTIME, and each run's meta records both nodes' chrony
 tracking and the unimpaired RTT before and after the run.
+
+With capture_ts set, the source tap and the arrival outputs (raw, out; not the playout buffers) keep
+their TS bytes and per-datagram receive times for `contrib regrade`.
 """
 import gzip
 import json
@@ -84,8 +87,9 @@ class Cell:
         if self.wall:
             frames += ' --clock real'
         gap = self.scen['gap_ms']
+        cap_in = ' --capture in' if self.test.capture_ts else ''
         procs = [Proc('tap-in', 'src', 'tools',
-                      f'{bin_}/tstap.py --udp in={sources.GROUP_IN}:{sources.PORT_IN} {frames} --gap-ms {gap} --out /out'),
+                      f'{bin_}/tstap.py --udp in={sources.GROUP_IN}:{sources.PORT_IN} {frames} --gap-ms {gap}{cap_in} --out /out'),
                  Proc('clock-src', 'src', 'tools', f'{bin_}/clockprobe.py --out /out/clock-src.csv'),
                  Proc('clock-dst', 'dst', 'tools', f'{bin_}/clockprobe.py --out /out/clock-dst.csv'),
                  Proc('ss-dst', 'dst', 'tools', f'{bin_}/sampler.py --cmd ss="ss -uamn" --interval 1 --out /out/ss-dst.jsonl'),
@@ -93,6 +97,7 @@ class Cell:
         taps = self.lane.taps(self.ctx)
         if taps:
             specs = ' '.join(f'--udp {name}={g}:{p}' for name, (g, p, _) in taps.items())
+            specs += ''.join(f' --capture {name}' for name in self.ts_captures())
             procs.append(Proc('tap-out', 'dst', 'tools', f'{bin_}/tstap.py {specs} {frames} --gap-ms {gap} --out /out'))
             main = next(name for name in taps if name != 'raw')
             g, p, _ = taps[main]
@@ -116,6 +121,12 @@ class Cell:
                               f'{bin_}/sampler.py --url metrics=http://127.0.0.1:{lanes.ADMIN_PORT}/metrics '
                               f'--interval 1 --out /out/relay-admin.jsonl'))
         return procs
+
+    def ts_captures(self):
+        """Output taps whose TS bytes are kept: arrival outputs, not playout buffers."""
+        if not self.test.capture_ts:
+            return []
+        return [name for name, (_, _, buf) in self.lane.taps(self.ctx).items() if buf is None]
 
     def cross_handlers(self, run_dir, bin_dir):
         """Timeline handlers that start a cross flow's iperf3 client in src and stop it."""
@@ -212,7 +223,8 @@ class Cell:
                 self.names.append((prov.start(p, run_dir, bin_dir, self.cid(p), sources_dir=folder), p.name))
             time.sleep(1.0)
             lane_procs = self.lane.procs(self.ctx)
-            meta['capture'] = dict(mode=self.test.capture, qlog=self.capture_env(lane_procs, run_dir))
+            meta['capture'] = dict(mode=self.test.capture, qlog=self.capture_env(lane_procs, run_dir),
+                                   ts=['in', *self.ts_captures()] if self.test.capture_ts else [])
             source = [Proc('source', 'src', 'tools',
                            sources.tsp_cmd('/out/source.fifo' if live else f'/sources/{name}'), 'source')]
             if live:
