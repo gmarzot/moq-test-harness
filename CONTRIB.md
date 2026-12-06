@@ -236,7 +236,8 @@ scenario = "replay"       # e.g. join_s = 0, drain_s = 5
 - It plays once on a fixed cadence, not on its PCR: datagram k (7 TS, 1316 B) leaves at
   anchor + k x 1316 x 8 / `mux_bps`. Two seconds before the anchor (`PRELUDE_LEAD_S`) one datagram of
   the file's first PAT, its PMT and five nulls goes out, so a publisher that waits for its input's
-  program before connecting is subscribed when the stream starts. Taps capture that datagram but
+  program before connecting is subscribed when the stream starts; 50 null datagrams follow the file, so
+  a packager holding a partial object completes it. Taps capture the prelude but
   do not count a PAT/PMT/null-only datagram as the stream's start. The pacer's start and send lateness
   are in `source-feed.json`; `meta.json` has `anchor` and `first_datagram` (the input tap's first
   datagram against the anchor, in ms).

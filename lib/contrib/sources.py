@@ -152,10 +152,12 @@ def mux_from_scan(scan):
 
 
 # The pacer: argv = anchor (CLOCK_MONOTONIC s), file, group, port, mux_bps, prelude lead s, log JSON.
+# Null datagrams follow the file on the same cadence, so a packager holding a partial object completes it.
 PACE_PY = r'''
 import json, socket, sys, time
 anchor, path, host, port, bps, lead, log = sys.argv[1:8]
 anchor, port, bps, lead = float(anchor), int(port), int(bps), float(lead)
+TRAILER = 50
 data = open(path, 'rb').read()
 data = data[:len(data) // 188 * 188]
 
@@ -201,11 +203,15 @@ for k, i in enumerate(range(0, len(data), 7 * 188)):
         now = time.monotonic()
     sock.sendto(data[i:i + 7 * 188], (host, port))
     late.append(now - due)
+null = b'\x47\x1f\xff\x10' + b'\xff' * 184
+for j in range(TRAILER):
+    until(anchor + (k + 1 + j) * step)
+    sock.sendto(null * 7, (host, port))
 late.sort()
 q = lambda f: round(late[min(len(late) - 1, int(f * len(late)))] * 1e3, 3)
 with open(log, 'w') as f:
     json.dump(dict(anchor=anchor, start_mono=t0, start_real=r0, late_ms=round((t0 - anchor) * 1e3, 3), bytes=len(data),
-                   datagrams=len(late), step_us=round(step * 1e6, 3), prelude_lead_s=lead if prelude else 0,
+                   datagrams=len(late), trailer_datagrams=TRAILER, step_us=round(step * 1e6, 3), prelude_lead_s=lead if prelude else 0,
                    send_late_ms=dict(p50=q(0.5), p99=q(0.99), max=q(1.0)), end_mono=time.monotonic()), f)
 '''
 PRELUDE_LEAD_S = 2.0

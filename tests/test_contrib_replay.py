@@ -298,14 +298,15 @@ class Anchor(unittest.TestCase):
             p = subprocess.Popen([sys.executable, '-c', sources.PACE_PY, repr(anchor), f'{d}/in.ts', '127.0.0.1',
                                   str(rx.getsockname()[1]), '2000000', '0.2', f'{d}/feed.json'])
             got = []
-            while sum(len(g) for _, g in got[1:]) < len(data):
+            while sum(len(g) for _, g in got[1:]) < len(data) + 50 * 1316:
                 g = rx.recv(2048)
                 got.append((time.monotonic(), g))
             p.wait(timeout=10)
             feed = json.loads(Path(f'{d}/feed.json').read_text())
         self.assertEqual(got[0][1], pat + pmt + null * 5)
         self.assertLess(got[0][0], anchor - 0.15)
-        self.assertEqual(b''.join(g for _, g in got[1:]), data)
+        self.assertEqual(b''.join(g for _, g in got[1:101]), data)
+        self.assertEqual(b''.join(g for _, g in got[101:]), null * 7 * 50)
         self.assertTrue(all(len(g) == 1316 for _, g in got[1:]))
         step = 1316 * 8 / 2_000_000
         self.assertAlmostEqual(got[-1][0] - got[1][0], (len(got) - 2) * step, delta=0.02)
