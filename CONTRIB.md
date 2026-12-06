@@ -22,6 +22,7 @@ docker pull ghcr.io/openmoq/moqx:v0.3.7-amd64
     --lane srt --lane moqt-moq2ts --profile random-loss --variant D=4xRTT --variant relay_cc=bbr2 --repeats 1
 ./bin/moqbench contrib report results/contrib/<run>       # re-analyze run folders
 ./bin/moqbench contrib explain results/contrib/<run>      # why each late stretch was late
+./bin/moqbench contrib regrade results/contrib/<run>      # pixel-exact pictures (capture_ts = true)
 ```
 
 Results land in `results/contrib/<deployment>-<stamp>/<NNN>-<lane>-<profile>-<variant>-r<repeat>/`,
@@ -341,7 +342,8 @@ SRT runs unencrypted, so its headers in the capture carry sequence numbers and r
 its per-interval statistics are recorded on every run. moqx writes no qlog. qlog records every
 packet, which costs the endpoints some CPU. Captures and qlogs are gzipped when the run is collected;
 at 20 Mb/s a 5-minute `headers` run keeps a few tens of MB per interface and per qlog, and `full`
-adds about 750 MB per interface.
+adds about 750 MB per interface. `capture_ts = true`, set apart from `capture`, keeps the taps' TS
+bytes for `contrib regrade` (see Regrade).
 
 **Explaining a run.** `moqbench contrib explain <results or run folder> ...` finds, at each D, the
 units late or lost exactly as the anchor-relative score counts them, groups consecutive ones into
@@ -366,6 +368,85 @@ stretches, and gives each stretch the first cause that fits, with the numbers th
   `explain.md`: per profile, late-or-lost % (late units / units) by arm and D with the share by
   cause, and, at each D where the SRT run at latency D has fewer late units than a MoQT arm, the
   difference and the causes behind it.
+
+## Regrade
+
+`moqbench contrib regrade` is the primary comparison between lanes: it grades what a receiver could
+show, picture by picture, from the TS bytes themselves. The late-or-lost score above stays as a
+secondary figure.
+
+**Capture.** `capture_ts = true` in a test makes the taps keep, per tap, `ts-<tap>.ts` (every byte
+received, in order) and `ts-<tap>.times` (one 12-byte record per datagram: little-endian int64
+receive time in ns on the tap's clock, then uint32 byte count). A TS packet takes the time of the
+datagram that completes it. The source tap (`in`; its times are the source offer times) and the
+arrival outputs are kept: `out` for SRT and RIST (after TSBPD or the RIST buffer), `raw` for MoQT
+lanes (what `sub_media --ts-out` or the moq2ts receiver writes, on arrival). Playout outputs are not
+kept. At 20 Mb/s each tap writes about 300 MB per 120 s; the files are collected with the rest of
+the run and are not compressed.
+
+**Command.**
+
+```bash
+./bin/moqbench contrib regrade <results or run folder> ... [--budget-ms N ...] [--clock cadence|pes|both]
+                                                           [--keep-ts | --delete-ts]
+```
+
+Budgets are the run's own D (its variant's `D`, else the test's budgets) plus each `--budget-ms`.
+`--delete-ts` removes `ts-*.ts` from each run graded without error (the `.times` files stay; a later
+regrade then reuses the run's `regrade.json`). Needs PyAV (`pip install av`).
+
+**Rules.**
+
+- **Alignment.** Each output TS packet maps to the next source packet on its PID, at or after that
+  PID's cursor, with identical 188 bytes, and the cursor moves past it. A repeat of the packet just
+  matched on its PID counts as a duplicate. Other unmatched output packets (PSI a receiver adds,
+  corrupt packets) are counted and not graded. A source packet passed over is missing, so delivery
+  must be in order per PID. Null packets are counted apart and left out of every scope.
+- **Scope.** The window is the measurement window (first source datagram + `join_s`, for `seconds`).
+  The **acquired** scope, the primary one, starts at the first coded TS of the first random-access
+  picture (MPEG-2 I, H.264 IDR, HEVC IRAP) whose first TS falls in the window, and holds every
+  non-null source TS from there to the window's end and every picture wholly inside it. The window
+  scope reports TS counts only.
+- **TS lag.** Output arrival minus source offer of the same packet, both on the taps' clock. A TS is
+  on time at budget B when delivered with lag ≤ B.
+- **Clocks.** A picture starts, on **cadence** (its presentation slot), at anchor + (PTS − PTS₀) /
+  90 kHz, where the anchor is the offer time of the first coded TS of the scope's first picture and
+  PTS₀ its PTS (PTS wrap handled); on **pes**, at the offer time of its own first coded TS. Its
+  deadline at B is start + B, and its bytes are on time when every coded TS arrived by then.
+- **Pixel-exact.** At each B and clock, each scope picture's video PES is rebuilt from its output TS
+  that arrived by the picture's deadline (a picture whose first TS is missing or late is not fed)
+  and the pictures go, in decode order, to one decoder. The reference is the source's scope decoded
+  the same way. A picture is exact when the sha1 of its decoded planes (visible bytes of each row),
+  matched on PTS, equals the reference's; a picture the decoder never emits is not exact. Pictures
+  the reference decoder does not emit (leading pictures of an open GOP) are left out of the
+  denominator and counted in `reference_missing`.
+- **Minimum budgets.** `complete`: when every non-null scope TS was delivered, max(largest TS lag,
+  largest last-coded-TS arrival − picture start), per clock; otherwise null, with `missing` and the
+  first missing packet. `pictures`: the same over pictures alone, null unless every picture decodes
+  exact from all delivered bytes.
+- **Wire.** (forward + reverse WAN bytes) / source bytes, and each way apart, from `wire` in
+  `summary.json`: nft counts before impairment and the source tap's bytes, both over the window's
+  whole seconds.
+
+**Output.** Each run gets `regrade.json`: `budgets_ms`, `clocks`, `primary` (the graded output:
+`raw`, else `out`), `wire` (`ratio`, `fwd_ratio`, `rev_ratio`, the byte counts and what they cover),
+`late_or_lost_pct` (the run's own score, secondary) and per output:
+
+| key | holds |
+|---|---|
+| `alignment` | output packets, matched, duplicates, unmatched (and by PID), output nulls, sync losses |
+| `window`, `acquired` | `ts` (non-null in scope), `delivered`, `missing`, `first_missing` (source packet index, and ms after the scope start), `late` and `on_time` per B, `max_lag_ms`, `nulls`; `acquired` adds `start_index` and `start_after_window_ms` |
+| `pictures` | `in_scope`, `reference_missing`, `complete`, `exact_all_delivered`, `on_time` per clock and B, `exact` per clock and B (`n`, `pct`) |
+| `min_budget_ms` | `complete` and `pictures`, per clock (null as above) |
+| `decode` | seconds, decodes run, reference decode errors |
+
+Each folder argument gets `regrade.md`: a row per run (TS missing / in scope, exact pictures per B on
+each clock with counts, minimum budgets cadence/pes, wire ratio, late-or-lost) and, per profile,
+lane and variant, the median and min–max of each metric across repeats with the repeat count.
+
+**Cost.** One reference decode plus one per budget and clock; identical inputs share a decode, and a
+clean run needs only the reference. Run it on the lab host after a suite; on VM deployments the taps
+stamp CLOCK_REALTIME on two hosts, so lags carry the nodes' clock offset.
 
 ## Calibration
 
