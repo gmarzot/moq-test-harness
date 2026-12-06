@@ -274,13 +274,15 @@ class FileSources(unittest.TestCase):
 
 
 class Anchor(unittest.TestCase):
-    def test_play_cmd_paces_the_file_from_the_anchor(self):
-        cmd = sources.play_cmd('clip.ts', 1234.5678901, 20_000_000)
-        self.assertTrue(cmd.startswith('python3 -c '))
-        self.assertTrue(cmd.endswith(f" 1234.5678901 /sources/clip.ts {sources.GROUP_IN} {sources.PORT_IN} 20000000 "
-                                     f"{sources.PRELUDE_LEAD_S} /out/source-feed.json"))
+    def test_play_cmd_regulates_at_the_mux_rate_and_feeds_at_the_anchor(self):
+        cmd = sources.play_cmd('clip.ts', 1234.5678901, 20_000_000, 2.0)
+        self.assertTrue(cmd.startswith('mkfifo /tmp/source.ts && { tsp --buffer-size-mb 1 -I file /tmp/source.ts '
+                                       '-P regulate --bitrate 20000000 --packet-burst 7 -O ip --packet-burst 7 '))
+        self.assertTrue(cmd.endswith(f" 1234.5678901 /sources/clip.ts /tmp/source.ts /out/source-feed.json "
+                                     f"{sources.GROUP_IN} {sources.PORT_IN} 2.0; wait; }}"))
+        self.assertIn('--pcr-synchronous', sources.tsp_cmd('/sources/x.ts'))
 
-    def test_pacer_sends_the_prelude_then_the_file_on_a_fixed_cadence(self):
+    def test_feeder_warms_up_then_writes_the_file_and_nulls_from_the_anchor(self):
         import socket
         import time
         null = b'\x47\x1f\xff\x10' + b'\xff' * 184
@@ -288,30 +290,30 @@ class Anchor(unittest.TestCase):
                      0x00, 0, 0, 0, 0]) + b'\xff' * 167
         pmt = bytes([0x47, 0x50, 0x00, 0x10]) + b'\xff' * 184
         es = bytes([0x47, 0x01, 0x00, 0x10]) + b'\x00' * 184
-        data = pat + pmt + es * 698
+        data = pat + pmt + es * 1598
         rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         rx.bind(('127.0.0.1', 0))
         rx.settimeout(5)
         with tempfile.TemporaryDirectory() as d:
             Path(f'{d}/in.ts').write_bytes(data)
+            os.mkfifo(f'{d}/fifo')
+            reader = subprocess.Popen(['sh', '-c', f'cat {d}/fifo > {d}/out.ts'])
             anchor = time.monotonic() + 0.4
-            p = subprocess.Popen([sys.executable, '-c', sources.PACE_PY, repr(anchor), f'{d}/in.ts', '127.0.0.1',
-                                  str(rx.getsockname()[1]), '2000000', '0.2', f'{d}/feed.json'])
-            got = []
-            while sum(len(g) for _, g in got[1:]) < len(data) + 50 * 1316:
-                g = rx.recv(2048)
-                got.append((time.monotonic(), g))
-            p.wait(timeout=10)
+            p = subprocess.Popen([sys.executable, '-c', sources.FEED_PY, repr(anchor), f'{d}/in.ts', f'{d}/fifo',
+                                  f'{d}/feed.json', '127.0.0.1', str(rx.getsockname()[1]), '0.2'])
+            warm = rx.recv(2048)
+            t_warm = time.monotonic()
+            p.wait(timeout=20)
+            reader.wait(timeout=10)
+            out = Path(f'{d}/out.ts').read_bytes()
             feed = json.loads(Path(f'{d}/feed.json').read_text())
-        self.assertEqual(got[0][1], pat + pmt + null * 5)
-        self.assertLess(got[0][0], anchor - 0.15)
-        self.assertEqual(b''.join(g for _, g in got[1:101]), data)
-        self.assertEqual(b''.join(g for _, g in got[101:]), null * 7 * 50)
-        self.assertTrue(all(len(g) == 1316 for _, g in got[1:]))
-        step = 1316 * 8 / 2_000_000
-        self.assertAlmostEqual(got[-1][0] - got[1][0], (len(got) - 2) * step, delta=0.02)
-        self.assertEqual((feed['datagrams'], feed['bytes'], feed['prelude_lead_s']), (100, len(data), 0.2))
+        self.assertEqual(warm, pat + pmt + null * 5)
+        self.assertLess(t_warm, anchor - 0.15)
+        self.assertEqual(out, data + null * 350)
+        self.assertGreaterEqual(feed['start_mono'], anchor)
         self.assertLess(feed['late_ms'], 20)
+        self.assertEqual((feed['bytes'], feed['tail_nulls']), (len(data), 350))
+        self.assertAlmostEqual(feed['warmup_s'], -0.2, delta=0.02)
 
     def cell(self, d, exec_out='100.0 1700000000.0'):
         clip = sources.FileSource('clip', 'clip.ts', SHA, mux_bps=8_000_000, duration_s=10.0, size=10_000_000)
@@ -403,7 +405,7 @@ class Execute(unittest.TestCase):
             c.execute()
             meta = json.loads((c.out / 'meta.json').read_text())
         src = next(x for x in prov.started if x[0] == 'source')
-        self.assertEqual(src[1], sources.play_cmd('clip.ts', 500.0 + run.ANCHOR_LEAD_S, 8_000_000))
+        self.assertEqual(src[1], sources.play_cmd('clip.ts', 500.0 + run.ANCHOR_LEAD_S, 8_000_000, 0.0))
         self.assertEqual(src[2], '/w/sources')
         calls = dict((n, a) for n, a in fe.calls)
         wan, anchor = calls['start_anchored']

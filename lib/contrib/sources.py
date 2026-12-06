@@ -5,10 +5,12 @@ multiplex: 1 s closed GOP, PAT/PMT every 100 ms, PCR every 20 ms. The H.264 tier
 structure for lanes that repackage H.264 (LOC).
 
 A file source is a recorded TS a suite declares by name, file and sha256. It is never encoded: it
-must already be in the sources folder with that digest. It plays once on a fixed cadence: datagram k
-(7 TS) leaves at anchor + k x 1316 B / mux_bps on CLOCK_MONOTONIC. PRELUDE_LEAD_S before the anchor
-one datagram of the file's first PAT and PMT plus nulls lets a publisher that probes its input
-connect before the stream starts; taps do not count it as the stream's start.
+must already be in the sources folder with that digest. It plays once from a scheduled anchor on
+CLOCK_MONOTONIC: tsp starts first on a FIFO, regulating at the file's constant mux_bps rather than on
+its PCRs, and a feeder writes the file into it at the anchor, then null packets as a CBR mux would
+keep sending. With warmup_s set, the feeder also sends one datagram of the file's first PAT and PMT
+plus nulls that long before the anchor, for publishers that wait for their input's program before
+connecting; taps do not count a PAT/PMT/null-only datagram as the stream's start.
 """
 from dataclasses import dataclass
 import json
@@ -60,7 +62,7 @@ TIERS = {t.name: t for t in (
 
 
 CODECS = ('mpeg2v', 'h264', 'hevc')
-FILE_SOURCE_KEYS = {'file', 'sha256', 'codec', 'mux_bps'}
+FILE_SOURCE_KEYS = {'file', 'sha256', 'codec', 'mux_bps', 'warmup_s'}
 PCR_WRAP = (1 << 33) * 300
 
 
@@ -75,6 +77,7 @@ class FileSource:
     mux_from: str = 'config'
     size: int = None
     duration_s: float = None
+    warmup_s: float = 0.0
 
     @property
     def pps(self):
@@ -106,7 +109,10 @@ def parse_file_sources(where, table):
         mux = data.get('mux_bps')
         if mux is not None and not (isinstance(mux, int) and not isinstance(mux, bool) and 100_000 <= mux <= 1_000_000_000):
             raise config.ConfigError(f'{at}: mux_bps is the multiplex rate in bit/s; leave it out to measure it from the PCRs')
-        out[name] = FileSource(name, f, digest, codec, mux)
+        warm = data.get('warmup_s', 0)
+        if not (isinstance(warm, (int, float)) and not isinstance(warm, bool) and 0 <= warm <= 2.5):
+            raise config.ConfigError(f'{at}: warmup_s is 0 (off) to 2.5 s')
+        out[name] = FileSource(name, f, digest, codec, mux, warmup_s=float(warm))
     return out
 
 
@@ -151,37 +157,17 @@ def mux_from_scan(scan):
     return int(round(pkts * 188 * 8 * 27_000_000 / span))
 
 
-# The pacer: argv = anchor (CLOCK_MONOTONIC s), file, group, port, mux_bps, prelude lead s, log JSON.
-# Null datagrams follow the file on the same cadence, so a packager holding a partial object completes it.
-PACE_PY = r'''
-import json, socket, sys, time
-anchor, path, host, port, bps, lead, log = sys.argv[1:8]
-anchor, port, bps, lead = float(anchor), int(port), int(bps), float(lead)
-TRAILER = 50
-data = open(path, 'rb').read()
-data = data[:len(data) // 188 * 188]
-
-
-def pid(i):
-    return ((data[i + 1] & 0x1F) << 8) | data[i + 2]
-
-
-def first(want):
-    return next((i for i in range(0, len(data), 188) if pid(i) == want), None)
-
-
-prelude = None
-pat = first(0)
-if pat is not None:
-    o = pat + 5 + data[pat + 4]
-    end = o + 3 + (((data[o + 1] & 0x0F) << 8) | data[o + 2]) - 4
-    progs = [((data[i + 2] & 0x1F) << 8) | data[i + 3] for i in range(o + 8, end, 4) if data[i] << 8 | data[i + 1]]
-    pmt = first(progs[0]) if progs else None
-    if pmt is not None:
-        prelude = data[pat:pat + 188] + data[pmt:pmt + 188] + (b'\x47\x1f\xff\x10' + b'\xff' * 184) * 5
-sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
-step = 7 * 188 * 8 / bps
+# The feeder: argv = anchor (CLOCK_MONOTONIC s), file, FIFO, log JSON, group, port, warm-up s. It opens the
+# FIFO as tsp opens it; with a warm-up it sends the PAT/PMT datagram to the group that long before the
+# anchor; at the anchor it writes the file, then TAIL_NULLS null packets, into the FIFO.
+FEED_PY = r'''
+import json, os, socket, sys, time
+anchor, path, fifo, log, host, port, warm = sys.argv[1:8]
+anchor, port, warm = float(anchor), int(port), float(warm)
+TAIL_NULLS = 350
+NULL = b'\x47\x1f\xff\x10' + b'\xff' * 184
+src = open(path, 'rb')
+head = src.read(1 << 20)
 
 
 def until(t):
@@ -189,39 +175,59 @@ def until(t):
         time.sleep(left)
 
 
-if lead > 0 and prelude:
-    until(anchor - lead)
-    sock.sendto(prelude, (host, port))
+def psi(data):
+    """The first PAT and its first program's PMT, or None."""
+    pkts = [data[i:i + 188] for i in range(0, len(data) - 187, 188)]
+    pid = lambda p: ((p[1] & 0x1F) << 8) | p[2]
+    pat = next((p for p in pkts if pid(p) == 0), None)
+    if pat is None:
+        return None
+    o = 5 + pat[4]
+    end = o + 3 + (((pat[o + 1] & 0x0F) << 8) | pat[o + 2]) - 4
+    progs = [((pat[i + 2] & 0x1F) << 8) | pat[i + 3] for i in range(o + 8, end, 4) if pat[i] << 8 | pat[i + 1]]
+    pmt = next((p for p in pkts if progs and pid(p) == progs[0]), None)
+    return pat + pmt if pmt else None
+
+
+out = os.open(fifo, os.O_WRONLY)
+sent_warm = None
+if warm > 0 and (p := psi(head)):
+    until(anchor - warm)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+    sock.sendto(p + NULL * 5, (host, port))
+    sent_warm = time.monotonic() - anchor
 until(anchor)
-t0, r0 = time.monotonic(), time.time()
-late = []
-for k, i in enumerate(range(0, len(data), 7 * 188)):
-    due = anchor + k * step
-    now = time.monotonic()
-    if due > now:
-        time.sleep(due - now)
-        now = time.monotonic()
-    sock.sendto(data[i:i + 7 * 188], (host, port))
-    late.append(now - due)
-null = b'\x47\x1f\xff\x10' + b'\xff' * 184
-for j in range(TRAILER):
-    until(anchor + (k + 1 + j) * step)
-    sock.sendto(null * 7, (host, port))
-late.sort()
-q = lambda f: round(late[min(len(late) - 1, int(f * len(late)))] * 1e3, 3)
+t, r, n = time.monotonic(), time.time(), 0
+
+
+def write(buf):
+    view = memoryview(buf)
+    while view:
+        view = view[os.write(out, view):]
+
+
+buf = head
+while buf:
+    write(buf)
+    n += len(buf)
+    buf = src.read(1 << 16)
+write(NULL * TAIL_NULLS)
+os.close(out)
 with open(log, 'w') as f:
-    json.dump(dict(anchor=anchor, start_mono=t0, start_real=r0, late_ms=round((t0 - anchor) * 1e3, 3), bytes=len(data),
-                   datagrams=len(late), trailer_datagrams=TRAILER, step_us=round(step * 1e6, 3), prelude_lead_s=lead if prelude else 0,
-                   send_late_ms=dict(p50=q(0.5), p99=q(0.99), max=q(1.0)), end_mono=time.monotonic()), f)
+    json.dump(dict(anchor=anchor, start_mono=t, start_real=r, late_ms=round((t - anchor) * 1e3, 3), bytes=n,
+                   tail_nulls=TAIL_NULLS, warmup_s=round(sent_warm, 6) if sent_warm is not None else None,
+                   end_mono=time.monotonic()), f)
 '''
-PRELUDE_LEAD_S = 2.0
+FIFO = '/tmp/source.ts'
 
 
-def play_cmd(name, anchor, mux_bps, dest=(GROUP_IN, PORT_IN)):
-    """Play /sources/<name> once on a fixed cadence from the anchor, with the PAT/PMT prelude ahead of it."""
-    args = ' '.join(shlex.quote(str(a)) for a in (repr(anchor), f'/sources/{name}', dest[0], dest[1], int(mux_bps),
-                                                    PRELUDE_LEAD_S, '/out/source-feed.json'))
-    return f'python3 -c {shlex.quote(PACE_PY)} {args}'
+def play_cmd(name, anchor, mux_bps, warmup_s=0.0, dest=(GROUP_IN, PORT_IN)):
+    """Play /sources/<name> once from the anchor: tsp on a FIFO at the constant mux rate, the feeder writing it."""
+    args = ' '.join(shlex.quote(str(a)) for a in (repr(anchor), f'/sources/{name}', FIFO, '/out/source-feed.json',
+                                                    dest[0], dest[1], warmup_s))
+    return (f'mkfifo {FIFO} && {{ {tsp_cmd(FIFO, f"{dest[0]}:{dest[1]}", bitrate=mux_bps)} & '
+            f'python3 -c {shlex.quote(FEED_PY)} {args}; wait; }}')
 
 
 def scan_text(text):
@@ -229,7 +235,8 @@ def scan_text(text):
     return json.loads(text.strip().splitlines()[-1])
 
 
-def tsp_cmd(path, dest=f'{GROUP_IN}:{PORT_IN}'):
-    """Pace a TS file or FIFO on its PCR to the source group in 7-packet datagrams."""
-    return (f'tsp --buffer-size-mb 1 -I file {path} -P regulate --pcr-synchronous '
+def tsp_cmd(path, dest=f'{GROUP_IN}:{PORT_IN}', bitrate=None):
+    """Pace a TS file or FIFO to the source group in 7-packet datagrams: on its PCRs, or at a constant bitrate."""
+    pace = f'--bitrate {int(bitrate)} --packet-burst 7' if bitrate else '--pcr-synchronous'
+    return (f'tsp --buffer-size-mb 1 -I file {path} -P regulate {pace} '
             f'-O ip --packet-burst 7 --ttl 1 {dest}')

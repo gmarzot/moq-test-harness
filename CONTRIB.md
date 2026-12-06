@@ -219,6 +219,7 @@ file    = "clip-a.ts"     # in <work>/sources (.testbed/contrib/<deployment>/sou
 sha256  = "<64 hex digits>"
 codec   = "mpeg2v"        # or "h264", "hevc"
 mux_bps = 20000000        # optional: measured from the PCRs when left out
+warmup_s = 0              # optional: seconds of PAT/PMT warm-up ahead of the stream
 
 [[test]]
 type     = "contribution"
@@ -233,14 +234,16 @@ scenario = "replay"       # e.g. join_s = 0, drain_s = 5
   `mux_bps` is left out it is measured between the first and last PCR of the first PCR PID
   (`mux_from = "pcr"` in `meta.json`). SRT's `inputbw`, the repair FETCH history and cross-traffic
   loads use that rate.
-- It plays once on a fixed cadence, not on its PCR: datagram k (7 TS, 1316 B) leaves at
-  anchor + k x 1316 x 8 / `mux_bps`. Two seconds before the anchor (`PRELUDE_LEAD_S`) one datagram of
-  the file's first PAT, its PMT and five nulls goes out, so a publisher that waits for its input's
-  program before connecting is subscribed when the stream starts; 50 null datagrams follow the file, so
-  a packager holding a partial object completes it. Taps capture the prelude but
-  do not count a PAT/PMT/null-only datagram as the stream's start. The pacer's start and send lateness
-  are in `source-feed.json`; `meta.json` has `anchor` and `first_datagram` (the input tap's first
-  datagram against the anchor, in ms).
+- It plays once. `tsp` starts on a FIFO and regulates at the constant `mux_bps` (not on the PCRs, which
+  would release the packets ahead of the first PCR at once); a feeder opens the FIFO, sleeps until the
+  anchor and writes the file into it, then 350 null packets as a CBR mux keeps sending, so a packager
+  holding a partial object completes it. Its start is in `source-feed.json`; `meta.json` has `anchor`
+  and `first_datagram` (the input tap's first datagram against the anchor, in ms).
+- `warmup_s` (default 0, off; up to 2.5): that long before the anchor the feeder sends one datagram of
+  the file's first PAT, its PMT and five nulls to the source group. A publisher that reads its input's
+  program before connecting is then connected and subscribed when the stream starts; without it,
+  its connection and subscription overlap the start. Taps capture the datagram but do not count a
+  PAT/PMT/null-only datagram as the stream's start.
 - The run measures from `join_s` (which may be 0) to the end of the file, then drains `drain_s`;
   `seconds`, `--seconds`, `run_s` and `source_mode` do not apply. MoQT subscribers on relay lanes
   still start 3 s after the source, as for synthetic sources.
