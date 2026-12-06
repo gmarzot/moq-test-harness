@@ -1,0 +1,17 @@
+id = "fifo30-q35-rtt90"
+name = "30 Mb/s FIFO bottleneck, 90 ms"
+role = "control"
+description = "A 30 Mb/s bottleneck each way with a 35 ms drop-tail FIFO, 90 ms RTT split evenly, no random loss and no events; event schedules come from profiles that extend it."
+rtt_ms = 90
+
+[forward]
+cap_mbit = 30
+cap_latency_ms = 35
+cap_aqm = "fifo"
+seed = 4111
+
+[reverse]
+cap_mbit = 30
+cap_latency_ms = 35
+cap_aqm = "fifo"
+seed = 4112

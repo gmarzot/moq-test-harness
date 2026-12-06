@@ -10,7 +10,9 @@ fixed qdisc tree built once per run on the emulator's egress interface for that 
 
 Events change the tree in place (`tc qdisc change`, restating every netem parameter) or add nft drop
 rules for outages; nothing replaces a root qdisc during a run. A cross event runs an iperf3 flow from
-src to dst through the same tree, so it competes with the lane for the bottleneck and its buffer.
+src to dst through the same tree, so it competes with the lane for the bottleneck and its buffer. A
+drop event drops one datagram at each of its points (ms from the first source datagram; file sources
+only).
 """
 from dataclasses import dataclass, field
 
@@ -30,8 +32,11 @@ ROLES = ('control', 'realistic', 'envelope', 'stress')
 EVENT_KINDS = {'outage': {'at_s', 'every_s', 'for_ms', 'direction', 'label'},
                'step': {'at_s', 'every_s', 'delta_ms', 'for_s', 'direction', 'label'},
                'rate': {'at_s', 'every_s', 'factor', 'for_s', 'label'},
-               'cross': {'at_s', 'every_s', 'for_s', 'proto', 'load', 'streams', 'cc', 'label'}}
+               'cross': {'at_s', 'every_s', 'for_s', 'proto', 'load', 'streams', 'cc', 'label'},
+               'drop': {'at_ms', 'direction', 'label'}}
 DIRECTIONS = {'fwd', 'rev', 'both'}
+DROP_GAP_MS = 20     # least spacing of one drop event's points
+DROP_MAX = 256       # drop points per profile, each its own nft rule
 
 
 def ge_mean(p, r, bad_loss=100.0, good_loss=0.0):
@@ -161,7 +166,13 @@ class Profile:
     def timeline(self, seconds, start_s=0.0):
         """Event actions within [start_s, start_s + seconds), sorted: (t_s, action, args)."""
         out = []
+        for p in self.drop_points():
+            if p['at_ms'] / 1000 < seconds:
+                out.append((start_s + p['at_ms'] / 1000, 'drop',
+                            dict(name=p['name'], direction=p['direction'], slot=p['slot'])))
         for i, ev in enumerate(self.events):
+            if ev['kind'] == 'drop':
+                continue
             t = ev['at_s']
             every = ev.get('every_s')
             k = 0
@@ -196,6 +207,18 @@ class Profile:
         """Indices of the cross events; the k-th gets iperf3 port CROSS_PORT + k."""
         return [i for i, ev in enumerate(self.events) if ev['kind'] == 'cross']
 
+    def drop_points(self):
+        """Every drop point in event order: {slot, name, direction, at_ms}; slot k is nft rule k."""
+        out = []
+        for i, ev in enumerate(self.events):
+            if ev['kind'] != 'drop':
+                continue
+            label = ev.get('label') or f'drop-{i + 1}'
+            for j, ms in enumerate(ev['at_ms']):
+                out.append(dict(slot=len(out), name=f'{label}#{j + 1}', direction=ev.get('direction', 'fwd'),
+                                at_ms=float(ms)))
+        return out
+
     def summary(self, mux_bps):
         cap = self.forward.cap_bps(mux_bps)
         return dict(id=self.id, name=self.name, role=self.role, rtt_ms=self.rtt_ms,
@@ -205,7 +228,7 @@ class Profile:
                     cap_mbit=round(cap / 1e6, 3) if cap else None,
                     cap_latency_ms=self.forward.cap_latency_ms if cap else None,
                     cap_aqm=self.forward.cap_aqm if cap else None, events=len(self.events),
-                    cross=len(self.cross_events()))
+                    cross=len(self.cross_events()), drops=len(self.drop_points()))
 
 
 def side_from(where, data, default_delay):
@@ -268,10 +291,14 @@ def parse(data, where, base=None):
         if kind not in EVENT_KINDS:
             raise config.ConfigError(f'{at}: kind is one of {", ".join(sorted(EVENT_KINDS))}')
         config.only_keys(at, ev, EVENT_KINDS[kind] | {'kind'})
-        if not isinstance(ev.get('at_s'), (int, float)) or ev['at_s'] < 0:
-            raise config.ConfigError(f'{at}: at_s is seconds from the start of measurement')
         if ev.get('direction', 'both') not in DIRECTIONS:
             raise config.ConfigError(f'{at}: direction is fwd, rev or both')
+        if kind == 'drop':
+            drop_points(at, ev)
+            p.events.append(dict(ev))
+            continue
+        if not isinstance(ev.get('at_s'), (int, float)) or isinstance(ev.get('at_s'), bool) or ev['at_s'] < 0:
+            raise config.ConfigError(f'{at}: at_s is seconds from the start of measurement')
         need = {'outage': 'for_ms', 'step': 'delta_ms', 'rate': 'factor', 'cross': 'for_s'}[kind]
         if need not in ev:
             raise config.ConfigError(f'{at}: a {kind} event needs {need}')
@@ -291,7 +318,19 @@ def parse(data, where, base=None):
         p.events.append(dict(ev))
     if len(p.cross_events()) > CROSS_MAX:
         raise config.ConfigError(f'{where}: at most {CROSS_MAX} cross events')
+    if len(p.drop_points()) > DROP_MAX:
+        raise config.ConfigError(f'{where}: at most {DROP_MAX} drop points')
     return p
+
+
+def drop_points(at, ev):
+    """Check a drop event's at_ms: ms from the first source datagram, increasing, DROP_GAP_MS apart."""
+    pts = ev.get('at_ms')
+    if not (isinstance(pts, list) and pts and all(isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0
+                                                  for v in pts)):
+        raise config.ConfigError(f'{at}: a drop event needs at_ms, a list of ms from the first source datagram')
+    if any(b - a < DROP_GAP_MS for a, b in zip(pts, pts[1:])):
+        raise config.ConfigError(f'{at}: at_ms increases, its points at least {DROP_GAP_MS} ms apart')
 
 
 def load(name, root=config.ROOT):
