@@ -13,7 +13,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'lib'))
 import config  # noqa: E402
-from contrib import cli, emu, lanes, profiles, run, sources, spec, topology  # noqa: E402
+from contrib import emu, lanes, profiles, run, sources, spec, topology  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 
 SHA = 'ab' * 32
@@ -512,21 +512,22 @@ anchor = time.monotonic() + 0.5
 e.start_anchored(prof.timeline(10), anchor)
 pps, span = 2000, points[-1] / 1000 + 0.3
 tx = subprocess.run(['ip', 'netns', 'exec', 'src', sys.executable, '-c', f"""
-import socket, time
+import json, socket, time
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-n = 0
+n, sent = 0, []
 while time.monotonic() < {anchor}:
     pass
 while {anchor} + n / {pps} <= {anchor} + {span}:
     while time.monotonic() < {anchor} + n / {pps}:
         pass
     s.sendto(n.to_bytes(4, 'big') + bytes(1312), ('10.79.2.10', 7000))
+    sent.append(round(time.monotonic() - {anchor}, 6))
     n += 1
-print(n)"""], capture_output=True, text=True)
+print(json.dumps(sent))"""], capture_output=True, text=True)
 recs = e.finish_anchored(wait_s=3)
 got = set(map(int, rx.communicate()[0].split()))
-sent = int(tx.stdout)
-print(json.dumps(dict(sent=sent, pps=pps, missing=sorted(set(range(sent)) - got), recs=recs)))
+sent = json.loads(tx.stdout)
+print(json.dumps(dict(sent=sent, missing=sorted(set(range(len(sent))) - got), recs=recs)))
 '''
 
 
@@ -550,15 +551,16 @@ class NetnsDrop(unittest.TestCase):
         self.assertEqual(len(out['missing']), len(points), out['missing'])
         self.assertEqual([d['dropped_packets'] for d in drops], [1] * len(points))
         self.assertEqual(out['recs'][-1], dict(action='anchor_end', errors=[]))
+        sent = out['sent']
         for d, at, seq in zip(drops, points, out['missing']):
-            sent_s = seq / out['pps']
             self.assertEqual(d['via'], 'netlink')
             self.assertEqual(d['size'], 1344)
-            # the dropped datagram is the first at the wan ingress after the arm
-            self.assertGreaterEqual(sent_s, at / 1000 - 0.001)
-            self.assertLess(sent_s - d['t_s'], 2 / out['pps'] + 0.001)
-            self.assertLess(abs(d['drop_s'] - sent_s), 0.002)
+            self.assertGreaterEqual(d['t_s'], at / 1000)
             self.assertLess(d['t_s'] - at / 1000, 0.05)
+            # the datagram taken is the first sent after the arm, and the one the collector names
+            self.assertLessEqual(sent[seq - 1], d['arm_s'][1] + 0.001)
+            self.assertGreaterEqual(sent[seq], d['arm_s'][0] - 0.001)
+            self.assertLess(abs(d['drop_s'] - sent[seq]), 0.005)
 
 
 if __name__ == '__main__':

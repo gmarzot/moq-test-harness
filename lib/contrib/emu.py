@@ -48,7 +48,7 @@ WAITER_FILES = '/tmp/mbc-anchor'
 # removed over nfnetlink, one acknowledged batch each (nft per call if that fails). One JSON record per
 # line on stdout; times t0, t1 on CLOCK_REALTIME, t_s and seen anchor-relative.
 WAITER_PY = r'''
-import json, select, socket, struct, subprocess, sys, time
+import json, select, socket, struct, subprocess, sys, threading, time
 plan = json.loads(sys.argv[1])
 anchor, table = plan['anchor'], plan['table']
 off = time.time() - time.monotonic()
@@ -173,7 +173,8 @@ for a in plan['actions']:
         rec['via'] = via
     if sock is not None:
         rec['seen'] = sniff(sock, a['sniff'], t0)
-        sock.close()
+        # closing a packet socket waits for an RCU grace period: off this thread
+        threading.Thread(target=sock.close).start()
     emit(rec)
 emit(dict(action='anchor_end', errors=errors[:20]))
 '''
