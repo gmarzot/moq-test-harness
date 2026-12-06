@@ -31,13 +31,16 @@ class AiomoqtRelay(Adapter):
 
     def command(self, node, ctx):
         fab = ctx['fabric']
-        argv = ['aiomoqt-relay', '--quic', '--bind', '0.0.0.0', '--port', str(CLIENT_PORT),
+        extra = list(ctx['relay_args'][node])
+        # --dual serves WebTransport beside raw QUIC and excludes --quic.
+        quic = [] if '--dual' in extra else ['--quic']
+        argv = ['aiomoqt-relay', *quic, '--bind', '0.0.0.0', '--port', str(CLIENT_PORT),
                 '--cert', f'{CERT_DIR}/relay.pem', '--key', f'{CERT_DIR}/relay.key', '--control', CONTROL,
                 '--pause-after', str(PAUSE_AFTER_S), '--node-id', node, '--node-metric', str(fab.node_metric(node)),
                 '--peer-port', str(PEERING_PORT)]
         for peer in topology.dial_lists(ctx['links'], fab.order, ctx.get('dialers', ()))[node]:
             argv += ['--peer', f'{topology.link_address(ctx["addressing"], node, peer, peer)}:{PEERING_PORT}']
-        return argv
+        return argv + extra
 
     def render(self, node, ctx):
         return {'command.json': json.dumps(self.command(node, ctx)) + '\n'}

@@ -156,7 +156,8 @@ class VMFabric:
         return dict(fabric=self.spec, addressing=self.addr, links=self.links, roles=roles,
                     dialers=self.spec.dialers, metrics=self.spec.metrics,
                     images={n: self.spec.node_image(n) for n in self.order},
-                    admin_images={n: self.spec.node_admin_image(n) for n in self.order})
+                    admin_images={n: self.spec.node_admin_image(n) for n in self.order},
+                    relay_args={n: self.nodes[n].get('relay_args', []) for n in self.order})
 
     def exec(self, target, command, user=None, detach=False, check=True, timeout=120):
         script = command

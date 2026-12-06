@@ -13,12 +13,13 @@ import re
 import shlex
 import shutil
 import time
+import urllib.parse
 import uuid
 
 import config
 from fabric import certs, faults, topology
 from fabric.adapter import Unsupported
-from fabric.docker import DockerFabric, FabricError, link_delays
+from fabric.docker import CLIP, DockerFabric, FabricError, link_delays
 from fabric.moqx_peering import PEERING_PORT
 
 MODES = {'stream', 'setup', 'media', 'fetch', 'tuples', 'announce', 'sessions', 'config'}
@@ -28,7 +29,7 @@ SCENARIO_KEYS = {'description', 'mode', 'publisher', 'subscribers', 'pub_ns', 's
                  'state_poll_ms', 'settle_s', 'gap_s', 'warm_s', 'cold_order', 'namespace_check', 'netdev_s',
                  'event', 'population', 'audio_frames_per_group', 'fetch_history', 'expect_across', 'datagram',
                  'expect_remote', 'subscriber', 'expect_path', 'pub_start_s', 'sub_stop_s', 'expect_links',
-                 'back_publisher', 'track', 'late_s'}
+                 'back_publisher', 'track', 'late_s', 'video'}
 EXPECT_REMOTE_KEYS = {'publisher_adapter', 'expect', 'defect'}
 POPULATION_KEYS = {'edge', 'subs', 'subs_per_proc'}
 SUBSCRIBER_KEYS = {'name', 'on', 'expect'}
@@ -36,6 +37,8 @@ PATH_KEYS = {'node', 'from_s', 'to_s', 'carries', 'subscribed', 'own_subscribe',
 PATH_STATES = ('carries', 'subscribed', 'own_subscribe')
 LINK_KEYS = {'from_s', 'to_s', 'carries', 'label'}
 DEFAULTS = dict(object_size=1000, rate=30, group_size=30)
+# A video test's playout buffer, in the catalog and the player links.
+VIDEO_LATENCY_MS = 500
 # Where config-check mounts its files in the relay's image.
 CHECK_DIR = '/check'
 
@@ -99,8 +102,10 @@ def load_scenario(name):
         at = f'{where}: expect_links {i}'
         config.only_keys(at, exp, LINK_KEYS)
         window(at, exp, ('carries',))
+    if not isinstance(data.get('video', False), bool):
+        raise config.ConfigError(f'{where}: video must be true or false')
     stream_only = [k for k in ('subscriber', 'expect_path', 'expect_links', 'back_publisher', 'pub_start_s',
-                               'sub_stop_s') if data.get(k)]
+                               'sub_stop_s', 'video') if data.get(k)]
     if stream_only and data['mode'] != 'stream':
         raise config.ConfigError(f'{where}: {", ".join(stream_only)} need mode = "stream"')
     if data.get('pub_ns', False) not in (True, False, 'both'):
@@ -188,12 +193,24 @@ class Run:
         self.dir = self.fab.results_dir(label)
         self.ns = f'fab-{uuid.uuid4().hex[:6]}'
         self.back_ns = f'{self.ns}-back'
+        self.video_ns = f'{self.ns}-video' if self.scen.get('video') else None
+        if self.video_ns:
+            self.check_clip(at)
         self.track = self.scen.get('track', 'probe')
         self.opts = {k: test.get(k, v) for k, v in DEFAULTS.items()}
         self.where = {}
         self.events = []
         self.t_start = None
         self.t_zero = None
+
+    def check_clip(self, at):
+        clip = self.fab.spec.clip
+        if self.dep.provider != 'docker':
+            raise config.ConfigError(f'{at}: video tests run only on Docker fabrics')
+        if clip is None:
+            raise config.ConfigError(f'{at}: publishes a video; name an mp4 as clip in [fabric]')
+        if not clip.is_file():
+            raise config.ConfigError(f'{at}: no clip at {clip} (FABRIC.md, Video, has an ffmpeg line for one)')
 
     def launch(self, name, argv, where=None, limit_s=None, pidfile=None):
         where = where or self.fab.client()
@@ -340,6 +357,8 @@ class Run:
                 if self.back:
                     self.launch('pub-back', self.pub_argv(secs + 5 - pub_start, self.pub_ns(False), ns=self.back_ns,
                                                           node=self.back))
+                if self.video_ns:
+                    self.launch('video', self.video_argv(secs + 5 - pub_start))
                 self.start_peers(secs)
                 continue
             for n in subs:
@@ -351,6 +370,23 @@ class Run:
         self.events = faults.Timeline(self.scen['event'], self.out / 'faults.jsonl').run(self.fab, start,
                                                                                          subs=self.sub_action)
         return self.wait(list(self.where), secs + 90)
+
+    def video_argv(self, seconds):
+        """pub_media looping the deployment's clip on the publisher's relay, under its own namespace."""
+        return [*self.tool('aiomoqt.tools.pub_media'), self.fab.client_url(self.node('publisher')), '-k',
+                '--draft', self.pub_draft, '-N', self.video_ns, '--mp4', f'{self.fab.bin_dir}/{CLIP}', '--loop',
+                '--target-latency', VIDEO_LATENCY_MS, '-t', int(seconds)]
+
+    def watch_links(self):
+        """{relay: player link} for each relay with a viewer_port; without a player page, the link's query alone."""
+        links = {}
+        page = self.fab.spec.player or ''
+        for node, url in self.fab.viewers().items():
+            query = dict(url=url, ns=self.video_ns, v=self.sub_draft,
+                         hash=certs.fingerprint(self.fab.certificate(node)), catalogBootstrap='subscribe',
+                         cushion=VIDEO_LATENCY_MS)
+            links[node] = page + ('&' if '?' in page else '?') + urllib.parse.urlencode(query)
+        return links
 
     def cold_warm(self):
         subs = subscriber_nodes(self.scen, self.fab.order)
@@ -610,6 +646,10 @@ class Run:
                     lab_image=fab.image_info(fab.spec.lab_image) if fab.kind == 'docker' else None)
         r = fab.exec(fab.client(), f'{fab.python} -m aiomoqt.versions 2>&1 | head -5', check=False)
         meta['client_versions'] = r.stdout.strip().splitlines()
+        if self.video_ns:
+            meta['video'] = dict(namespace=self.video_ns, watch=self.watch_links())
+            for node, link in meta['video']['watch'].items():
+                print(f'watch on {node}: {link}', flush=True)
         # Partial until collect() rewrites it, so a live view can follow the test.
         self.write_meta(dict(meta, partial=True))
         fab.clock(self.label, 'start')
