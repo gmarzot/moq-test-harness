@@ -217,7 +217,7 @@ errors.
 [file_source.clip-a]
 file    = "clip-a.ts"     # in <work>/sources (.testbed/contrib/<deployment>/sources on a local host)
 sha256  = "<64 hex digits>"
-codec   = "mpeg2v"        # or "h264"
+codec   = "mpeg2v"        # or "h264", "hevc"
 mux_bps = 20000000        # optional: measured from the PCRs when left out
 
 [[test]]

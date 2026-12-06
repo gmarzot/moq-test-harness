@@ -58,7 +58,7 @@ TIERS = {t.name: t for t in (
 )}
 
 
-CODECS = ('mpeg2v', 'h264')
+CODECS = ('mpeg2v', 'h264', 'hevc')
 FILE_SOURCE_KEYS = {'file', 'sha256', 'codec', 'mux_bps'}
 PCR_WRAP = (1 << 33) * 300
 

@@ -190,7 +190,7 @@ class FileSources(unittest.TestCase):
     def test_rejects(self):
         for fs in (dict(sha256=SHA), dict(file='clip.ts'), dict(file='clip.ts', sha256='AB' * 32),
                    dict(file='clip.ts', sha256=SHA[:-1]), dict(file='../clip.ts', sha256=SHA),
-                   dict(file='clip.ts', sha256=SHA, codec='hevc'), dict(file='clip.ts', sha256=SHA, mux_bps=20.5e6),
+                   dict(file='clip.ts', sha256=SHA, codec='vp9'), dict(file='clip.ts', sha256=SHA, mux_bps=20.5e6),
                    dict(file='clip.ts', sha256=SHA, mux_bps=10), dict(file='clip.ts', sha256=SHA, loop=True)):
             with self.subTest(fs=fs):
                 self.raises({'clip': fs})
