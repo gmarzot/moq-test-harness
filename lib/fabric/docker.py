@@ -392,10 +392,10 @@ class DockerFabric:
         r = self.host.sh(f'cd {shlex.quote(self.stack)}/results/{label} && ls *.rc 2>/dev/null || true')
         return {Path(x).stem for x in r.stdout.split()}
 
-    def telemetry(self, label, seconds, peering_s=5, netdev_s=0.25, state_ms=None, state_s=None):
+    def telemetry(self, label, seconds, peering_s=5, netdev_s=0.25, state_ms=None, state_s=None, events_s=None):
         """Pollers beside each relay: /peering every peering_s, interface counters every netdev_s,
-        and /state every state_ms for state_s seconds when given. On the host, each relay's and client's
-        container CPU and memory every second."""
+        and when given, /state every state_ms for state_s seconds and the relay's event log every events_s.
+        On the host, each relay's and client's container CPU and memory every second."""
         self.cgroups(label, seconds)
         out = self.results_dir(label)
         for n in self.order:
@@ -404,6 +404,8 @@ class DockerFabric:
             jobs.append(('--netdev', netdev_s, seconds, '-net'))
             if state_ms and 'state' in urls:
                 jobs.append((f'--url state={urls["state"]}', state_ms / 1000, state_s or seconds, '-state'))
+            if events_s and 'events' in urls:
+                jobs.append((f'--events {urls["events"]}', events_s, seconds, '-events'))
             for args, interval, secs, suffix in jobs:
                 self.exec(self.holder(n), f'python3 {self.bin_dir}/fabric-poll.py {args} --interval {interval} '
                           f'--duration {secs} --out {out}/poll{suffix}-{n}.jsonl', user=self.user, detach=True)

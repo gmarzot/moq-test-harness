@@ -64,7 +64,8 @@ class AiomoqtRelay(Adapter):
         return 'http+unix://' + urllib.parse.quote(f'{folder}/control.sock', safe='')
 
     def poll_urls(self, node, fab=None):
-        return {'peering': f'{self.base(fab, node)}/moq-fabric'}
+        url = f'{self.base(fab, node)}/moq-fabric'
+        return {'peering': url, 'events': f'{url}/events'}
 
     def call(self, fab, node, method, path):
         return fab.admin(node, method, path, base=self.base(fab, node))

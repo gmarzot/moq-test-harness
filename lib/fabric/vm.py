@@ -410,9 +410,10 @@ class VMFabric:
         r = self.exec(target, f'cd {self.results_dir(label)} 2>/dev/null && ls *.rc 2>/dev/null || true')
         return {Path(x).stem for x in r.stdout.split()}
 
-    def telemetry(self, label, seconds, peering_s=5, netdev_s=0.25, state_ms=None, state_s=None):
+    def telemetry(self, label, seconds, peering_s=5, netdev_s=0.25, state_ms=None, state_s=None, events_s=None):
         """load-monitor on every host (relays add their process's CPU and memory and the nft counters every
-        sample, /peering every peering_s), and fast /state polling beside each relay when state_ms is given."""
+        sample, /peering every peering_s), and beside each relay, fast /state polling when state_ms is given
+        and its event log when events_s is."""
         out = self.results_dir(label)
         interval = max(0.25, netdev_s)
 
@@ -431,6 +432,10 @@ class VMFabric:
                 self.exec(t, f'python3 {self.bin_dir}/fabric-poll.py --url state={self.adapter_for(t).poll_urls(t, self)["state"]} '
                           f'--interval {state_ms / 1000} --duration {state_s or seconds} '
                           f'--out {out}/poll-state-{t}.jsonl', detach=True)
+            if events_s and t in self.order and 'events' in self.adapter_for(t).poll_urls(t, self):
+                self.exec(t, f'python3 {self.bin_dir}/fabric-poll.py '
+                          f'--events {self.adapter_for(t).poll_urls(t, self)["events"]} --interval {events_s} '
+                          f'--duration {int(seconds)} --out {out}/poll-events-{t}.jsonl', detach=True)
         self.each(self.targets(), start)
 
     def clock(self, label, tag):

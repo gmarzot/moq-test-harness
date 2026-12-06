@@ -4,7 +4,8 @@ publisher   = "ingest"
 subscribers = ["all"]
 video       = true
 sub_start_s = 2
-peering_poll_s = 5
+peering_poll_s = 1
+relay_events = true
 
 [[event]]
 at_s   = 30

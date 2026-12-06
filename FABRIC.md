@@ -161,7 +161,9 @@ and end the reference subscribers at `sub_stop_s` (default two seconds before
 the end), run a second publisher on `back_publisher` (a node or role) whose
 track (namespace `<ns>-back`) every subscriber relay also receives as
 `back-<node>`, publish the deployment's `clip` beside it (`video = true`, see
-[Video](#video)), and name subscribers and path expectations.
+[Video](#video)), collect the event logs of aiomoqt-relay nodes that keep one
+(`relay_events = true`: `poll-events-<node>.jsonl`, read every 0.5 s), and name
+subscribers and path expectations.
 
 - `[[subscriber]]`: `name`, `on` (a node or role) and `expect` (`complete`,
   the default, or `none`). `sub.*` events start and end it; it runs as
@@ -292,12 +294,15 @@ implementation, and shows:
   a `peer.metric` event has just changed.
 - **Viewers**: each reference subscriber's objects per second and its path from the publisher's relay. A
   viewer also shows the objects missing from its sequence and its longest wait for an object, and whether it
-  is stalled, its relay is down, or it ended.
+  is stalled, its relay is down, or it ended. In a [video](#video) test, each aiomoqt-relay with someone
+  watching also shows the video: how many watch it there, the objects arriving per second (frames, and an
+  end-of-group marker per group) and its path.
 - **Peer sessions**: each link's state, both ends' costs, smoothed RTT and send rates, from the relays'
   peering polls. A relay with no peering poll (LAPS) leaves its end blank.
 - **Relays**: CPU and memory, from `cgroup.jsonl` on Docker and the relay process (or its host) on VMs.
 - **Events**: the scenario's events beside what the data shows: a session lost or regained, a viewer moving
-  onto a new path, a stall and its loss.
+  onto a new path, a stall and its loss. With `relay_events`, also when a relay's video feed moved, at the
+  relay's own time.
 
 A skipped object counts as missing once it is a second late, and no longer if it still arrives, so a test's total is
 the report's. When live data stops coming, the page says so and for how long, and shows no viewer as receiving.
@@ -308,7 +313,11 @@ host, or on every VM, with a niced `tail -F` over the harness's ssh connections.
 it moves to the next test when one starts. Replay has a scrubber, 1×–10× speeds, space to pause, ←/→ to step
 5 s and T to switch light and dark.
 
-The path is inferred from link rates, so it assumes one track per test.
+**Paths** come from the relays where they say: an aiomoqt-relay whose `GET /moq-fabric` has `start_unix_ns`
+names the session that feeds each track, and its event log says when that changed. The view follows a track from
+relay to relay this way. A readout counts for 2.5 s, so without `relay_events` poll at least every 2 s
+(`peering_poll_s`). From a relay that does not say (moqx, LAPS, an older aiomoqt-relay), the rest of the path is
+inferred from link rates, which cannot tell tracks apart.
 
 ## Video
 
@@ -338,6 +347,8 @@ mkdir -p .testbed && ffmpeg -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi 
 `docker-video-aio-example` is a triangle of aiomoqt-relay nodes with viewers on
 the ingest and egress relays; its metric changes move the egress viewer's path
 while the ingest viewer's stays put. The links ask the player for a 500 ms buffer.
+The scenario polls the relays every second and collects their event logs, for the
+live view's video paths.
 
 On WSL2 with NAT networking, a browser on Windows does not reach UDP ports on
 WSL's loopback. Copy the deployment to `deployments/<name>.local.toml`, set its

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Sample control URLs and interface counters beside a relay, as JSONL.
 
-  fabric-poll.py [--url NAME=URL ...] [--netdev] [--cgroup NAME=ID ...] --interval S --duration S --out PATH
+  fabric-poll.py [--url NAME=URL ...] [--events URL] [--netdev] [--cgroup NAME=ID ...]
+                 --interval S --duration S --out PATH
 
 A URL is http://... or http+unix://<quoted socket path>/path. Its body is
-written only when it changed since its last sample. --netdev writes this
+written only when it changed since its last sample. --events follows an
+aiomoqt-relay's event log, one row per event. --netdev writes this
 namespace's interface addresses once, then every interface's rx/tx bytes and
 packets each interval. --cgroup samples a Docker container's cgroup (v2, run on
 the host): CPU microseconds and anonymous memory bytes, null while it is not running.
@@ -20,6 +22,36 @@ from unixhttp import request
 def fetch(url):
     status, body = request(url, timeout=2)
     return status, body if status < 400 else ''
+
+
+class EventLog:
+    """An aiomoqt-relay's paged event log (GET .../events?since=N), read once from its first event and again
+    from the first when the relay behind it restarted."""
+
+    def __init__(self, url):
+        self.url, self.since, self.start = url, 0, None
+        self.served = True
+
+    def read(self):
+        """The events since the last read; [] while the relay does not answer."""
+        out = []
+        while self.served:
+            status, body = fetch(f'{self.url}?since={self.since}')
+            if status != 200:
+                # An older relay has no event log.
+                self.served = status != 404
+                break
+            page = json.loads(body)
+            if page['start_unix_ns'] != self.start:
+                self.start = page['start_unix_ns']
+                if self.since:
+                    self.since = 0
+                    continue
+            out += [dict(start=self.start, event=e) for e in page['events']]
+            self.since = page['next']
+            if not page['events'] or self.since >= page['latest']:
+                break
+        return out
 
 
 def netdev():
@@ -60,6 +92,7 @@ def addresses():
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--url', action='append', default=[])
+    p.add_argument('--events')
     p.add_argument('--netdev', action='store_true')
     p.add_argument('--cgroup', action='append', default=[])
     p.add_argument('--interval', type=float, default=1.0)
@@ -68,6 +101,7 @@ def main():
     a = p.parse_args()
     urls = dict(u.split('=', 1) for u in a.url)
     groups = dict(c.split('=', 1) for c in a.cgroup)
+    log = EventLog(a.events) if a.events else None
     last = {}
     end = time.time() + a.duration
     with open(a.out, 'a', buffering=1) as out:
@@ -83,6 +117,8 @@ def main():
                     row['body'] = body
                     last[name] = body
                 out.write(json.dumps(row) + '\n')
+            for row in log.read() if log else ():
+                out.write(json.dumps({'t': time.time(), 'name': 'event', **row}) + '\n')
             if a.netdev:
                 out.write(json.dumps({'t': time.time(), 'name': 'netdev', 'dev': netdev()}) + '\n')
             if groups:

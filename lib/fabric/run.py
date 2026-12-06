@@ -29,7 +29,7 @@ SCENARIO_KEYS = {'description', 'mode', 'publisher', 'subscribers', 'pub_ns', 's
                  'state_poll_ms', 'settle_s', 'gap_s', 'warm_s', 'cold_order', 'namespace_check', 'netdev_s',
                  'event', 'population', 'audio_frames_per_group', 'fetch_history', 'expect_across', 'datagram',
                  'expect_remote', 'subscriber', 'expect_path', 'pub_start_s', 'sub_stop_s', 'expect_links',
-                 'back_publisher', 'track', 'late_s', 'video'}
+                 'back_publisher', 'track', 'late_s', 'video', 'relay_events'}
 EXPECT_REMOTE_KEYS = {'publisher_adapter', 'expect', 'defect'}
 POPULATION_KEYS = {'edge', 'subs', 'subs_per_proc'}
 SUBSCRIBER_KEYS = {'name', 'on', 'expect'}
@@ -37,6 +37,8 @@ PATH_KEYS = {'node', 'from_s', 'to_s', 'carries', 'subscribed', 'own_subscribe',
 PATH_STATES = ('carries', 'subscribed', 'own_subscribe')
 LINK_KEYS = {'from_s', 'to_s', 'carries', 'label'}
 DEFAULTS = dict(object_size=1000, rate=30, group_size=30)
+# How often relay_events reads the relays' event logs.
+EVENTS_S = 0.5
 # A video test's playout buffer, in the catalog and the player links.
 VIDEO_LATENCY_MS = 500
 # Where config-check mounts its files in the relay's image.
@@ -102,10 +104,11 @@ def load_scenario(name):
         at = f'{where}: expect_links {i}'
         config.only_keys(at, exp, LINK_KEYS)
         window(at, exp, ('carries',))
-    if not isinstance(data.get('video', False), bool):
-        raise config.ConfigError(f'{where}: video must be true or false')
+    for key in ('video', 'relay_events'):
+        if not isinstance(data.get(key, False), bool):
+            raise config.ConfigError(f'{where}: {key} must be true or false')
     stream_only = [k for k in ('subscriber', 'expect_path', 'expect_links', 'back_publisher', 'pub_start_s',
-                               'sub_stop_s', 'video') if data.get(k)]
+                               'sub_stop_s', 'video', 'relay_events') if data.get(k)]
     if stream_only and data['mode'] != 'stream':
         raise config.ConfigError(f'{where}: {", ".join(stream_only)} need mode = "stream"')
     if data.get('pub_ns', False) not in (True, False, 'both'):
@@ -346,7 +349,8 @@ class Run:
         sub_start, pub_start = self.scen.get('sub_start_s', 2), self.scen.get('pub_start_s', 0)
         sub_end = self.scen.get('sub_stop_s', secs - 2)
         self.fab.telemetry(self.label, secs + 10, peering_s=self.test.get('peering_poll_s', self.scen.get('peering_poll_s', 5)),
-                           netdev_s=self.scen.get('netdev_s', 0.25))
+                           netdev_s=self.scen.get('netdev_s', 0.25),
+                           events_s=EVENTS_S if self.scen.get('relay_events') else None)
         self.t_zero = self.fab.now()
         start = self.t_start = time.monotonic()
         subs = subscriber_nodes(self.scen, self.fab.order)

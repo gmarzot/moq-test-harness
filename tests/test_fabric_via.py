@@ -157,7 +157,8 @@ class Adapter(unittest.TestCase):
         self.assertEqual(AiomoqtRelay.base(None, 'via-1'), 'http+unix://%2Ffabric%2Frun%2Fcontrol.sock')
         fab = DockerFabric(deployment(), LINE)
         self.assertEqual(fab.adapter_for('via-1').poll_urls('via-1', fab),
-                         {'peering': 'http+unix://%2Ffabric%2Frun%2Fcontrol.sock/moq-fabric'})
+                         {'peering': 'http+unix://%2Ffabric%2Frun%2Fcontrol.sock/moq-fabric',
+                          'events': 'http+unix://%2Ffabric%2Frun%2Fcontrol.sock/moq-fabric/events'})
 
 
 class UnixHttp(unittest.TestCase):
