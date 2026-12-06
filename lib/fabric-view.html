@@ -146,6 +146,7 @@ const LINK_WINDOW_S = 2.5;   // a link rate older than this no longer counts
 const STALL_S = 1.5;         // a viewer with no objects for this long is stalled
 const NO_DATA_S = 5;         // live data older than this says nothing about now
 const READOUT_S = 12;        // a relay's word on who watches a track older than this no longer counts
+const DELAY_SETTLE_S = 5;    // a viewer's delay this long after a path change is the new path's
 const SPARK_S = 120;
 const $ = id => document.getElementById(id);
 const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -156,7 +157,7 @@ let S = null;
 function fresh(h) {
   return { view: h.view || {}, mode: h.mode, epoch: h.epoch, seq: 0, links: new Map(), cpu: new Map(), peers: new Map(),
     subs: new Map(), done: new Map(), pub: [], events: [], derived: [], sessionState: new Map(), tmin: null, tmax: null, T: null,
-    tracks: new Map(), feeds: new Map(), hashes: new Map(), video: new Map(),
+    tracks: new Map(), feeds: new Map(), hashes: new Map(), video: new Map(), delays: new Map(), moved: new Map(),
     playing: true, speed: 1, last: performance.now(), derivedTo: null, prevPaths: new Map(), stalled: new Set(),
     maxRate: 0, layout: null };
 }
@@ -192,6 +193,7 @@ function ingest(rows) {
     else if (r.k === 'cpu') put(series(S.cpu, r.node), r);
     else if (r.k === 'peers') { put(series(S.peers, r.node), r); sessionEvents(r); }
     else if (r.k === 'sub') { put(series(S.subs, r.name), r); deliveryEvents(r); }
+    else if (r.k === 'delay') put(series(S.delays, r.name), { t: r.t, n: r.ms });
     else if (r.k === 'pub') put(S.pub, r);
     else if (r.k === 'done') S.done.set(r.name, r.t);
     else if (r.k === 'event') put(S.events, r);
@@ -309,6 +311,27 @@ function pathsInto(node, edges, from) {
   return found;
 }
 function pathText(paths) { return paths.map(p => p.join(' › ')).join('  +  '); }
+const ms = v => `${v < 10 ? v.toFixed(1) : Math.round(v)} ms`;
+function delayAt(name, T) {
+  const r = at(S.delays.get(name), T);
+  return r && T - r.t <= LINK_WINDOW_S ? r.n : null;
+}
+function delaysIn(name, from, to) {
+  return (S.delays.get(name) || []).filter(r => r.t > from && r.t <= to).map(r => r.n).sort((a, b) => a - b);
+}
+// What a path change did to a viewer's delay, once the new path has carried it for a few seconds. Only a clear
+// change counts: every second after it above, or below, every second before.
+function delayEvent(name, s) {
+  const m = S.moved.get(name);
+  if (!m || s < m.to + DELAY_SETTLE_S) return;
+  S.moved.delete(name);
+  // A path change shows up to two seconds after the cost that caused it.
+  const before = delaysIn(name, m.from - 3 - DELAY_SETTLE_S, m.from - 3), after = delaysIn(name, m.to + 1, s + 0.5);
+  if (before.length < 3 || after.length < 3) return;
+  const fell = after[after.length - 1] < before[0], rose = after[0] > before[before.length - 1];
+  const [was, is] = [before, after].map(v => v[v.length >> 1]);
+  if ((fell || rose) && Math.abs(is - was) >= 1) S.derived.push({ t: s + 0.5, icon: fell ? '↓' : '↑', text: `${name}: delay ${ms(was)} → ${ms(is)}` });
+}
 function viewerNames() { return [...S.subs.keys()].sort(); }
 
 function derivePaths() {
@@ -339,9 +362,11 @@ function derivePaths() {
             ? `${name}: moving onto ${added.join(', ')} while the old path drains`
             : `${name}: now on ${cur.join(' + ')}`;
           S.derived.push({ t: s + 0.5, icon: '⇢', text });
+          S.moved.set(name, { from: (S.moved.get(name) || { from: s }).from, to: s });
         }
         S.prevPaths.set(name, cur);
       }
+      delayEvent(name, s);
     }
     S.derivedTo = s;
   }
@@ -368,7 +393,7 @@ function layout() {
       col.splice(col.indexOf(a) + 1, 0, b);
     }
   }
-  const W = 1000, H = 600, mx = 240, my = 110;
+  const W = 1000, H = 600, mx = 275, my = 110;
   const pos = new Map();
   const ncol = cols.filter(Boolean).length;
   cols.filter(Boolean).forEach((col, ci) => {
@@ -528,7 +553,8 @@ function drawTopo(T) {
   for (const w of videoViewers(T)) add(w.node, `${w.icon} ${w.name} × ${w.viewers}`, w.cls);
   for (const name of viewerNames()) {
     const r = at(S.subs.get(name), T) || S.subs.get(name)[0], st = viewerState(name, T);
-    add(r.node, `${st.icon} ${name}`, st.cls);
+    const delay = st.cls === 'good' ? delayAt(name, T) : null;
+    add(r.node, `${st.icon} ${name}${delay === null ? '' : ` · ${ms(delay)}`}`, st.cls);
   }
   for (const [node, list] of slots) {
     const p = pos.get(node);
@@ -589,19 +615,19 @@ function drawViewers(T) {
     box.querySelectorAll('canvas').forEach(cv => hoverSpark(cv));
   }
   const edges = carrying(T);
-  const head = (div, node, st, unit, source, paths) => {
+  const head = (div, node, st, big, unit, source, paths) => {
     const pill = div.querySelector('.status');
     pill.className = `pill status ${st.cls}`;
     pill.textContent = `${st.icon} ${st.word}`;
     div.querySelector('.on').textContent = `on ${node} · ${impl(node).name}`;
-    div.querySelector('.big').innerHTML = st.rate === null ? '' : `${st.rate}<small>${unit}</small>`;
+    div.querySelector('.big').innerHTML = big === null ? '' : `${big}<small>${unit}</small>`;
     div.querySelector('.path').textContent = node === source ? 'at the publisher’s relay'
       : (paths.length ? `path ${pathText(paths)}` : 'path —');
   };
   for (const div of box.children) {
     const name = div.dataset.name, w = watched.get(name);
     if (w) {
-      head(div, w.node, w, 'objects/s', S.view.publisher, w.cls === 'good' ? trackPaths(w.node, w.hash, S.view.publisher, T, edges) : []);
+      head(div, w.node, w, w.rate, 'objects/s', S.view.publisher, w.cls === 'good' ? trackPaths(w.node, w.hash, S.view.publisher, T, edges) : []);
       const facts = div.querySelector('.facts');
       facts.textContent = `${w.viewers} watching`;
       facts.title = 'Objects per second arriving at the relay, frames and end-of-group markers, and the viewers it serves them to';
@@ -610,44 +636,56 @@ function drawViewers(T) {
     }
     const arr = S.subs.get(name), st = viewerState(name, T);
     const r = st.row || arr[0];
-    head(div, r.node, st, 'objects/s', sourceOf(name), st.cls === 'good' ? viewerPaths(name, r.node, T, edges) : []);
+    const delays = S.delays.get(name), delay = st.cls === 'good' ? delayAt(name, T) : null;
+    const [big, unit] = delay === null ? [st.rate, 'objects/s'] : [ms(delay).split(' ')[0], 'ms delay'];
+    head(div, r.node, st, big, unit, sourceOf(name), st.cls === 'good' ? viewerPaths(name, r.node, T, edges) : []);
     let lost = 0, gap = 0, got = 0;
     const end = idx(arr, T);
     for (let i = 0; i <= end; i++) { lost += arr[i].lost; got += arr[i].n; if (T - arr[i].t <= 60) gap = Math.max(gap, arr[i].gap_ms); }
     const facts = div.querySelector('.facts');
-    facts.textContent = `${lost} lost · longest wait ${Math.round(gap)} ms`;
+    facts.textContent = `${delay === null ? '' : `${st.rate}/s · `}${lost} lost · longest wait ${Math.round(gap)} ms`;
     facts.title = `${got.toLocaleString()} objects received; the longest wait is over the last minute`;
-    spark(div.querySelector('canvas'), arr, T, impl(r.node).color);
+    if (delays) spark(div.querySelector('canvas'), delays, T, impl(r.node).color, { hole: LINK_WINDOW_S, text: d => `delay ${ms(d.n)}`, band: true, losses: arr });
+    else spark(div.querySelector('canvas'), arr, T, impl(r.node).color);
   }
 }
-function spark(cv, arr, T, color, { hole = STALL_S, text = null } = {}) {
+// band: the scale spans the values in view, labelled, instead of starting at zero.
+function spark(cv, arr, T, color, { hole = STALL_S, text = null, band = false, losses = arr } = {}) {
   const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
   if (cv.width !== Math.round(w * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); }
   const g = cv.getContext('2d');
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
   g.clearRect(0, 0, w, h);
   const t0 = T - SPARK_S, top = 6, bottom = h - 4;
-  const peak = Math.max(1, ...(S.pub.length && !text ? S.pub : arr).map(p => p.n)) * 1.15;
-  const X = t => (t - t0) / SPARK_S * w, Y = v => bottom - v / peak * (bottom - top);
+  const pad = band ? 52 : 0, seen = band ? arr.filter(r => r.t >= t0 && r.t <= T).map(r => r.n) : [];
+  const low = seen.length ? Math.max(0, Math.floor(Math.min(...seen)) - 2) : 0;
+  const peak = band ? Math.max(low + 10, Math.ceil(Math.max(0, ...seen)) + 2)
+    : Math.max(1, ...(S.pub.length && !text ? S.pub : arr).map(p => p.n)) * 1.15;
+  const X = t => pad + (t - t0) / SPARK_S * (w - pad), Y = v => bottom - (v - low) / (peak - low) * (bottom - top);
+  if (band) {
+    g.fillStyle = css('--ink2'); g.font = '13px system-ui, sans-serif'; g.textBaseline = 'top';
+    g.fillText(`${peak} ms`, 0, 2); g.textBaseline = 'bottom'; g.fillText(`${low} ms`, 0, h);
+  }
   g.strokeStyle = css('--axis'); g.lineWidth = 1;
-  g.beginPath(); g.moveTo(0, bottom + .5); g.lineTo(w, bottom + .5); g.stroke();
+  g.beginPath(); g.moveTo(pad, bottom + .5); g.lineTo(w, bottom + .5); g.stroke();
   g.strokeStyle = css('--warn'); g.lineWidth = 1;
   for (const e of S.events) if (e.t > t0 && e.t <= T) { g.beginPath(); g.moveTo(X(e.t), top); g.lineTo(X(e.t), bottom); g.stroke(); }
   g.strokeStyle = css(color); g.lineWidth = 2; g.lineJoin = g.lineCap = 'round';
   g.beginPath();
   let prev = null;
   for (const r of arr) {
-    if (r.t < t0 - 1 || r.t > T) continue;
-    // A second with no arrivals draws as zero, so a stall shows as a dip.
-    if (prev && r.t - prev.t > hole) { g.lineTo(X(prev.t + 1), Y(0)); g.lineTo(X(r.t - 1), Y(0)); }
-    if (prev) g.lineTo(X(r.t), Y(r.n)); else g.moveTo(X(r.t), Y(r.n));
+    if (r.t < t0 - (band ? 0 : 1) || r.t > T) continue;
+    // A second with no arrivals draws as zero, so a stall shows as a dip; a delay has a break there.
+    const late = prev && r.t - prev.t > hole;
+    if (late && !band) { g.lineTo(X(prev.t + 1), Y(0)); g.lineTo(X(r.t - 1), Y(0)); }
+    if (prev && !(late && band)) g.lineTo(X(r.t), Y(r.n)); else g.moveTo(X(r.t), Y(r.n));
     prev = r;
   }
-  if (prev && T - (prev.last_t || prev.t) > hole) { g.lineTo(X(prev.t + 1), Y(0)); g.lineTo(X(T), Y(0)); }
+  if (prev && !band && T - (prev.last_t || prev.t) > hole) { g.lineTo(X(prev.t + 1), Y(0)); g.lineTo(X(T), Y(0)); }
   g.stroke();
   g.fillStyle = css('--crit');
-  for (const r of arr) if (r.lost > 0 && r.t > t0 && r.t <= T) { g.beginPath(); g.arc(X(r.t), top + 4, 4, 0, 7); g.fill(); }
-  cv._view = { t0, arr, hole, text };
+  for (const r of losses) if (r.lost > 0 && r.t > t0 && r.t <= T) { g.beginPath(); g.arc(X(r.t), top + 4, 4, 0, 7); g.fill(); }
+  cv._view = { t0, arr, hole, text, pad };
 }
 function hoverSpark(cv) {
   const tip = $('tip');
@@ -655,7 +693,7 @@ function hoverSpark(cv) {
     const v = cv._view;
     if (!v) return;
     const rect = cv.getBoundingClientRect();
-    const t = v.t0 + (ev.clientX - rect.left) / rect.width * SPARK_S;
+    const t = v.t0 + (ev.clientX - rect.left - v.pad) / (rect.width - v.pad) * SPARK_S;
     const r = at(v.arr, t + 0.5);
     tip.style.display = 'block';
     tip.style.left = (ev.clientX + 14) + 'px'; tip.style.top = (ev.clientY - 30) + 'px';

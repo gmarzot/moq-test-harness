@@ -429,11 +429,11 @@ class Deployment:
             if port is None:
                 continue
             name = node['name']
-            if self.provider != 'docker' or self.fabric is None:
-                raise ConfigError(f'{where}: node {name}: viewer_port applies only to Docker fabrics')
+            if self.fabric is None:
+                raise ConfigError(f'{where}: node {name}: viewer_port applies only to fabrics')
             if not isinstance(port, int) or isinstance(port, bool) or not 0 < port < 65536:
                 raise ConfigError(f'{where}: node {name}: viewer_port must be a UDP port number')
-            if port in ports:
+            if self.provider == 'docker' and port in ports:
                 raise ConfigError(f'{where}: nodes {ports[port]} and {name} share viewer_port {port}')
             ports[port] = name
 

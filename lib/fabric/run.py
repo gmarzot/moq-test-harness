@@ -208,8 +208,6 @@ class Run:
 
     def check_clip(self, at):
         clip = self.fab.spec.clip
-        if self.dep.provider != 'docker':
-            raise config.ConfigError(f'{at}: video tests run only on Docker fabrics')
         if clip is None:
             raise config.ConfigError(f'{at}: publishes a video; name an mp4 as clip in [fabric]')
         if not clip.is_file():

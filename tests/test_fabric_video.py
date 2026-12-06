@@ -41,17 +41,10 @@ class Config(unittest.TestCase):
                (node(0, adapter='moqx-peering', relay_args=['--x']), 'takes no relay_args'),
                (node(3, relay_args=['--dual']), 'apply only to relay nodes'),
                (node(0, viewer_port=4443), 'share viewer_port 4443'),
-               (node(0, viewer_port='4441'), 'UDP port number'),
-               (lambda d: d.update(provider='static', host=None), 'viewer_port applies only to Docker')]
+               (node(0, viewer_port='4441'), 'UDP port number')]
         for edit, msg in bad:
             with self.subTest(msg=msg), self.assertRaisesRegex(config.ConfigError, msg):
-                def apply(d, edit=edit):
-                    edit(d)
-                    if d['provider'] == 'static':
-                        del d['host']
-                        for n in d['nodes']:
-                            n['address'] = '10.0.0.1'
-                deployment(apply)
+                deployment(edit)
 
     def test_clip_path(self):
         self.assertEqual(deployment().fabric.clip, ROOT / '.testbed/clip.mp4')

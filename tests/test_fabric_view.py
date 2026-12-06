@@ -91,6 +91,16 @@ class Parsers(unittest.TestCase):
         rows, total, missing = self.lost((100.1, 0, 0), (100.2, 0, 2), (101.5, 0, 3), (102.5, 0, 1), (103.5, 1, 1))
         self.assertEqual((rows, total, missing), ([0, 1, -1, 2], 2, 2))
 
+    def test_delay_per_interval(self):
+        rows = []
+        for who, line in (('sub', '7.3   0-1s      2      1.0/s     39        30/s      243Kbps   34ms p99:35ms        131us    0.00% (0)'),
+                          ('sub', '8.3   1-2s      3      1.0/s     69        30/s      243Kbps   480us p99:1.2ms      99us     0.00% (0)'),
+                          ('sub', '9.3   2-3s      3      0.0/s     69        0/s       0bps      --                   99us     0.00% (0)'),
+                          ('pub', '9.3   2-3s      3      1.0/s     69        30/s      243Kbps   34ms p99:35ms        99us     0.00% (0)')):
+            rows += fv.Arrivals(who, 'sub-c', 'c', 5).feed(line + '\n')
+        self.assertEqual(rows, [dict(k='delay', name='sub-c', node='c', t=7.3, ms=34.0),
+                                dict(k='delay', name='sub-c', node='c', t=8.3, ms=0.48)])
+
     def test_publisher_counts_sends(self):
         p = fv.parser_for('pub.log', ctx())
         rows = [r for line in (sent(5.1, 0, 0), sent(5.6, 0, 1), sent(6.2, 0, 2)) for r in p.feed(line)] + p.flush()

@@ -108,6 +108,7 @@ is reported as SKIP, and the suite goes on.
 | `edge-scale` | one load_sim audience per relay | every audience holds the gate on its own |
 | `late-join` | an MSF publisher (pub_media: catalog and audio), then one late `sub_media --analyze` per relay: time to catalog and to each track's first frame | catalog received, every track delivered without duplicates; a refused catalog joining FETCH across peering is XFAIL (`expect_across`) |
 | `video-metric` | a looped video for browsers beside the reference stream, while the ingest relay moves the egress relay's traffic between the direct link and the transit relay every 30 s, at a group's end (see [Video](#video)) | per event: `hitless` for the reference subscribers; the video is for watching |
+| `video-demo` | `video-metric` for ten minutes, with a change every minute | as `video-metric` |
 | `metric-flip` | path changes through each relay's own control API: onto the direct link at a group's end and mid-group, then by the transit relay, each followed by a change back | per event: `hitless`; each event is labelled with where in its group the publisher was |
 | `datagram-transit-origin` | datagrams published on the transit relay, a subscriber on every relay | every subscriber gets every datagram once |
 | `datagram-through-transit` | datagrams from the ingest relay while the transit relay has a local subscriber | every subscriber, the egress relay's included, gets every datagram once |
@@ -292,17 +293,18 @@ implementation, and shows:
   that during a move the old path shows while it drains.
 - **Costs**: a badge at the end of a link whose session costs more than its relay's node metric, or whose cost
   a `peer.metric` event has just changed.
-- **Viewers**: each reference subscriber's objects per second and its path from the publisher's relay. A
-  viewer also shows the objects missing from its sequence and its longest wait for an object, and whether it
-  is stalled, its relay is down, or it ended. In a [video](#video) test, each aiomoqt-relay with someone
-  watching also shows the video: how many watch it there, the objects arriving per second (frames, and an
-  end-of-group marker per group) and its path.
+- **Viewers**: each reference subscriber's delay from the publisher (the mean over each second, drawn for the last
+  two minutes) and its path from the publisher's relay. The delay is as good as the two hosts' clocks, and exact
+  where they share one. A viewer also shows its objects per second, the objects missing from its sequence and its
+  longest wait for an object, and whether it is stalled, its relay is down, or it ended. In a [video](#video) test,
+  each aiomoqt-relay with someone watching also shows the video: how many watch it there, the objects arriving per
+  second (frames, and an end-of-group marker per group) and its path.
 - **Peer sessions**: each link's state, both ends' costs, smoothed RTT and send rates, from the relays'
   peering polls. A relay with no peering poll (LAPS) leaves its end blank.
 - **Relays**: CPU and memory, from `cgroup.jsonl` on Docker and the relay process (or its host) on VMs.
 - **Events**: the scenario's events beside what the data shows: a session lost or regained, a viewer moving
-  onto a new path, a stall and its loss. With `relay_events`, also when a relay's video feed moved, at the
-  relay's own time.
+  onto a new path, a clear change in its delay after that, a stall and its loss. With `relay_events`, also when a
+  relay's video feed moved, at the relay's own time.
 
 A skipped object counts as missing once it is a second late, and no longer if it still arrives, so a test's total is
 the report's. When live data stops coming, the page says so and for how long, and shows no viewer as receiving.
@@ -353,7 +355,11 @@ live view's video paths.
 On WSL2 with NAT networking, a browser on Windows does not reach UDP ports on
 WSL's loopback. Copy the deployment to `deployments/<name>.local.toml`, set its
 `viewer_address` to WSL's own address (the first one `hostname -I` prints, which
-can change on restart), and run `<name>`. Video tests run on Docker fabrics only.
+can change on restart), and run `<name>`.
+
+On VMs a relay's `viewer_port` is its own client port (4433 for aiomoqt-relay and moqx), and its link has the
+relay's public address. The browser's address must be allowed to reach it (`allowed_cidrs`). Each run copies the
+clip to the reference host, where `pub_media` runs.
 
 ## VM fabrics
 
@@ -414,6 +420,7 @@ RELAYS=none TOOLS=aiomoqt AIOMOQT_VERSION=0.15.0rc4 ./bin/testbed-provision.sh
 ./bin/aiomoqt-relay-build.sh oci-regions                   # on the first relay host
 ./bin/moqbench fabric deploy oci-regions                   # the image to the other relays
 ./bin/moqbench fabric run oci-regions example-regions
+./bin/moqbench fabric run oci-regions example-regions-video   # ten minutes, to watch in a browser (Video)
 ./bin/moqbench down oci-regions                            # every region, then a check of what each has left
 ```
 
