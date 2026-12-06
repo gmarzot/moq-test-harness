@@ -610,6 +610,8 @@ class Run:
                     lab_image=fab.image_info(fab.spec.lab_image) if fab.kind == 'docker' else None)
         r = fab.exec(fab.client(), f'{fab.python} -m aiomoqt.versions 2>&1 | head -5', check=False)
         meta['client_versions'] = r.stdout.strip().splitlines()
+        # Partial until collect() rewrites it, so a live view can follow the test.
+        self.write_meta(dict(meta, partial=True))
         fab.clock(self.label, 'start')
         missing = []
         try:
@@ -654,4 +656,9 @@ class Run:
             dst = self.out / 'stack' / src.relative_to(stack)
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_bytes(src.read_bytes())
-        (self.out / 'meta.json').write_text(json.dumps(meta, indent=1, default=str) + '\n')
+        self.write_meta(meta)
+
+    def write_meta(self, meta):
+        tmp = self.out / 'meta.json.tmp'
+        tmp.write_text(json.dumps(meta, indent=1, default=str) + '\n')
+        tmp.replace(self.out / 'meta.json')
