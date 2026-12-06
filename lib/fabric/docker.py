@@ -374,7 +374,9 @@ class DockerFabric:
 
     def telemetry(self, label, seconds, peering_s=5, netdev_s=0.25, state_ms=None, state_s=None):
         """Pollers beside each relay: /peering every peering_s, interface counters every netdev_s,
-        and /state every state_ms for state_s seconds when given."""
+        and /state every state_ms for state_s seconds when given. On the host, each relay's and client's
+        container CPU and memory every second."""
+        self.cgroups(label, seconds)
         out = self.results_dir(label)
         for n in self.order:
             urls = self.adapter_for(n).poll_urls(n, self)
@@ -385,6 +387,20 @@ class DockerFabric:
             for args, interval, secs, suffix in jobs:
                 self.exec(self.holder(n), f'python3 {self.bin_dir}/fabric-poll.py {args} --interval {interval} '
                           f'--duration {secs} --out {out}/poll{suffix}-{n}.jsonl', user=self.user, detach=True)
+
+    def cgroups(self, label, seconds):
+        """fabric-poll --cgroup on the host for every relay and client container, into cgroup.jsonl."""
+        names = {**{n: self.relay(n) for n in self.order}, **{c: self.client(c) for c in self.clients}}
+        r = self.host.sh(f"docker inspect -f {shlex.quote('{{.Name}} {{.Id}}')} {' '.join(names.values())} "
+                         '2>/dev/null', check=False)
+        ids = dict(line.lstrip('/').split() for line in r.stdout.splitlines() if len(line.split()) == 2)
+        groups = ' '.join(f'--cgroup {n}={ids[c]}' for n, c in names.items() if c in ids)
+        if not groups:
+            return
+        d = f'results/{label}'
+        self.host.sh(f'cd {shlex.quote(self.stack)} && mkdir -p {d} && (setsid python3 bin/fabric-poll.py {groups} '
+                     f'--interval 1 --duration {int(seconds)} --out {d}/cgroup.jsonl '
+                     f'</dev/null >/dev/null 2>{d}/cgroup.err &)')
 
     def clock(self, label, tag):
         """One host, one clock: nothing to record."""

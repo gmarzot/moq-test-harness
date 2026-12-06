@@ -484,7 +484,7 @@ class Suite:
     KEYS = {'description', 'requires', 'test'}
     TEST_KEYS = {'type', 'tool', 'video', 'max_per_box', 'seconds', 'suffix', 'subscriber_nodes', 'relay', 'threads', 'note', *SETTINGS}
     FABRIC_KEYS = {'type', 'scenario', 'topology', 'links', 'seconds', 'suffix', 'note', 'draft', 'pub_draft',
-                   'sub_draft', 'object_size', 'rate', 'group_size', 'pub_ns', 'peering_poll_s', 'slo_ms'}
+                   'sub_draft', 'object_size', 'rate', 'group_size', 'pub_ns', 'peering_poll_s', 'slo_ms', 'subs'}
 
     def __init__(self, name, data):
         self.name = name
@@ -547,7 +547,7 @@ class Suite:
         if test.get('topology', 'line') not in topology.SHAPES:
             raise ConfigError(f'{at}: topology must be one of {", ".join(sorted(topology.SHAPES))}')
         positive_int(at, 'seconds', test.get('seconds'))
-        for key in ('draft', 'pub_draft', 'sub_draft', 'object_size', 'rate', 'group_size', 'slo_ms'):
+        for key in ('draft', 'pub_draft', 'sub_draft', 'object_size', 'rate', 'group_size', 'slo_ms', 'subs'):
             if key in test:
                 positive_int(at, key, test[key])
         if test.get('pub_ns', False) not in (True, False, 'both'):

@@ -162,6 +162,8 @@ class Run:
         if late or self.scen.get('sub_stop_s', 0) > test['seconds']:
             raise config.ConfigError(f'{at}: expectation windows or sub_stop_s end after the test\'s '
                                      f'{test["seconds"]} s')
+        if 'subs' in test and not self.scen['population']:
+            raise config.ConfigError(f'{at}: subs sets the size of a population, and {test["scenario"]} has none')
         if self.back and self.back == topology.resolve(self.scen.get('publisher', 'ingest'), spec.order):
             raise config.ConfigError(f'{at}: back_publisher is the publisher\'s relay')
         shape = test.get('topology', spec.topology)
@@ -305,9 +307,9 @@ class Run:
                 name = f'pop-{edge}-{k}'
                 argv = [*self.tool('aiomoqt.tools.load_sim'), self.fab.client_url(edge), '-k', '--draft', self.sub_draft,
                         '--role', 'sub', '-N', self.ns, '-T', self.track, '-s', self.opts['object_size'],
-                        '-r', self.opts['rate'], '-g', self.opts['group_size'], '--subs', pop['subs'],
-                        '--subs-per-proc', pop.get('subs_per_proc', 100), '-t', int(seconds), '-i', 1,
-                        '--report', f'{self.dir}/{name}.csv']
+                        '-r', self.opts['rate'], '-g', self.opts['group_size'],
+                        '--subs', self.test.get('subs', pop['subs']), '--subs-per-proc', pop.get('subs_per_proc', 100),
+                        '-t', int(seconds), '-i', 1, '--report', f'{self.dir}/{name}.csv']
                 self.launch(name, argv, where=where)
 
     def wait(self, names, limit_s):

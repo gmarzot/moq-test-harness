@@ -87,7 +87,8 @@ seconds  = 165
 Test keys: `object_size`, `rate`, `group_size` (default 1000 B, 30/s, 30 per
 group), `draft`, `pub_draft` and `sub_draft` (the publishers' and the
 subscribers' MoQT draft, by default `draft`), `pub_ns` (overrides the
-scenario's), `peering_poll_s`, `slo_ms`, `links` (custom), `suffix`, `note`. A
+scenario's), `peering_poll_s`, `slo_ms`, `subs` (the size of every population
+in the scenario), `links` (custom), `suffix`, `note`. A
 test whose clients would use a draft one of its relays does not take (LAPS: 18)
 is reported as SKIP, and the suite goes on.
 
@@ -245,7 +246,9 @@ object IDs.
   PUBLISH_NAMESPACE or PUBLISH as it logs writing it.
 
 A run folder holds the client logs, `faults.jsonl`, the pollers' JSONL (a body is
-stored only when it changed; `poll-net-*` holds interface counters), each relay's log and final `/peering` and
+stored only when it changed; `poll-net-*` holds interface counters; `cgroup.jsonl`
+each relay's and client's container CPU and memory, sampled every second on the
+host), each relay's log and final `/peering` and
 `/state`, the rendered stack, `meta.json` (images, versions, addresses) and
 `summary.json` from `./bin/fabric-report.py`. A `sessions` run adds
 `sessions-<node>.json`; a `config` run adds `config-check.json`, each case's exit
@@ -253,6 +256,13 @@ status and output.
 
 Polling a relay's control API is not free and can change what it measures:
 `peering_poll_s` sets the rate, and the steady scenario polls every 5 s.
+
+**Cost**: the summary's `cost` gives each relay's and client's CPU (mean, and
+peak over spans of a second or more, in cores) and peak memory over the
+publisher's sends. On Docker it comes from each container's cgroup (memory is
+its anonymous memory); on VMs from the relay's process, by the adapter's
+process name (memory is its RSS), and from the whole host for clients and for
+a relay process that was not found.
 
 ## VM fabrics
 
@@ -290,8 +300,8 @@ them.
 from every other relay.
 
 **Telemetry**: `remote/load-monitor.py` runs on every host for the run. On a
-relay it also samples `/peering` every `peering_poll_s` and the nft counters
-every sample; the namespace check polls `/state` beside each relay as on Docker.
+relay it also sums the relay process's CPU, RSS and threads and samples the nft
+counters every sample, and `/peering` every `peering_poll_s`; the namespace check polls `/state` beside each relay as on Docker.
 
 **Clock**: `./bin/testbed-chrony.sh` makes the reference host a chrony server
 disciplined by the provider's link-local time service, and every other host its
@@ -424,7 +434,10 @@ relay-restart and its kill variant, edge-scale and namespace-tuples) and
 `suites/example-mix-aio-line.toml` the line tests (steady, peer-churn,
 relay-restart and its kill variant). The ingest rotation measures aio as the
 publisher's relay, the egress rotation as the subscriber's relay; every relay
-has subscribers in each.
+has subscribers in each. `suites/example-fanout-step.toml` grows the egress
+relay's audience from 500 to 4,000 subscribers: on the three line deployments
+the egress is moqx, LAPS and aio in turn, so its `cost` and gate rows compare
+the implementations as the subscriber's relay.
 
 ```bash
 ./bin/moqx-peering-build.sh docker-mix-aio-ingest-example

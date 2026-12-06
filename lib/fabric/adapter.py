@@ -21,6 +21,8 @@ class Adapter:
     drafts = ()
     # Peer state can be read often without disturbing the fabric.
     cheap_state = False
+    # The relay's process name (/proc/<pid>/comm), for CPU and memory sampling on VMs.
+    process = ''
 
     def render(self, node, ctx):
         """{relative path: text} for one relay node under nodes/<node>/."""

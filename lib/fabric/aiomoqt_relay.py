@@ -27,6 +27,7 @@ class AiomoqtRelay(Adapter):
     client_port = CLIENT_PORT
     client_path = ''
     cheap_state = True
+    process = 'aiomoqt-relay'
 
     def command(self, node, ctx):
         fab = ctx['fabric']

@@ -26,6 +26,7 @@ class MoqxPeering(Adapter):
     client_port = 4433
     client_path = '/moq-relay'
     cheap_state = True
+    process = 'moqx'
 
     def config(self, node, ctx):
         fab = ctx['fabric']
