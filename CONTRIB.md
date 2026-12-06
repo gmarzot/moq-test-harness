@@ -233,13 +233,16 @@ scenario = "replay"       # e.g. join_s = 0, drain_s = 5
   `mux_bps` is left out it is measured between the first and last PCR of the first PCR PID
   (`mux_from = "pcr"` in `meta.json`). SRT's `inputbw`, the repair FETCH history and cross-traffic
   loads use that rate.
-- It plays once, paced as above. `tsp` starts on a FIFO; a feeder opens the FIFO, sleeps until the
-  anchor and writes the file into it, so `tsp`'s start-up does not delay the first datagram. Its start
-  is in `source-feed.json`; `meta.json` has `anchor` and `first_datagram` (the input tap's first
+- It plays once on a fixed cadence, not on its PCR: datagram k (7 TS, 1316 B) leaves at
+  anchor + k x 1316 x 8 / `mux_bps`. Two seconds before the anchor (`PRELUDE_LEAD_S`) one datagram of
+  the file's first PAT, its PMT and five nulls goes out, so a publisher that waits for its input's
+  program before connecting is subscribed when the stream starts. Taps capture that datagram but
+  do not count a PAT/PMT/null-only datagram as the stream's start. The pacer's start and send lateness
+  are in `source-feed.json`; `meta.json` has `anchor` and `first_datagram` (the input tap's first
   datagram against the anchor, in ms).
 - The run measures from `join_s` (which may be 0) to the end of the file, then drains `drain_s`;
-  `seconds`, `--seconds`, `run_s` and `source_mode` do not apply. MoQT subscribers still start 3 s
-  after the source, as for synthetic sources.
+  `seconds`, `--seconds`, `run_s` and `source_mode` do not apply. MoQT subscribers on relay lanes
+  still start 3 s after the source, as for synthetic sources.
 
 ## Lanes
 

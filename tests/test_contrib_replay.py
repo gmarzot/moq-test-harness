@@ -274,28 +274,43 @@ class FileSources(unittest.TestCase):
 
 
 class Anchor(unittest.TestCase):
-    def test_play_cmd_starts_tsp_on_a_fifo_and_feeds_it_at_the_anchor(self):
-        cmd = sources.play_cmd('clip.ts', 1234.5678901)
-        self.assertTrue(cmd.startswith('mkfifo /tmp/source.ts && { tsp --buffer-size-mb 1 -I file /tmp/source.ts '
-                                       '-P regulate --pcr-synchronous -O ip --packet-burst 7 '))
-        self.assertIn(' 1234.5678901 /sources/clip.ts /tmp/source.ts /out/source-feed.json; wait; }', cmd)
+    def test_play_cmd_paces_the_file_from_the_anchor(self):
+        cmd = sources.play_cmd('clip.ts', 1234.5678901, 20_000_000)
+        self.assertTrue(cmd.startswith('python3 -c '))
+        self.assertTrue(cmd.endswith(f" 1234.5678901 /sources/clip.ts {sources.GROUP_IN} {sources.PORT_IN} 20000000 "
+                                     f"{sources.PRELUDE_LEAD_S} /out/source-feed.json"))
 
-    def test_feeder_writes_the_file_from_the_anchor(self):
+    def test_pacer_sends_the_prelude_then_the_file_on_a_fixed_cadence(self):
+        import socket
         import time
+        null = b'\x47\x1f\xff\x10' + b'\xff' * 184
+        pat = bytes([0x47, 0x40, 0x00, 0x10, 0x00, 0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xF0,
+                     0x00, 0, 0, 0, 0]) + b'\xff' * 167
+        pmt = bytes([0x47, 0x50, 0x00, 0x10]) + b'\xff' * 184
+        es = bytes([0x47, 0x01, 0x00, 0x10]) + b'\x00' * 184
+        data = pat + pmt + es * 698
+        rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        rx.bind(('127.0.0.1', 0))
+        rx.settimeout(5)
         with tempfile.TemporaryDirectory() as d:
-            data = os.urandom(300_000)
             Path(f'{d}/in.ts').write_bytes(data)
-            os.mkfifo(f'{d}/fifo')
-            reader = subprocess.Popen(['sh', '-c', f'cat {d}/fifo > {d}/out.ts'])
-            anchor = time.monotonic() + 0.3
-            subprocess.run([sys.executable, '-c', sources.FEED_PY, repr(anchor), f'{d}/in.ts', f'{d}/fifo', f'{d}/feed.json'],
-                           check=True, timeout=20)
-            reader.wait(timeout=10)
-            self.assertEqual(Path(f'{d}/out.ts').read_bytes(), data)
+            anchor = time.monotonic() + 0.4
+            p = subprocess.Popen([sys.executable, '-c', sources.PACE_PY, repr(anchor), f'{d}/in.ts', '127.0.0.1',
+                                  str(rx.getsockname()[1]), '2000000', '0.2', f'{d}/feed.json'])
+            got = []
+            while sum(len(g) for _, g in got[1:]) < len(data):
+                g = rx.recv(2048)
+                got.append((time.monotonic(), g))
+            p.wait(timeout=10)
             feed = json.loads(Path(f'{d}/feed.json').read_text())
-            self.assertEqual(feed['bytes'], len(data))
-            self.assertGreaterEqual(feed['start_mono'], anchor)
-            self.assertLess(feed['late_ms'], 20)
+        self.assertEqual(got[0][1], pat + pmt + null * 5)
+        self.assertLess(got[0][0], anchor - 0.15)
+        self.assertEqual(b''.join(g for _, g in got[1:]), data)
+        self.assertTrue(all(len(g) == 1316 for _, g in got[1:]))
+        step = 1316 * 8 / 2_000_000
+        self.assertAlmostEqual(got[-1][0] - got[1][0], (len(got) - 2) * step, delta=0.02)
+        self.assertEqual((feed['datagrams'], feed['bytes'], feed['prelude_lead_s']), (100, len(data), 0.2))
+        self.assertLess(feed['late_ms'], 20)
 
     def cell(self, d, exec_out='100.0 1700000000.0'):
         clip = sources.FileSource('clip', 'clip.ts', SHA, mux_bps=8_000_000, duration_s=10.0, size=10_000_000)
@@ -387,7 +402,7 @@ class Execute(unittest.TestCase):
             c.execute()
             meta = json.loads((c.out / 'meta.json').read_text())
         src = next(x for x in prov.started if x[0] == 'source')
-        self.assertEqual(src[1], sources.play_cmd('clip.ts', 500.0 + run.ANCHOR_LEAD_S))
+        self.assertEqual(src[1], sources.play_cmd('clip.ts', 500.0 + run.ANCHOR_LEAD_S, 8_000_000))
         self.assertEqual(src[2], '/w/sources')
         calls = dict((n, a) for n, a in fe.calls)
         wan, anchor = calls['start_anchored']

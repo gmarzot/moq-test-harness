@@ -60,7 +60,24 @@ class Sink:
     def frame(self, r):
         self.f_fr.write(f"{r['pts']},{r['key']},{r['size']},{r['t_first']},{r['t_last']},{r['broken']},{r['hash']}\n")
 
+    def psi_only(self, data):
+        """True for a datagram of only PAT, PMT or null packets."""
+        pids = {((data[i + 1] & 0x1F) << 8) | data[i + 2] for i in range(0, len(data) - 187, 188) if data[i] == 0x47}
+        return bool(pids) and pids <= {0, 0x1FFF, self.dmx.pmt_pid}
+
     def take(self, data, t):
+        dmx = self.dmx
+        before = (dmx.packets, dmx.nulls, sum(dmx.cc_errors.values())) if dmx is not None else None
+        fed = False
+        if self.first is None and dmx is not None:
+            # A PSI-only datagram ahead of the stream (a publisher's warm-up) is captured, not its start.
+            dmx.feed(data, t)
+            fed = True
+            if self.psi_only(data):
+                if self.f_ts is not None:
+                    self.f_ts.write(data)
+                    self.f_tm.write(CAPTURE_RECORD.pack(t, len(data)))
+                return
         if self.last is not None:
             gap = t - self.last
             if gap >= self.gap_ns:
@@ -83,9 +100,8 @@ class Sink:
             self.sec_counts[0] += 1
             self.sec_counts[1] += len(data)
             return
-        dmx = self.dmx
-        before = (dmx.packets, dmx.nulls, sum(dmx.cc_errors.values()))
-        dmx.feed(data, t)
+        if not fed:
+            dmx.feed(data, t)
         c = self.sec_counts
         c[0] += 1
         c[1] += len(data)

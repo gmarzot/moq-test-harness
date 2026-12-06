@@ -260,6 +260,22 @@ class CaptureSetup(unittest.TestCase):
             plain.close()
             self.assertFalse((Path(d) / 'ts-y.ts').exists())
 
+    def test_a_psi_only_prelude_is_captured_but_not_the_start(self):
+        null = bytes([0x47, 0x1F, 0xFF, 0x10]) + b'\xff' * 184
+        pat = bytes([0x47, 0x40, 0x00, 0x10, 0x00, 0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xF0,
+                     0x00, 0, 0, 0, 0]) + b'\xff' * 167
+        pmt = bytes([0x47, 0x50, 0x00, 0x10]) + b'\xff' * 184
+        es = bytes([0x47, 0x01, 0x00, 0x10]) + b'\x00' * 184
+        with tempfile.TemporaryDirectory() as d:
+            sink = tstap.Sink('x', d, False, False, 50, capture=True)
+            sink.take(pat + pmt + null * 5, 1000)
+            sink.take(es * 7, 3_000_000_000)
+            sink.close()
+            summary = json.loads((Path(d) / 'x-summary.json').read_text())
+            self.assertEqual((summary['first_ns'], summary['datagrams']), (3_000_000_000, 1))
+            self.assertEqual(list(REC.iter_unpack((Path(d) / 'ts-x.times').read_bytes())),
+                             [(1000, 1316), (3_000_000_000, 1316)])
+
 
 if __name__ == '__main__':
     unittest.main()

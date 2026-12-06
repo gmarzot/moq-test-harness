@@ -346,7 +346,7 @@ class Cell:
                         local = [a for a in actions if a[1] not in emulator.WAN_ACTIONS]
                         emu.start_anchored([a for a in actions if a[1] in emulator.WAN_ACTIONS], anchor['mono'])
                         anchored = True
-                    p.cmd = sources.play_cmd(name, anchor['mono'])
+                    p.cmd = sources.play_cmd(name, anchor['mono'], self.tier.mux_bps)
                     meta['commands']['source']['cmd'] = p.cmd
                 n = prov.start(p, run_dir, bin_dir, self.cid(p), sources_dir=folder)
                 procs.append((p, n))

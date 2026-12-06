@@ -5,9 +5,10 @@ multiplex: 1 s closed GOP, PAT/PMT every 100 ms, PCR every 20 ms. The H.264 tier
 structure for lanes that repackage H.264 (LOC).
 
 A file source is a recorded TS a suite declares by name, file and sha256. It is never encoded: it
-must already be in the sources folder with that digest. It plays once, from a scheduled anchor on
-CLOCK_MONOTONIC: tsp starts first, reading a FIFO, and a feeder writes the file into it at the anchor,
-so tsp's start-up does not delay the first datagram.
+must already be in the sources folder with that digest. It plays once on a fixed cadence: datagram k
+(7 TS) leaves at anchor + k x 1316 B / mux_bps on CLOCK_MONOTONIC. PRELUDE_LEAD_S before the anchor
+one datagram of the file's first PAT and PMT plus nulls lets a publisher that probes its input
+connect before the stream starts; taps do not count it as the stream's start.
 """
 from dataclasses import dataclass
 import json
@@ -150,41 +151,71 @@ def mux_from_scan(scan):
     return int(round(pkts * 188 * 8 * 27_000_000 / span))
 
 
-# The feeder: opens the FIFO (argv[3]) as tsp opens it, sleeps until the anchor (argv[1], CLOCK_MONOTONIC),
-# then writes the file (argv[2]) into it; its start and end go to argv[4] as JSON.
-FEED_PY = r'''
-import json, os, sys, time
-anchor, path, fifo, log = float(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
-out = os.open(fifo, os.O_WRONLY)
-src = open(path, 'rb')
-buf = src.read(1 << 16)
-while True:
-    left = anchor - time.monotonic()
-    if left <= 0:
-        break
-    time.sleep(left - 0.002 if left > 0.003 else 0)
-t, r, n = time.monotonic(), time.time(), 0
-def note(**kw):
-    with open(log, 'w') as f:
-        json.dump(dict(anchor=anchor, start_mono=t, start_real=r, late_ms=round((t - anchor) * 1e3, 3), **kw), f)
-while buf:
-    view = memoryview(buf)
-    while view:
-        view = view[os.write(out, view):]
-    if not n:
-        note()
-    n += len(buf)
-    buf = src.read(1 << 16)
-os.close(out)
-note(bytes=n, end_mono=time.monotonic())
+# The pacer: argv = anchor (CLOCK_MONOTONIC s), file, group, port, mux_bps, prelude lead s, log JSON.
+PACE_PY = r'''
+import json, socket, sys, time
+anchor, path, host, port, bps, lead, log = sys.argv[1:8]
+anchor, port, bps, lead = float(anchor), int(port), int(bps), float(lead)
+data = open(path, 'rb').read()
+data = data[:len(data) // 188 * 188]
+
+
+def pid(i):
+    return ((data[i + 1] & 0x1F) << 8) | data[i + 2]
+
+
+def first(want):
+    return next((i for i in range(0, len(data), 188) if pid(i) == want), None)
+
+
+prelude = None
+pat = first(0)
+if pat is not None:
+    o = pat + 5 + data[pat + 4]
+    end = o + 3 + (((data[o + 1] & 0x0F) << 8) | data[o + 2]) - 4
+    progs = [((data[i + 2] & 0x1F) << 8) | data[i + 3] for i in range(o + 8, end, 4) if data[i] << 8 | data[i + 1]]
+    pmt = first(progs[0]) if progs else None
+    if pmt is not None:
+        prelude = data[pat:pat + 188] + data[pmt:pmt + 188] + (b'\x47\x1f\xff\x10' + b'\xff' * 184) * 5
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+step = 7 * 188 * 8 / bps
+
+
+def until(t):
+    while (left := t - time.monotonic()) > 0:
+        time.sleep(left)
+
+
+if lead > 0 and prelude:
+    until(anchor - lead)
+    sock.sendto(prelude, (host, port))
+until(anchor)
+t0, r0 = time.monotonic(), time.time()
+late = []
+for k, i in enumerate(range(0, len(data), 7 * 188)):
+    due = anchor + k * step
+    now = time.monotonic()
+    if due > now:
+        time.sleep(due - now)
+        now = time.monotonic()
+    sock.sendto(data[i:i + 7 * 188], (host, port))
+    late.append(now - due)
+late.sort()
+q = lambda f: round(late[min(len(late) - 1, int(f * len(late)))] * 1e3, 3)
+with open(log, 'w') as f:
+    json.dump(dict(anchor=anchor, start_mono=t0, start_real=r0, late_ms=round((t0 - anchor) * 1e3, 3), bytes=len(data),
+                   datagrams=len(late), step_us=round(step * 1e6, 3), prelude_lead_s=lead if prelude else 0,
+                   send_late_ms=dict(p50=q(0.5), p99=q(0.99), max=q(1.0)), end_mono=time.monotonic()), f)
 '''
-FIFO = '/tmp/source.ts'
+PRELUDE_LEAD_S = 2.0
 
 
-def play_cmd(name, anchor, dest=f'{GROUP_IN}:{PORT_IN}'):
-    """Play /sources/<name> once from the anchor: tsp on a FIFO, the feeder writing into it at the anchor."""
-    feed = f'python3 -c {shlex.quote(FEED_PY)} {anchor!r} /sources/{shlex.quote(name)} {FIFO} /out/source-feed.json'
-    return f'mkfifo {FIFO} && {{ {tsp_cmd(FIFO, dest)} & {feed}; wait; }}'
+def play_cmd(name, anchor, mux_bps, dest=(GROUP_IN, PORT_IN)):
+    """Play /sources/<name> once on a fixed cadence from the anchor, with the PAT/PMT prelude ahead of it."""
+    args = ' '.join(shlex.quote(str(a)) for a in (repr(anchor), f'/sources/{name}', dest[0], dest[1], int(mux_bps),
+                                                    PRELUDE_LEAD_S, '/out/source-feed.json'))
+    return f'python3 -c {shlex.quote(PACE_PY)} {args}'
 
 
 def scan_text(text):
