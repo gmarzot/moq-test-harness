@@ -82,7 +82,7 @@ root 1:  netem limit 100000 delay D [slot MIN MAX] rate 1gbit [loss gemodel p r 
   add the direction's ingress interface to an nft set that one counted drop rule matches. Outages run
   on their own timeline thread, so qdisc changes planned at the same moment do not delay their end;
   an outage of up to 1 s runs as one command that adds the block, sleeps and removes it, so it lasts
-  its planned length plus one nft call.
+  its planned length plus one nft call. With a file source, events are anchored instead (see below).
 - **Bottleneck buffer.** `cap_latency_ms` sizes the tbf FIFO as queueing delay at the cap rate (60 ms
   by default). The bloat profiles deepen it to bloated sizes; with `cap_aqm = "fq_codel"` FQ-CoDel at its
   defaults manages that queue instead.
@@ -97,7 +97,9 @@ root 1:  netem limit 100000 delay D [slot MIN MAX] rate 1gbit [loss gemodel p r 
   pattern. netem restarts its PRNG at the seed a `change` restates, so every event change restates a
   fresh one: the pattern never replays from an event.
 
-Profiles are `profiles/contrib/<id>.toml`:
+Profiles are `profiles/contrib/<id>.toml`, found over the MOQBENCH_CONFIG folders first and then this
+repository, so a config folder's `profiles/contrib/` adds profiles and, on a name clash, replaces the
+repository's. Scenario-specific event schedules belong there, as profiles that `base` one of these:
 
 | id | name | RTT | jitter (slot) | forward loss | cap | events |
 |---|---|---|---|---|---|---|
@@ -126,6 +128,7 @@ Profiles are `profiles/contrib/<id>.toml`:
 | `starlink-business` | LEO business uplink | 40 ms, redrawn | — | GE 0.4 % each way | 30 Mb/s, 150 ms FIFO | capacity, delay and a 60 ms loss burst every 15 s (assumed sizes) |
 | `transit-outage-ladder` | outage ladder on `isp-transit` | 100 ms | | | 2.0× | as `outage-ladder` |
 | `random-stress` | random-loss envelope | 100 ms | — | random 3 % | — | — |
+| `fifo30-q35-rtt20`, `fifo30-q35-rtt90` | 30 Mb/s FIFO bottleneck | 20 / 90 ms | — | — | 30 Mb/s each way, 35 ms FIFO | — |
 
 **Broadcast contribution set.** `clean-50`, `clean-100`, `provisioned`, `isp-transit`, `geo-satellite`,
 `starlink-business`, `transit-outage-ladder` and `random-stress` cover the paths large-scale contribution
@@ -141,11 +144,55 @@ labelled envelope. A profile's `role` says which it is: `control`, `realistic`, 
   - `step`: `delta_ms`, `for_s`;
   - `rate`: `factor`, `for_s`;
   - `cross`: `for_s`, `proto` (`tcp`, default, or `udp`), `load` (udp: its rate as a multiple of the
-    stream's), `streams`, `cc` (tcp).
+    stream's), `streams`, `cc` (tcp);
+  - `drop`: `at_ms`, a list of points in ms from the first source datagram, increasing and at least
+    20 ms apart, and `direction` (`fwd`, default, `rev` or `both`). File sources on docker only.
 
-  Every event takes `at_s` and an optional `every_s`.
+  Every other event takes `at_s` and an optional `every_s`. `at_s` may be fractional.
 - **Inheritance.** `base` extends another profile.
-- **Run length.** `run_s` sets a minimum length for runs on that profile.
+- **Run length.** `run_s` sets a minimum length for runs on that profile (synthetic sources).
+
+```toml
+# <config>/profiles/contrib/replay-a.toml
+id   = "replay-a"
+base = "fifo30-q35-rtt20"
+
+[[event]]
+kind   = "drop"            # one datagram at each point
+at_ms  = [4000, 4250.5, 9000]
+direction = "fwd"
+
+[[event]]
+kind   = "outage"
+at_s   = 6.5               # from the first source datagram (file source)
+for_ms = 120
+direction = "fwd"
+```
+
+**Anchored events.** With a file source the run picks an anchor 3 s ahead on the src host's
+CLOCK_MONOTONIC. The source starts there (below) and every event is timed from it, `at_s` and `at_ms`
+being source-relative. On docker a waiter process in `wan`, started before the anchor, sleeps until
+each action's time on the same clock and issues it itself: outages and drop arms are nft set changes
+sent as one nfnetlink batch each (about 0.1 ms, acknowledged), step and rate changes run `tc` from
+there (a few ms). Cross traffic stays on the controller's timeline. On VMs every event runs from the
+controller, as for synthetic sources, and drop events are PENDING.
+
+**Drop event.** Each point has its own rule after the outage rule:
+`iifname @armK limit rate 1/day burst 1 packets counter name "dropK" drop`. Its set `armK` is empty
+until the point, when the waiter adds the direction's ingress interfaces (both of them for `both`);
+the one-packet token bucket, which refills once a day, then passes exactly one packet to the drop:
+the first datagram at the wan ingress after the arm (after an outage ends, if one is on). The rule is
+never removed during the run; spent, it matches nothing more. A packet socket on the ingress
+interfaces records the first datagrams after each arm.
+
+**faults.jsonl** for an anchored run holds the waiter's records: `anchor_ready` (anchor on both clocks,
+lead, whether nfnetlink and the packet socket are available); one per action with `at_s` (planned,
+from the anchor), `t_s` (when it was issued, from the anchor), `arm_s` (the set change's start and
+acknowledgement, from the anchor), `t0`, `t1` (CLOCK_REALTIME) and `via` (`netlink`, or `nft` when
+falling back); for drops also `dropped_packets` and `size` (from the rule's counter: 1 and the IP
+length of the datagram taken), `seen` (the first datagrams after the arm: time from the anchor,
+interface, length) and `drop_s`, the first of them with the counted size; and `anchor_end` with any
+errors.
 
 ## Source
 
@@ -161,7 +208,38 @@ labelled envelope. A profile's `role` says which it is: `control`, `realistic`, 
 - **Pacing.** `tsp -P regulate --pcr-synchronous` paces the fixture on its PCR to the source group
   in 1316-byte datagrams.
 - **Soak.** The `soak` scenario sets `source_mode = "live"` for runs of hours.
-- **LOC lane.** It needs H.264, so it uses `h264-20m` whatever the suite's tier.
+- **LOC lane.** It needs H.264, so it uses `h264-20m` whatever the suite's tier; with a file source it
+  needs the file to be H.264 and is PENDING otherwise.
+
+**File sources.** A suite may declare recorded TS files and a test names one as its `source`:
+
+```toml
+[file_source.clip-a]
+file    = "clip-a.ts"     # in <work>/sources (.testbed/contrib/<deployment>/sources on a local host)
+sha256  = "<64 hex digits>"
+codec   = "mpeg2v"        # or "h264"
+mux_bps = 20000000        # optional: measured from the PCRs when left out
+
+[[test]]
+type     = "contribution"
+lanes    = ["srt", "moqt-aiomoqt-msfts"]
+profiles = ["replay-a"]
+source   = "clip-a"
+scenario = "replay"       # e.g. join_s = 0, drain_s = 5
+```
+
+- The file is never encoded. Before the first cell it must be in the sources folder with that sha256;
+  a missing file or another digest stops the run. Its size and `mux_bps` give its duration; when
+  `mux_bps` is left out it is measured between the first and last PCR of the first PCR PID
+  (`mux_from = "pcr"` in `meta.json`). SRT's `inputbw`, the repair FETCH history and cross-traffic
+  loads use that rate.
+- It plays once, paced as above. `tsp` starts on a FIFO; a feeder opens the FIFO, sleeps until the
+  anchor and writes the file into it, so `tsp`'s start-up does not delay the first datagram. Its start
+  is in `source-feed.json`; `meta.json` has `anchor` and `first_datagram` (the input tap's first
+  datagram against the anchor, in ms).
+- The run measures from `join_s` (which may be 0) to the end of the file, then drains `drain_s`;
+  `seconds`, `--seconds`, `run_s` and `source_mode` do not apply. MoQT subscribers still start 3 s
+  after the source, as for synthetic sources.
 
 ## Lanes
 
@@ -188,7 +266,7 @@ least 25 ms (more than the profile's slot), and `bandwidth` = 1.5 × the multipl
 - configuration: `MOQX_CC` (the `relay_cc` sweep, default `bbr2`), 16/256 send and receive packets
   per loop, a 32 MB UDP buffer, 8 threads, cache on, path MTU ignored, `[18, 16]` versions in that
   order, jemalloc with `MALLOC_CONF=thp:always`;
-- every MoQT lane uses draft 18;
+- every MoQT lane uses draft 18, except the aiomoqt MSFTS endpoints under `draft`;
 - admin counters are sampled every second.
 
 **aiomoqt-relay** replaces moqx with `relay = "aiomoqt"` in a test: `moq_interop_relay --quic` from
@@ -238,7 +316,10 @@ exits. Each exit is logged and counted as a reconnection.
   tools image's SRT built with its AEAD option, which `build/contrib-tools.Dockerfile` does), and once
   per `srt_fec`: `none` (default), `fec-10x5` (SRT's FEC filter, 10 columns by 5 rows, staircase,
   ARQ only for what FEC cannot rebuild) or `fec-row10` (row-only, one FEC packet per 10, ARQ in
-  parallel); the sender's overhead ceiling rises to 100% with either.
+  parallel); the sender's overhead ceiling rises to 100% with either. `srt_latency_ms` sweeps SRT's
+  latency apart from D: `budget` (default, latency = D) or a latency in ms, 20-10000 (label
+  `lat<ms>`); `srt_oheadbw` sweeps the sender's overhead ceiling: `auto` (default, 50, or 100 with FEC)
+  or a percentage, 5-100 (label `ohead<pct>`). Both apply on both ends, buffers sized for the latency.
 - **MoQT lanes** run once per congestion controller on the impaired hop: `relay_cc` for the relay
   (moqx: bbr2, bbr, cubic; aiomoqt-relay: picoquic's names) in `last-mile`, `pub_cc` for the
   aiomoqt publisher (bbr, bbr1, cubic, c4) in `first-mile` and in the dual-path lane. A test that
@@ -254,7 +335,10 @@ exits. Each exit is logged and counted as a reconnection.
   The MSFTS lane also runs once per `pub_cc_options`: `none`, or a `pub_media --cc-options` string
   with `{D}` filled with each budget (e.g. `L{D}O{D}` for the floor controllers; label `cco<opts>`),
   and once per `sub_deadline`: `none`, or `budget` for `sub_media --delivery-timeout D`, which also
-  caps the subscriber's reorder hold where supported (label `sdl<ms>`).
+  caps the subscriber's reorder hold where supported (label `sdl<ms>`). The aiomoqt MSFTS endpoints
+  (and the dual-path lane) also run once per `draft`, the MoQT draft of `pub_media` and `sub_media`:
+  16, 18 (default), 20 or 22 (label `draft<n>` for any but 18); drafts moqx does not run (20, 22) are
+  PENDING with moqx as the relay.
   Each run is scored at every D from the raw arrival times.
 - **Filters.** `--variant D=4xRTT`, `--variant relay_cc=bbr2`, `--lane` and `--profile` narrow a
   suite.
@@ -294,7 +378,8 @@ The input tap sits on the source group in `src`; output taps sit on the output g
 | analyser | `tsp -I ip <out> -P continuity -P pcrverify -O drop` on the main output |
 | clock | 1 ms timer probe in `src` and `dst`: pauses, and wall-clock steps |
 
-- **Window.** The measurement window opens `join_s` after the first source datagram, for `seconds`.
+- **Window.** The measurement window opens `join_s` after the first source datagram, for `seconds`
+  (for a file source, to the end of the file).
 - **Two scores.** The anchor-relative score measures each unit against the least-delayed unit 3 to 5 s
   into the run, as a playout locked at the live edge would; a sender that carries a standing backlog
   moves that edge, and the score hides the backlog. The absolute score measures against the one-way
@@ -472,6 +557,8 @@ below 8 MB it is raised with `sudo -n sysctl`, and the value before and after is
 | `standard` | 300 s | 10 s | fixture |
 | `dev` | 60 s | 10 s | fixture |
 | `soak` | 4 h (set `seconds`) | 10 s | live encode; the headline is hours without an output break |
+
+`join_s` is whole seconds, at least 1, or 0 with a file source.
 
 ## VM deployments
 

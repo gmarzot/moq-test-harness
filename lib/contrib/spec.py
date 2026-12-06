@@ -166,12 +166,12 @@ class Test:
         if not set(self.sub_deadline) <= {'none', 'budget'} or not self.sub_deadline:
             raise config.ConfigError(f'{where}: sub_deadline lists none and/or budget')
         lo, hi = lanes.SRT_LATENCY_MS
-        if not self.srt_latency_ms or not all(v == 'budget' or ms_in(v, lo, hi) for v in self.srt_latency_ms):
+        if not self.srt_latency_ms or not all(v == 'budget' or int_in(v, lo, hi) for v in self.srt_latency_ms):
             raise config.ConfigError(f'{where}: srt_latency_ms lists budget and/or latencies in ms, {lo}-{hi}')
         lo, hi = lanes.SRT_OHEADBW
-        if not self.srt_oheadbw or not all(v == 'auto' or ms_in(v, lo, hi) for v in self.srt_oheadbw):
+        if not self.srt_oheadbw or not all(v == 'auto' or int_in(v, lo, hi) for v in self.srt_oheadbw):
             raise config.ConfigError(f'{where}: srt_oheadbw lists auto and/or overhead ceilings in percent, {lo}-{hi}')
-        if not self.draft or not all(ms_in(d, 0, 99) and d in lanes.DRAFTS for d in self.draft):
+        if not self.draft or not all(int_in(d, min(lanes.DRAFTS), max(lanes.DRAFTS)) and d in lanes.DRAFTS for d in self.draft):
             raise config.ConfigError(f'{where}: draft lists MoQT drafts, of {", ".join(map(str, lanes.DRAFTS))}')
         config.positive_int(where, 'repeats', self.repeats)
         self.seconds = data.get('seconds')
@@ -190,7 +190,7 @@ class Test:
         return sorted(out)
 
 
-def ms_in(v, lo, hi):
+def int_in(v, lo, hi):
     """v is an integer (not a bool) in [lo, hi]."""
     return isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi
 
