@@ -264,6 +264,39 @@ its anonymous memory); on VMs from the relay's process, by the adapter's
 process name (memory is its RSS), and from the whole host for clients and for
 a relay process that was not found.
 
+## Live view
+
+```bash
+./bin/fabric-view                                         # follow the newest running test under results/fabric
+./bin/fabric-view results/fabric/<deployment>-<stamp>     # the newest running test of one run
+./bin/fabric-view --replay results/fabric/<run>/<test>    # a finished test
+```
+
+Then open http://127.0.0.1:8766/. The page draws the test's relays from its `meta.json`, coloured by
+implementation, and shows:
+
+- **Links**: the links carrying at least a quarter of the track's rate flow from sender to receiver, drawn
+  thicker as the rate grows. The rates come from the same counters as **Path** above. A quarter, not half, so
+  that during a move the old path shows while it drains.
+- **Costs**: a badge at the end of a link whose session costs more than its relay's node metric, or whose cost
+  a `peer.metric` event has just changed.
+- **Viewers**: each reference subscriber's objects per second and its path from the publisher's relay. A
+  viewer also shows the objects missing from its sequence and its longest wait for an object, and whether it
+  is stalled, its relay is down, or it ended.
+- **Peer sessions**: each link's state, both ends' costs, smoothed RTT and send rates, from the relays'
+  peering polls. A relay with no peering poll (LAPS) leaves its end blank.
+- **Relays**: CPU and memory, from `cgroup.jsonl` on Docker and the relay process (or its host) on VMs.
+- **Events**: the scenario's events beside what the data shows: a session lost or regained, a viewer moving
+  onto a new path, a stall and its loss.
+
+Live mode starts once the test's `meta.json` exists. It reads that file and `faults.jsonl` from the test's
+results folder. It follows the clients' logs and the pollers' files on the Docker host, or on every VM, with a
+niced `tail -F` over the harness's ssh connections. It starts nothing on a host, and it moves to the next test
+when one starts. Replay has a scrubber, 1×–10× speeds, space to pause, ←/→ to step 5 s and T to switch light
+and dark.
+
+The path is inferred from link rates, so it assumes one track per test.
+
 ## VM fabrics
 
 An aws or oci deployment with a `[fabric]` table runs one relay per VM. Its relay
