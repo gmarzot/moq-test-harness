@@ -9,6 +9,8 @@
                        [--repeats N] [--seconds S] [--scenario NAME] [--keep]
   moqbench contrib report <run folder> ...
   moqbench contrib explain <results or run folder> ...   why late stretches were late; explain.json, explain.md
+  moqbench contrib regrade <results or run folder> ... [--budget-ms N ...] [--clock cadence|pes|both]
+                       [--keep-ts | --delete-ts]          pixel-exact pictures from TS captures; regrade.json, .md
   moqbench contrib render-vm <deployment>           the network commands a VM deployment runs per node
 
 A docker deployment runs on one host; an aws or oci deployment runs on its src and dst VMs over ssh.
@@ -21,7 +23,7 @@ import sys
 
 import config
 from fabric.docker import FabricError
-from contrib import calibrate, explain, lanes, profiles, report, run, sources, spec, topology
+from contrib import calibrate, explain, lanes, profiles, regrade, report, run, sources, spec, topology
 from contrib.docker import DockerContrib
 from contrib.vm import VmContrib
 
@@ -167,6 +169,16 @@ def main(argv):
     c.add_argument('--keep', action='store_true', help='leave the namespaces up afterwards')
     sub.add_parser('report').add_argument('runs', nargs='+')
     sub.add_parser('explain').add_argument('runs', nargs='+')
+    c = sub.add_parser('regrade')
+    c.add_argument('runs', nargs='+')
+    c.add_argument('--budget-ms', type=int, action='append', default=[], metavar='N',
+                   help="a budget to grade besides the run's own D")
+    c.add_argument('--clock', choices=('cadence', 'pes', 'both'), default='both')
+    g = c.add_mutually_exclusive_group()
+    g.add_argument('--keep-ts', dest='delete_ts', action='store_false', help='keep ts-*.ts (default)')
+    g.add_argument('--delete-ts', dest='delete_ts', action='store_true',
+                   help='delete ts-*.ts from each run graded without error')
+    c.set_defaults(delete_ts=False)
     a = p.parse_args(argv)
     try:
         if a.verb == 'run':
@@ -177,6 +189,9 @@ def main(argv):
             return report.main(a.runs)
         if a.verb == 'explain':
             return explain.main(a.runs)
+        if a.verb == 'regrade':
+            clocks = regrade.CLOCKS if a.clock == 'both' else (a.clock,)
+            return regrade.main(a.runs, a.budget_ms, clocks, a.delete_ts)
         dep = spec.load_deployment(a.deployment)
         if a.verb == 'render-vm':
             if dep.provider == 'docker':
