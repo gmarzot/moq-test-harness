@@ -337,7 +337,7 @@ mkdir -p .testbed && ffmpeg -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi 
 
 `docker-video-aio-example` is a triangle of aiomoqt-relay nodes with viewers on
 the ingest and egress relays; its metric changes move the egress viewer's path
-while the ingest viewer's stays put. The player's buffer is set to 500 ms.
+while the ingest viewer's stays put. The links ask the player for a 500 ms buffer.
 
 On WSL2 with NAT networking, a browser on Windows does not reach UDP ports on
 WSL's loopback. Copy the deployment to `deployments/<name>.local.toml`, set its
