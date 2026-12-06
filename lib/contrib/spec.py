@@ -24,7 +24,8 @@ RELAYS = {'moqx': 'bbr2', 'aiomoqt': 'bbr', 'none': None}
 TEST_KEYS = {'type', 'lanes', 'profiles', 'source', 'scenario', 'repeats', 'placement', 'rtt_multiples',
              'rtt_floor_ms', 'budgets_ms', 'playout_ms', 'relay_cc', 'pub_cc', 'seconds', 'note', 'suffix',
              'dual_path', 'ingest', 'pub_timing', 'pub_deadline', 'sub_repair', 'srt_crypto', 'srt_fec', 'relay', 'capture',
-             'msfts_packets', 'msfts_subgroup_ms', 'pub_cc_options', 'sub_deadline', 'capture_ts'}
+             'msfts_packets', 'msfts_subgroup_ms', 'pub_cc_options', 'sub_deadline', 'capture_ts', 'srt_latency_ms',
+             'srt_oheadbw', 'draft'}
 CAPTURES = ('none', 'headers', 'full')
 SUITE_KEYS = {'description', 'requires', 'test', 'lane'}
 SCENARIO_KEYS = {'description', 'seconds', 'join_s', 'drain_s', 'source_mode', 'gap_ms', 'break_ms',
@@ -36,7 +37,8 @@ TEST_DEFAULTS = dict(source='mpeg2-20m', scenario='standard', repeats=1, placeme
                      relay='moqx', relay_cc=None, pub_cc=['bbr'], dual_path=False, ingest='srt',
                      pub_timing=['none'], pub_deadline=['none'], sub_repair=['none'], srt_crypto=['none'], srt_fec=['none'],
                      capture='none', msfts_packets=[7], msfts_subgroup_ms=[0], pub_cc_options=['none'],
-                     sub_deadline=['none'], capture_ts=False)
+                     sub_deadline=['none'], capture_ts=False, srt_latency_ms=['budget'], srt_oheadbw=['auto'],
+                     draft=[18])
 
 
 class Deployment:
@@ -160,6 +162,14 @@ class Test:
             raise config.ConfigError(f'{where}: pub_cc_options lists none or --cc-options strings, {{D}} for the budget')
         if not set(self.sub_deadline) <= {'none', 'budget'} or not self.sub_deadline:
             raise config.ConfigError(f'{where}: sub_deadline lists none and/or budget')
+        lo, hi = lanes.SRT_LATENCY_MS
+        if not self.srt_latency_ms or not all(v == 'budget' or ms_in(v, lo, hi) for v in self.srt_latency_ms):
+            raise config.ConfigError(f'{where}: srt_latency_ms lists budget and/or latencies in ms, {lo}-{hi}')
+        lo, hi = lanes.SRT_OHEADBW
+        if not self.srt_oheadbw or not all(v == 'auto' or ms_in(v, lo, hi) for v in self.srt_oheadbw):
+            raise config.ConfigError(f'{where}: srt_oheadbw lists auto and/or overhead ceilings in percent, {lo}-{hi}')
+        if not self.draft or not all(ms_in(d, 0, 99) and d in lanes.DRAFTS for d in self.draft):
+            raise config.ConfigError(f'{where}: draft lists MoQT drafts, of {", ".join(map(str, lanes.DRAFTS))}')
         config.positive_int(where, 'repeats', self.repeats)
         self.seconds = data.get('seconds')
         self.note = data.get('note', '')
@@ -171,6 +181,11 @@ class Test:
         base = max(rtt_ms, self.rtt_floor_ms)
         out = {int(round(m * base)) for m in self.rtt_multiples} | {int(b) for b in self.budgets_ms}
         return sorted(out)
+
+
+def ms_in(v, lo, hi):
+    """v is an integer (not a bool) in [lo, hi]."""
+    return isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi
 
 
 class Suite:

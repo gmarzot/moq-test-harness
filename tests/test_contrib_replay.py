@@ -13,7 +13,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'lib'))
 import config  # noqa: E402
-from contrib import emu, profiles, topology  # noqa: E402
+from contrib import emu, lanes, profiles, sources, spec, topology  # noqa: E402
 
 
 def drop_profile(points, direction='fwd', **extra):
@@ -65,6 +65,64 @@ class Profiles(unittest.TestCase):
                 self.assertEqual(profiles.load('clean-50').rtt_ms, 7)
                 self.assertIn('replay-x', profiles.names())
             self.assertEqual(profiles.load('clean-50').rtt_ms, 50)
+
+
+def make_test(**over):
+    data = dict(type='contribution', lanes=['srt', 'moqt-aiomoqt-msfts'], profiles=['fifo30-q35-rtt20'])
+    data.update(over)
+    return spec.Test(data, 'test', {})
+
+
+def ctx(variant, relay='moqx', tier=None):
+    return lanes.Ctx(paths=topology.Paths('10.79.0.0/16'), placement='first-mile', tier=tier or sources.TIERS['mpeg2-20m'],
+                     rtt_ms=20, variant=variant, playout_ms=[300], relay=relay,
+                     features=dict(ts_udp=True, msfts=True, ts_out=True))
+
+
+class Knobs(unittest.TestCase):
+    def test_srt_latency_and_overhead_are_variant_keys_on_both_ends(self):
+        t = make_test(srt_latency_ms=['budget', 120], srt_oheadbw=['auto', 25], budgets_ms=[300], rtt_multiples=[])
+        srt = lanes.LANES['srt']
+        vs = srt.variants(t, profiles.load('fifo30-q35-rtt20'))
+        self.assertEqual(vs, [dict(D=300), dict(D=300, ohead=25), dict(D=300, lat=120), dict(D=300, lat=120, ohead=25)])
+        self.assertEqual([srt.label(v) for v in vs], ['D300', 'D300-ohead25', 'D300-lat120', 'D300-lat120-ohead25'])
+        rx, tx = (p.cmd for p in srt.procs(ctx(dict(D=300, lat=120, ohead=25))))
+        self.assertIn('mode=listener&latency=120&', rx)
+        self.assertIn('mode=caller&latency=120&maxbw=0&inputbw=2500000&oheadbw=25&', tx)
+        fc, buf = lanes.srt_buffers(120, 20, 20e6)
+        self.assertIn(f'&fc={fc}&sndbuf={buf}', tx)
+        _, tx = (p.cmd for p in srt.procs(ctx(dict(D=300, fec='fec-10x5'))))
+        self.assertIn('latency=300&', tx)
+        self.assertIn('oheadbw=100&', tx)
+        _, tx = (p.cmd for p in srt.procs(ctx(dict(D=300, fec='fec-10x5', ohead=60))))
+        self.assertIn('oheadbw=60&', tx)
+
+    def test_msfts_draft_reaches_pub_media_and_sub_media(self):
+        t = make_test(draft=[18, 22], relay='aiomoqt', placement='first-mile', lanes=['moqt-aiomoqt-msfts'])
+        msfts = lanes.LANES['moqt-aiomoqt-msfts']
+        vs = msfts.variants(t, profiles.load('fifo30-q35-rtt20'))
+        self.assertEqual([v.get('draft') for v in vs], [None, 22])
+        self.assertTrue(msfts.label(vs[1]).endswith('-draft22'))
+        procs = {p.name: p.cmd for p in msfts.procs(ctx(vs[1], relay='aiomoqt'))}
+        self.assertIn(' --draft 22 ', procs['aiomoqt-pub'])
+        self.assertIn(' --draft 22 ', procs['aiomoqt-sub'])
+        self.assertNotIn('--draft 18', procs['aiomoqt-pub'] + procs['aiomoqt-sub'])
+        procs = {p.name: p.cmd for p in msfts.procs(ctx(vs[0], relay='aiomoqt'))}
+        self.assertIn(' --draft 18 ', procs['aiomoqt-pub'])
+        feats = dict(ts_udp=True, msfts=True, ts_out=True)
+        self.assertIn('moqx runs drafts 18 and 16', msfts.pending(feats, dict(pub_cc='bbr', draft=22)))
+        self.assertIsNone(msfts.pending(feats, dict(pub_cc='bbr', draft=16)))
+        self.assertIsNone(msfts.pending(feats, dict(pub_cc='bbr', relay='aiomoqt', draft=22)))
+        self.assertIsNone(lanes.LANES['moqt-aiomoqt-dual'].pending(dict(feats, relay=True), dict(pub_cc='bbr', draft=20)))
+
+    def test_rejects(self):
+        for over in (dict(srt_latency_ms=[]), dict(srt_latency_ms=[5]), dict(srt_latency_ms=[120.5]),
+                     dict(srt_latency_ms=['half']), dict(srt_oheadbw=[1]), dict(srt_oheadbw=[150]),
+                     dict(srt_oheadbw=[True]), dict(draft=[19]), dict(draft=[]), dict(draft=['18'])):
+            with self.subTest(over=over), self.assertRaises(config.ConfigError):
+                make_test(**over)
+        t = make_test()
+        self.assertEqual((t.srt_latency_ms, t.srt_oheadbw, t.draft), (['budget'], ['auto'], [18]))
 
 
 class Wan:
