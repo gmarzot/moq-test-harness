@@ -1,0 +1,45 @@
+# Example: video in a browser through a moq-fabric triangle of aiomoqt-relay nodes
+# on the local Docker. ingest's direct session to egress costs 300 (set through
+# peer.metric once the links are up), so traffic for egress goes through transit
+# until a metric change makes the direct link cheaper. ingest and egress also serve
+# WebTransport (--dual) on a port of this machine, so a browser here can watch from
+# either; a run prints a player link for each.
+provider = "docker"
+host     = "local"
+tag      = "video"
+
+[fabric]
+adapter  = "aiomoqt-relay"                  # bin/aiomoqt-relay-build.sh
+topology = "full"
+order    = ["ingest", "transit", "egress"]
+metrics  = [["ingest", "egress", 300]]
+draft    = 18
+check_interval_ms = 2000
+clip     = ".testbed/clip.mp4"              # any H.264 mp4; FABRIC.md (Video) has an ffmpeg line
+# moq-playa's g5-player, served by vite from its examples/. compat=loc-bare: its 0.6 builds
+# expect a Private Properties block at the start of LOC payloads, which pub_media does not send.
+player   = "http://127.0.0.1:5173/g5-player/?compat=loc-bare"
+
+[[nodes]]
+name        = "ingest"
+roles       = ["relay"]
+relay_args  = ["--dual"]
+viewer_port = 4441
+cpus        = "2-3"
+
+[[nodes]]
+name  = "transit"
+roles = ["relay"]
+cpus  = "4-5"
+
+[[nodes]]
+name        = "egress"
+roles       = ["relay"]
+relay_args  = ["--dual"]
+viewer_port = 4443
+cpus        = "6-7"
+
+[[nodes]]
+name  = "client"
+roles = ["publisher", "subscriber", "probe"]
+cpus  = "8-11"

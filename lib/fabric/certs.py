@@ -4,11 +4,16 @@ Everything lives in an ignored local folder. Leaves are EC P-256, SHA-256, valid
 for `days`, with the node's name, <name>.fabric.test and its addresses as SANs.
 """
 import datetime
+import hashlib
 from pathlib import Path
+import ssl
 import subprocess
 import tempfile
 
 DAYS = 30
+# Browsers accept a WebTransport server by its certificate's hash only when that
+# certificate is valid for at most 14 days.
+LEAF_DAYS = 13
 # openssl ca, which can date a certificate in the past.
 EXPIRED_CA = """[ca]
 default_ca = testbed
@@ -26,6 +31,11 @@ basicConstraints = CA:FALSE
 keyUsage = critical,digitalSignature
 extendedKeyUsage = serverAuth,clientAuth
 """
+
+
+def fingerprint(pem):
+    """A certificate's SHA-256 in hex, as WebTransport's serverCertificateHashes takes it."""
+    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(Path(pem).read_text())).hexdigest()
 
 
 def run(*args, cwd):
@@ -56,15 +66,15 @@ def sans(name, addresses):
     return ','.join([f'DNS:{name}', f'DNS:{name}.fabric.test', *(f'IP:{a}' for a in sorted(set(addresses)))])
 
 
-def ensure_leaf(folder, name, addresses, days=DAYS):
-    """<folder>/<name>.pem and .key, reissued when the CA changed, SANs changed or expiry is near."""
+def ensure_leaf(folder, name, addresses, days=LEAF_DAYS):
+    """<folder>/<name>.pem and .key, reissued when the CA or SANs changed, near expiry, or if valid beyond `days`."""
     folder = Path(folder)
-    ensure_ca(folder, days)
+    ensure_ca(folder)
     pem, key, ext = folder / f'{name}.pem', folder / f'{name}.key', folder / f'{name}.ext'
     want = f'subjectAltName={sans(name, addresses)}\nbasicConstraints=CA:FALSE\n' \
            'keyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth,clientAuth\n'
-    fresh = (valid_for(pem, 2 * 86400) and ext.is_file() and ext.read_text() == want
-             and pem.stat().st_mtime >= (folder / 'ca.pem').stat().st_mtime)
+    fresh = (valid_for(pem, 2 * 86400) and not valid_for(pem, (days + 1) * 86400) and ext.is_file()
+             and ext.read_text() == want and pem.stat().st_mtime >= (folder / 'ca.pem').stat().st_mtime)
     if fresh:
         return pem, key
     ext.write_text(want)
