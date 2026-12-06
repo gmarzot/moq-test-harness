@@ -32,6 +32,7 @@ if sys.version_info < (3, 11):
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'lib'))
 import config  # noqa: E402
+import inventory as hostlist  # noqa: E402
 
 BRINGUP_S = 2400       # create, provision, tune and baseline
 POINT_OVERHEAD_S = 90  # relay restart and collection around each point
@@ -87,6 +88,32 @@ def do_up(deployment, dry):
     if deployment.provider == 'static':
         print(f'{deployment.name}: static, nothing to create')
         return 0
+    return up_one(deployment, dry) if len(deployment.regions) == 1 else up_regions(deployment, dry)
+
+
+def up_regions(deployment, dry):
+    """Each region's hosts as a testbed of its own, then one host list. The regions are opened to each other on a
+    second pass, once every host has its address."""
+    parts, found = deployment.parts(), {}
+    for _ in range(2):
+        for region, part in parts.items():
+            part.account['fabric_peers'] = [f'{h["public"]}/32' for r, inv in found.items() if r != region
+                                            for h in inv['relays'] + inv['clients'] + inv['probes']]
+            if up_one(part, dry):
+                print(f'{part.name} failed; moqbench down {deployment.name} removes what exists', file=sys.stderr)
+                return 1
+            if not dry:
+                found[region] = inventory()
+        if dry:
+            print('then again, with every region open to the others\' addresses (fabric_peers)')
+            return 0
+    nodes = [dict(n, region=n.get('region', deployment.region)) for n in deployment.nodes]
+    hostlist.write(hostlist.merge(deployment.name, nodes, found), ROOT / '.testbed/inventory.json')
+    print(f'hosts: {deployment.name} in {", ".join(parts)} -> .testbed/inventory.json')
+    return 0
+
+
+def up_one(deployment, dry):
     if dry:
         print(f'would write {deployment.provider}/envs/{deployment.name}.local.tfvars:')
         print(''.join(f'  {line}\n' for line in config.render_tfvars(deployment).splitlines()), end='')
@@ -111,10 +138,55 @@ def aws_instances(deployment):
     return json.loads(run.stdout) if run.returncode == 0 else None
 
 
+def oci_instances(deployment):
+    """[name, state] of the instances an OCI deployment still has in its region; None when the query failed."""
+    account = deployment.account
+    if not account.get('compartment_ocid') or not deployment.region:
+        return None
+    auth = 'security_token' if account.get('auth') == 'SecurityToken' else 'api_key'
+    query = (f"data[?\"freeform-tags\".deployment=='{deployment.name}' && \"lifecycle-state\"!='TERMINATED']"
+             '.["display-name","lifecycle-state"]')
+    try:
+        run = subprocess.run(['oci', '--profile', account.get('config_file_profile', 'DEFAULT'), '--auth', auth,
+                              '--region', deployment.region, 'compute', 'instance', 'list', '--compartment-id',
+                              account['compartment_ocid'], '--all', '--query', query, '--output', 'json'],
+                             capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if run.returncode:
+        return None
+    return json.loads(run.stdout) if run.stdout.strip() else []
+
+
+def down_oci(deployment, dry):
+    """Destroy the deployment in each of its regions, then ask each region what is left of it."""
+    status, parts = 0, deployment.parts()
+    for part in parts.values():
+        # A region whose creation failed part way has its settings but no record, and may have hosts.
+        if dry or part is deployment or (ROOT / 'oci/envs' / f'{part.name}.local.tfvars').exists():
+            status |= call(['./bin/testbed.sh', part.name, 'destroy', '-y'], dry=dry)
+    if dry:
+        return status
+    for region, part in parts.items():
+        left = oci_instances(part)
+        if left is None:
+            print(f'{region}: could not check for leftovers', file=sys.stderr)
+        elif left:
+            print(f'{region}: LEFT: {left}', file=sys.stderr)
+            status = 1
+        else:
+            print(f'{region}: nothing left of {part.name}')
+    if not status and (inventory() or {}).get('deployment') == deployment.name:
+        (ROOT / '.testbed/inventory.json').unlink()
+    return status
+
+
 def do_down(deployment, dry):
     if deployment.provider == 'static':
         print(f'{deployment.name}: static, nothing to destroy')
         return 0
+    if deployment.provider == 'oci':
+        return down_oci(deployment, dry)
     status = call(['./bin/testbed.sh', deployment.name, 'destroy', '-y'], dry=dry)
     if dry:
         return status

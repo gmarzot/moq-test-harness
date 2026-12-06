@@ -51,6 +51,34 @@ def build(outputs, deployment, environment, provider, user='ubuntu', region=None
     }
 
 
+def merge(deployment, nodes, parts):
+    """One host list for a deployment across regions. nodes: its nodes in order, each with its region and roles;
+    parts: {region: the host list of its nodes there}."""
+    first = next(iter(parts.values()))
+    out = dict(first, deployment=deployment, environment=deployment, region=', '.join(parts))
+    taken = {}
+    for role, key in (('relay', 'relays'), ('client', 'clients'), ('probe', 'probes')):
+        out[key] = []
+        for n in nodes:
+            roles = set(n['roles'])
+            load = 'relay' not in roles and bool(roles & {'subscriber', 'publisher'})
+            if not (load if role == 'client' else role in roles):
+                continue
+            i = taken.setdefault((key, n['region']), 0)
+            taken[(key, n['region'])] += 1
+            out[key].append(dict(parts[n['region']][key][i], region=n['region'], name=f'{role}-{len(out[key]) + 1:02d}'))
+    out['relay'] = dict(out['relays'][0], name='relay')
+    return out
+
+
+def write(inv, out):
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(out.name + '.new')
+    tmp.write_text(json.dumps(inv, indent=2) + '\n')
+    os.replace(tmp, out)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument('outputs', nargs='?', default='-', help='terraform output -json file (default stdin)')
@@ -66,11 +94,7 @@ def main(argv=None):
     if 'relay_public_ip' not in outputs:
         return 1
     inv = build(outputs, a.deployment, a.environment, a.provider, a.user, a.region or None, a.arch or None)
-    out = Path(a.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_name(out.name + '.new')
-    tmp.write_text(json.dumps(inv, indent=2) + '\n')
-    os.replace(tmp, out)
+    write(inv, a.out)
     return 0
 
 

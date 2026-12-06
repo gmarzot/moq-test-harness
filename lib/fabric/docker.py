@@ -178,9 +178,13 @@ class DockerFabric:
                 out[link[n]] = n
         return out
 
-    def client_url(self, node):
+    def client_url(self, node, where=None):
         a = self.adapter_for(node)
         return f'moqt://{self.access(node)}:{a.client_port}{a.client_path}'
+
+    def sub_target(self, node):
+        """Where node's reference subscriber runs."""
+        return self.client()
 
     def viewers(self):
         """{relay: its WebTransport URL from the Docker host} for the relays with a viewer_port."""

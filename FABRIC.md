@@ -401,6 +401,33 @@ and the summary reports each host's offset and a budget of twice the worst one.
 Reference subscribers share the publisher's clock and need none of it; audience
 latency on the load hosts does.
 
+### Across regions
+
+An oci fabric's nodes can each name a `region`, with one relay in each.
+`deployments/oci-regions.toml` is a relay in each of three regions and a reference
+host beside the first.
+
+```bash
+./bin/moqbench up oci-regions                              # every region's hosts, then one host list
+RELAYS=none TOOLS=aiomoqt AIOMOQT_VERSION=0.15.0rc1 ./bin/testbed-provision.sh
+./bin/testbed-chrony.sh                                    # each host on its own region's time service
+./bin/aiomoqt-relay-build.sh oci-regions                   # on the first relay host
+./bin/moqbench fabric deploy oci-regions                   # the image to the other relays
+./bin/moqbench fabric run oci-regions example-regions
+./bin/moqbench down oci-regions                            # every region, then a check of what each has left
+```
+
+`up` makes each region a testbed of its own, `<deployment>-<region>`, with the
+region's newest Ubuntu 24.04 image. It then goes round again to open each region to
+the other regions' hosts, for MoQT (UDP 4433), peering (UDP 33434) and ping only. A
+run that fails part way leaves hosts up: `down` removes them too.
+
+Relays peer over their public addresses, since the regions share no private network
+and their private ranges overlap. A relay node that also has the `subscriber` role
+runs its own reference subscriber, so its latency is that of a viewer in the relay's
+region. The publisher and the subscribers then have different clocks; the summary's
+clock budget says how far apart they may be.
+
 ## Mixed fabrics
 
 Relays of different implementations peer when they speak the same interconnect;
@@ -560,5 +587,5 @@ LAPS and `lib/fabric/aiomoqt_relay.py` for aiomoqt-relay.
 
 One Docker host shares its CPUs, memory and kernel among every relay and client:
 results are functional and relative, not capacity. Pin cores with `cpus`.
-Further adapters, cross-region fabrics and per-track path visibility are later
-phases.
+Further adapters, and fabrics across clouds or with several relays in a region of a
+multi-region fabric, are later phases.

@@ -9,8 +9,9 @@
 #   [RELAY_HOSTS="<ip> ..." RELAY_PRIV_HOSTS="<ip> ..."]   # several relays, RELAY_HOST first
 #
 # Sets RELAY, RPRIV (the first relay), RELAYS[], RELAYS_PRIV[], RELAY_NAMES[],
-# CLIENTS[], CLIENTS_PRIV[], PROBES[], PROBES_PRIV[], TESTBED, and KEY (SSH
-# private key) and RUSER, both of which the environment can override.
+# CLIENTS[], CLIENTS_PRIV[], PROBES[], PROBES_PRIV[], TESTBED, ACROSS_REGIONS (set
+# when the relays are in several regions), and KEY (SSH private key) and RUSER,
+# both of which the environment can override.
 CLIENTS=() PROBES=() RELAYS=() RELAYS_PRIV=() RELAY_NAMES=() CLIENTS_PRIV=() PROBES_PRIV=()
 if [[ -n ${RELAY_HOST:-} ]]; then
   RELAY=$RELAY_HOST
@@ -39,6 +40,7 @@ print("CLIENTS=(" + " ".join(q(h["public"]) for h in inv["clients"]) + ")")
 print("PROBES=(" + " ".join(q(h["public"]) for h in inv["probes"]) + ")")
 print("CLIENTS_PRIV=(" + " ".join(q(h["private"]) for h in inv["clients"]) + ")")
 print("PROBES_PRIV=(" + " ".join(q(h["private"]) for h in inv["probes"]) + ")")
+print(f"ACROSS_REGIONS={'1' if len({h.get('region') for h in relays}) > 1 else ''}")
 print(f"INV_KEY={q(inv.get('ssh_key_file', ''))}")
 print(f"INV_USER={q(inv.get('user', ''))}")
 PY
@@ -47,6 +49,6 @@ else
   echo "no testbed selected: ./bin/testbed.sh <deployment> up (or output), or set RELAY_HOST and CLIENT_HOSTS" >&2
   exit 1
 fi
-[[ ${#CLIENTS[@]} -gt 0 ]] || { echo "no client hosts in testbed $TESTBED" >&2; exit 1; }
+[[ ${#CLIENTS[@]} -gt 0 || ${#PROBES[@]} -gt 0 ]] || { echo "no client hosts in testbed $TESTBED" >&2; exit 1; }
 KEY=${KEY:-${INV_KEY:-$HOME/.ssh/id_ed25519}}
 RUSER=${RUSER:-${INV_USER:-ubuntu}}
