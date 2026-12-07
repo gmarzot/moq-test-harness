@@ -101,7 +101,25 @@ class Regrade(unittest.TestCase):
                     self.assertEqual(exact(res, c, 20), 0)
                     self.assertEqual(res['min_budget_ms']['complete'][c], 30.0)
                     self.assertEqual(res['min_budget_ms']['pictures'][c], 30.0)
+                    self.assertEqual(res['pictures']['first_good_at'][c]['50']['index'], 0)
+                    self.assertIsNone(res['pictures']['first_good_at'][c]['20'])
                 self.assertEqual(res['alignment']['unmatched'], 0)
+                fg = res['pictures']['first_good']
+                self.assertEqual(fg['index'], 0)
+                p0 = pictures(pkts)[0]
+                src = regrade.Source(capture(pkts, offer))
+                self.assertEqual(fg['at_ms'], round((offer[src.vid[p0['p1'] - 1]] + 30 * MS - offer[0]) / 1e6, 3))
+
+    def test_first_good_picture_skips_a_lost_first_group(self):
+        pkts = self.mpeg2
+        pics = pictures(pkts)
+        k = next_key(pics, 0)
+        offer = slot_times(pkts)
+        keep = [i for i in range(len(pkts)) if i >= pics[k]['first']]
+        res = grade(pkts, offer, [pkts[i] for i in keep], [offer[i] + 30 * MS for i in keep], [1000])
+        fg = res['pictures']['first_good']
+        self.assertEqual(fg['index'], k)
+        self.assertGreater(fg['at_ms'], (offer[pics[k]['first']] - offer[0]) / 1e6)
 
     def test_b_frames_are_matched_on_pts(self):
         for name in ('mpeg2_b', 'h264_b'):

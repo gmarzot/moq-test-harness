@@ -266,8 +266,9 @@ def pts_delta(a, b):
     return d - PTS_WRAP if d > PTS_WRAP // 2 else d
 
 
-def grade(src, out, w0, w1, budgets, clocks):
-    """One output tap against the source: the regrade record."""
+def grade(src, out, w0, w1, budgets, clocks, start=None):
+    """One output tap against the source: the regrade record. `start` (ns, default w0) is the stream's first
+    source datagram, the origin of first_good times."""
     cap = src.cap
     arrival, alignment = align(src, out)
     i0, i1 = bisect.bisect_left(cap.t, w0), bisect.bisect_left(cap.t, w1)
@@ -321,7 +322,18 @@ def grade(src, out, w0, w1, budgets, clocks):
     def exact(got):
         return {p['pts'] for p in graded if got.get(p['pts']) == ref[p['pts']]}
 
+    origin = w0 if start is None else start
+
+    def first_good(got_exact):
+        """The first picture in decode order that is exact: its index in scope, PTS and the arrival of its last
+        coded TS after the stream's start."""
+        p = next((p for p in graded if p['pts'] in got_exact and p['last_arrival'] is not None), None)
+        if p is None:
+            return None
+        return dict(index=pics.index(p), pts=p['pts'], at_ms=ms(p['last_arrival'] - origin))
+
     full = exact(run([[a >= 0 for a in p['arr']] for p in pics]))
+    first_at = {}
     on_time, exact_at = {}, {}
     for c in clocks:
         on_time[c], exact_at[c] = {}, {}
@@ -329,8 +341,10 @@ def grade(src, out, w0, w1, budgets, clocks):
             lim = b * 1_000_000
             keeps = [[0 <= a <= p['start'][c] + lim for a in p['arr']] for p in pics]
             on_time[c][str(b)] = sum(1 for p, keep in zip(pics, keeps) if id(p) in graded_ids and all(keep))
-            n = len(exact(run(keeps)))
+            got = exact(run(keeps))
+            n = len(got)
             exact_at[c][str(b)] = dict(n=n, pct=pct(n, len(graded)))
+            first_at.setdefault(c, {})[str(b)] = first_good(got)
 
     def need(ps, c):
         return max((p['last_arrival'] - p['start'][c] for p in ps if p['last_arrival'] is not None), default=None)
@@ -339,7 +353,8 @@ def grade(src, out, w0, w1, budgets, clocks):
     pictures_min = {c: (ms(need(graded, c)) if graded and len(full) == len(graded) else None) for c in clocks}
     res['pictures'] = dict(in_scope=len(graded), reference_missing=len(pics) - len(graded),
                            complete=sum(1 for p in graded if p['complete']), exact_all_delivered=len(full),
-                           on_time=on_time, exact=exact_at, first_pts=pts0)
+                           on_time=on_time, exact=exact_at, first_pts=pts0, first_good=first_good(full),
+                           first_good_at=first_at)
     res['min_budget_ms'] = dict(complete=complete, pictures=pictures_min)
     res['decode'] = dict(seconds=round(time.monotonic() - t_dec, 2), decodes=decodes[0], reference_errors=ref_err)
     return res
@@ -388,7 +403,7 @@ def regrade_cell(run, extra_budgets=(), clocks=CLOCKS):
     for name in names:
         out = Capture.load(run, name)
         if out is not None:
-            outputs[name] = grade(src, out, w0, w1, budgets, clocks)
+            outputs[name] = grade(src, out, w0, w1, budgets, clocks, start=first)
     return dict(label=meta.get('label'), lane=meta.get('lane'), variant=meta.get('variant'),
                 profile=meta.get('profile_id'), repeat=meta.get('repeat'), budgets_ms=budgets, clocks=list(clocks),
                 primary=names[0], outputs=outputs, wire=wire_of(summary), late_or_lost_pct=late_or_lost_of(summary),
@@ -418,7 +433,13 @@ def line(rec):
     return (f"{rec['label']} {rec['primary']}: TS missing {a.get('missing')}/{a.get('ts')}, exact "
             + ', '.join(f'{c} {fmt_exact(o, c)}' for c in clocks)
             + f", min complete {'/'.join(clocks)} {fmt_min(o, 'complete', clocks)} ms, pictures {fmt_min(o, 'pictures', clocks)} ms"
-            + (f", wire {w['ratio']}x" if w else ', wire -') + (f" ({o['error']})" if o.get('error') else ''))
+            + (f", wire {w['ratio']}x" if w else ', wire -') + first_good_text(o)
+            + (f" ({o['error']})" if o.get('error') else ''))
+
+
+def first_good_text(o):
+    fg = (o.get('pictures') or {}).get('first_good')
+    return f", first good picture #{fg['index']} at {fg['at_ms']} ms" if fg else ''
 
 
 def spread(values):

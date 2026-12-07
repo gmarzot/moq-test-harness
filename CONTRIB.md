@@ -516,6 +516,11 @@ regrade then reuses the run's `regrade.json`). Needs PyAV (`pip install av`).
   largest last-coded-TS arrival − picture start), per clock; otherwise null, with `missing` and the
   first missing packet. `pictures`: the same over pictures alone, null unless every picture decodes
   exact from all delivered bytes.
+- **First good picture.** `first_good`: the first scope picture in decode order that decodes exact
+  from all delivered bytes, with its index, PTS and `at_ms`, the arrival of its last coded TS after the
+  stream's first source datagram. `first_good_at` gives the same per clock and B, from the on-time
+  decode. With a file source and `join_s = 0` it is the time to good video from the start of
+  publishing.
 - **Wire.** (forward + reverse WAN bytes) / source bytes, and each way apart, from `wire` in
   `summary.json`: nft counts before impairment and the source tap's bytes, both over the window's
   whole seconds.
