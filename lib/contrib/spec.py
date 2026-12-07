@@ -26,7 +26,7 @@ TEST_KEYS = {'type', 'lanes', 'profiles', 'source', 'scenario', 'repeats', 'plac
              'rtt_floor_ms', 'budgets_ms', 'playout_ms', 'relay_cc', 'pub_cc', 'seconds', 'note', 'suffix',
              'dual_path', 'ingest', 'pub_timing', 'pub_deadline', 'sub_repair', 'srt_crypto', 'srt_fec', 'relay', 'capture',
              'msfts_packets', 'msfts_subgroup_ms', 'pub_cc_options', 'sub_deadline', 'capture_ts', 'srt_latency_ms',
-             'srt_oheadbw', 'draft'}
+             'srt_oheadbw', 'draft', 'subscribers', 'viewer'}
 CAPTURES = ('none', 'headers', 'full')
 SUITE_KEYS = {'description', 'requires', 'test', 'lane', 'file_source'}
 SCENARIO_KEYS = {'description', 'seconds', 'join_s', 'drain_s', 'source_mode', 'gap_ms', 'break_ms',
@@ -39,7 +39,9 @@ TEST_DEFAULTS = dict(source='mpeg2-20m', scenario='standard', repeats=1, placeme
                      pub_timing=['none'], pub_deadline=['none'], sub_repair=['none'], srt_crypto=['none'], srt_fec=['none'],
                      capture='none', msfts_packets=[7], msfts_subgroup_ms=[0], pub_cc_options=['none'],
                      sub_deadline=['none'], capture_ts=False, srt_latency_ms=['budget'], srt_oheadbw=['auto'],
-                     draft=[18])
+                     draft=[18], subscribers=1, viewer='moq2ts')
+MAX_SUBSCRIBERS = 200
+VIEWER_NODE = 'viewers'    # docker only: cpus for the extra subscribers
 
 
 class Deployment:
@@ -69,7 +71,10 @@ class Deployment:
         self.nodes = {}
         for node in data.get('nodes') or []:
             config.only_keys(f'{where}: node {node.get("name", "?")}', node, NODE_KEYS)
-            if node.get('name') not in NAMESPACES:
+            if node.get('name') == VIEWER_NODE and self.provider == 'docker':
+                if not node.get('cpus'):
+                    raise config.ConfigError(f'{where}: node {VIEWER_NODE} needs cpus')
+            elif node.get('name') not in NAMESPACES:
                 raise config.ConfigError(f'{where}: contribution nodes are {", ".join(NAMESPACES)}, not {node.get("name")!r}')
             self.nodes[node['name']] = node
         if self.provider != 'docker':
@@ -173,6 +178,14 @@ class Test:
             raise config.ConfigError(f'{where}: srt_oheadbw lists auto and/or overhead ceilings in percent, {lo}-{hi}')
         if not self.draft or not all(int_in(d, min(lanes.DRAFTS), max(lanes.DRAFTS)) and d in lanes.DRAFTS for d in self.draft):
             raise config.ConfigError(f'{where}: draft lists MoQT drafts, of {", ".join(map(str, lanes.DRAFTS))}')
+        if not int_in(self.subscribers, 1, MAX_SUBSCRIBERS):
+            raise config.ConfigError(f'{where}: subscribers is 1-{MAX_SUBSCRIBERS}, the measured subscriber and its '
+                                     'extra viewers')
+        if self.viewer not in lanes.VIEWERS:
+            raise config.ConfigError(f'{where}: viewer is {" or ".join(lanes.VIEWERS)}')
+        if self.subscribers > 1 and not any(lanes.LANES[n].relay and (self.relay != 'none' or not lanes.LANES[n].direct)
+                                            for n in self.lanes):
+            raise config.ConfigError(f'{where}: subscribers > 1 needs a lane that runs a relay')
         config.positive_int(where, 'repeats', self.repeats)
         self.seconds = data.get('seconds')
         self.note = data.get('note', '')

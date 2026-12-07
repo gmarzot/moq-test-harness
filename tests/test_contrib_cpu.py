@@ -1,4 +1,4 @@
-"""Contribution runs: per-container CPU over the measurement window."""
+"""Contribution runs: per-container CPU over the measurement window, and extra viewers on relay lanes."""
 import json
 from pathlib import Path
 import subprocess
@@ -9,6 +9,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'lib'))
+import config  # noqa: E402
 from contrib import cpu, lanes, profiles, report, run, sources, spec, topology  # noqa: E402
 from contrib import docker as contrib_docker  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
@@ -23,8 +24,118 @@ def make_test(**over):
     return spec.Test(data, 'test', {})
 
 
+def ctx(variant=MSFTS, placement='first-mile', relay='moqx', subscribers=1, viewer='moq2ts', viewer_node=''):
+    return lanes.Ctx(paths=topology.Paths('10.79.0.0/16'), placement=placement, tier=sources.TIERS['mpeg2-20m'],
+                     rtt_ms=80, variant=dict(variant), playout_ms=[300, 200], slot_max_ms=16, relay=relay,
+                     subscribers=subscribers, viewer=viewer, viewer_node=viewer_node)
+
+
 def stat(usage, user, system):
     return f'usage_usec {usage}\nuser_usec {user}\nsystem_usec {system}\nnr_periods 0\n'
+
+
+class Spec(unittest.TestCase):
+    def test_defaults(self):
+        t = make_test()
+        self.assertEqual((t.subscribers, t.viewer), (1, 'moq2ts'))
+
+    def test_rejects(self):
+        for over in (dict(subscribers=0), dict(subscribers=spec.MAX_SUBSCRIBERS + 1), dict(subscribers=True),
+                     dict(subscribers='4'), dict(viewer='vlc'), dict(subscribers=3, lanes=['srt', 'rist']),
+                     dict(subscribers=3, lanes=['moqt-aiomoqt-msfts'], relay='none', placement='first-mile')):
+            with self.subTest(over=over), self.assertRaises(config.ConfigError):
+                make_test(**over)
+        self.assertEqual(make_test(subscribers=8, viewer='sub_media', lanes=['srt', 'moqt-moq2ts']).subscribers, 8)
+
+    def test_viewers_node(self):
+        base = dict(provider='docker', host='local', contribution={})
+        dep = spec.Deployment('x', dict(base, nodes=[dict(name='dst', cpus='8-9'), dict(name='viewers', cpus='12-15')]), 'x')
+        self.assertEqual(dep.cpus('viewers'), '12-15')
+        self.assertEqual(run.viewer_node(SimpleNamespace(dep=dep)), 'viewers')
+        self.assertEqual(run.viewer_node(SimpleNamespace(dep=spec.Deployment('y', base, 'y'))), '')
+        self.assertEqual(run.viewer_node(SimpleNamespace()), '')
+        with self.assertRaises(config.ConfigError):
+            spec.Deployment('x', dict(base, nodes=[dict(name='viewers')]), 'x')
+        vm = dict(provider='oci', contribution={}, nodes=[dict(name='src', host='a', address='10.0.0.1'),
+                                                          dict(name='dst', host='b', address='10.0.0.2'),
+                                                          dict(name='viewers', cpus='2-3')])
+        with self.assertRaises(config.ConfigError):
+            spec.Deployment('v', vm, 'v')
+
+
+class Viewers(unittest.TestCase):
+    def test_one_subscriber_adds_nothing(self):
+        for name, lane in lanes.LANES.items():
+            for relay in ('moqx', 'none'):
+                with self.subTest(lane=name, relay=relay):
+                    c = ctx(relay=relay)
+                    self.assertEqual(lane.viewer_procs(c), [])
+                    self.assertIsNone(lane.viewers(c))
+
+    def test_extra_viewers_leave_the_lane_and_its_taps_alone(self):
+        lane = lanes.LANES['moqt-aiomoqt-msfts']
+        self.assertEqual(lane.procs(ctx(subscribers=4)), lane.procs(ctx()))
+        self.assertEqual(lane.taps(ctx(subscribers=4)), lane.taps(ctx()))
+
+    def test_moq2ts_viewers_first_mile(self):
+        lane = lanes.LANES['moqt-aiomoqt-msfts']
+        procs = lane.viewer_procs(ctx(subscribers=3))
+        self.assertEqual([(p.name, p.ns, p.image, p.stage, p.cpus_node) for p in procs],
+                         [('viewer2', 'dst', 'moq2ts', 'subscriber', ''), ('viewer3', 'dst', 'moq2ts', 'subscriber', '')])
+        self.assertIn('moq2ts-receiver --url moqt://127.0.0.1:4433/moq-relay --namespace test/msfts --draft 18 --insecure '
+                      '--out - --stats-json /out/viewer2.json >/dev/null', procs[0].cmd)
+        for p in procs:
+            # Only the measured subscriber feeds the output groups and the playout.
+            self.assertNotIn(lanes.OUT, p.cmd)
+            self.assertNotIn(str(lanes.LOCAL_TS), p.cmd)
+            self.assertNotIn('playout', p.cmd)
+        self.assertEqual(lane.viewers(ctx(subscribers=3)),
+                         dict(n=2, viewer='moq2ts', asked='moq2ts', why=None, ns='dst', cpus='dst',
+                              url='moqt://127.0.0.1:4433/moq-relay'))
+
+    def test_viewers_sit_with_the_relay_and_take_the_viewers_node(self):
+        lane = lanes.LANES['moqt-moq2ts']
+        procs = lane.viewer_procs(ctx(variant=dict(relay_cc='bbr2'), placement='last-mile', subscribers=2,
+                                      viewer_node='viewers'))
+        self.assertEqual([(p.ns, p.cpus_node) for p in procs], [('src', 'viewers')])
+        self.assertIn('--namespace test/spts', procs[0].cmd)
+        dual = lanes.LANES['moqt-aiomoqt-dual'].viewer_procs(ctx(placement='last-mile', subscribers=2))
+        self.assertEqual(dual[0].ns, 'dst')
+
+    def test_sub_media_viewers(self):
+        procs = lanes.LANES['moqt-aiomoqt-msfts'].viewer_procs(ctx(variant=dict(MSFTS, draft=16), subscribers=2,
+                                                                     viewer='sub_media'))
+        self.assertEqual((procs[0].image, procs[0].env), ('aiomoqt', dict(AIOPQUIC_GSO='0')))
+        self.assertIn('python -m aiomoqt.tools.sub_media moqt://127.0.0.1:4433/moq-relay -k --draft 16 -N test/msfts '
+                      '-t 0 --ts-out /dev/null &', procs[0].cmd)
+
+    def test_moq2ts_falls_back_to_sub_media(self):
+        loc = lanes.LANES['moqt-aiomoqt-loc']
+        v = loc.viewers(ctx(variant=dict(pub_cc='bbr', relay_cc='bbr2'), subscribers=2))
+        self.assertEqual((v['viewer'], v['why']), ('sub_media', 'moq2ts-receiver reads TS tracks only'))
+        p = loc.viewer_procs(ctx(variant=dict(pub_cc='bbr', relay_cc='bbr2'), subscribers=2))[0]
+        self.assertIn('-N test/loc -t 0 --analyze -i 5 --report /out/viewer2-analyze-', p.cmd)
+        v = lanes.LANES['moqt-aiomoqt-msfts'].viewers(ctx(variant=dict(MSFTS, draft=16), subscribers=2))
+        self.assertEqual((v['viewer'], v['why']), ('sub_media', 'the moq2ts viewer runs draft 18'))
+
+    def test_no_relay_no_viewers(self):
+        c = ctx(placement='first-mile', relay='none', subscribers=3)
+        self.assertEqual(lanes.LANES['moqt-aiomoqt-msfts'].viewer_procs(c), [])
+        self.assertEqual(lanes.LANES['moqt-aiomoqt-msfts'].viewers(c), dict(n=0, why='the lane has no relay'))
+        self.assertEqual(lanes.LANES['srt'].viewers(c), dict(n=0, why='the lane has no relay'))
+
+    def test_docker_gives_a_viewer_the_viewers_node_cpus(self):
+        dep = SimpleNamespace(host='local', subnet='10.79.0.0/16', name='dep', images=dict(spec.IMAGES),
+                              cpus=lambda ns: {'dst': '8-9', 'viewers': '12-15'}.get(ns))
+        prov = contrib_docker.DockerContrib(dep)
+        calls = []
+        prov.sh = lambda script, check=True, timeout=300: calls.append(script)
+        prov.user = '1000:1000'
+        for p in lanes.LANES['moqt-aiomoqt-msfts'].viewer_procs(ctx(subscribers=2, viewer_node='viewers')):
+            prov.start(p, '/run', '/bin', 'r1-' + p.name)
+        prov.start(lanes.Proc('x', 'dst', 'tools', 'true'), '/run', '/bin', 'r1-x')
+        self.assertIn('--cpuset-cpus 12-15', calls[0])
+        self.assertIn('--cpuset-cpus 8-9', calls[1])
 
 
 class CpuStat(unittest.TestCase):
@@ -181,7 +292,7 @@ class FakeProv:
 class Execute(unittest.TestCase):
     def run_cell(self, subscribers, cpu=True):
         clip = sources.FileSource('clip', 'clip.ts', SHA, mux_bps=8_000_000, duration_s=30.0, size=30_000_000)
-        test = make_test()
+        test = make_test(subscribers=subscribers)
         scen = dict(spec.SCENARIO_DEFAULTS, join_s=10, drain_s=0, name='t')
         clock = Clock()
         prov = FakeProv(clock, cpu)
@@ -205,6 +316,17 @@ class Execute(unittest.TestCase):
                          {'aiomoqt-pub': 'publisher', 'relay': 'relay', 'aiomoqt-sub': 'subscriber',
                           'playout': 'subscriber', 'source': 'source', 'tap-in': 'probes'})
         self.assertAlmostEqual(rec['roles']['subscriber']['cores'], 1.0, delta=0.02)
+        self.assertNotIn('viewers', meta)
+
+    def test_extra_viewers_start_after_the_subscriber_and_count_apart(self):
+        one, _ = self.run_cell(1)
+        prov, meta = self.run_cell(4)
+        names = [p.name for p, _ in prov.started.values()]
+        self.assertEqual(names, [p.name for p, _ in one.started.values()] + ['viewer2', 'viewer3', 'viewer4'])
+        self.assertEqual(meta['viewers']['n'], 3)
+        self.assertEqual(meta['cpu']['roles']['viewers']['n'], 3)
+        self.assertAlmostEqual(meta['cpu']['roles']['viewers']['cores'], 1.5, delta=0.03)
+        self.assertIn('viewer4', meta['commands'])
 
     def test_no_cpu_reader_keeps_the_once_a_second_poll(self):
         prov, meta = self.run_cell(1, cpu=False)

@@ -34,6 +34,8 @@ MOQX_DRAFTS = (18, 16)
 PY = 'python3 /contrib/bin'
 PUB_MEDIA = 'python -m aiomoqt.tools.pub_media'
 SUB_MEDIA = 'python -m aiomoqt.tools.sub_media'
+VIEWERS = ('moq2ts', 'sub_media')
+MOQ2TS_DRAFTS = (18,)    # drafts the moq2ts viewer runs
 STAMP = '$(date +%s%N)'
 
 
@@ -48,6 +50,7 @@ class Proc:
     entrypoint: bool = True
     settle_s: float = 0.0
     root: bool = False
+    cpus_node: str = ''    # deployment node whose cpus the container gets in place of its namespace's
 
 
 @dataclass
@@ -63,6 +66,9 @@ class Ctx:
     ingest: str = 'srt'
     features: dict = field(default_factory=dict)
     relay: str = 'moqx'
+    subscribers: int = 1
+    viewer: str = 'moq2ts'
+    viewer_node: str = ''
 
 
 def outputs(playout_ms):
@@ -160,6 +166,16 @@ class Lane:
     def pending(self, features, variant=None):
         """Why the lane cannot run this variant with these probed features, or None."""
         return None
+
+    def viewers(self, ctx):
+        """Where and how the extra subscribers run: a dict for meta.json, or None with one subscriber."""
+        if ctx.subscribers <= 1:
+            return None
+        return dict(n=0, why='the lane has no relay')
+
+    def viewer_procs(self, ctx):
+        """The extra subscribers' processes; none with one subscriber."""
+        return []
 
     def label(self, variant):
         return '-'.join(f'{k}{v}' for k, v in variant.items())
@@ -310,6 +326,7 @@ def self_signed_tls():
 class Moqt(Lane):
     relay = True
     direct = False
+    namespace = NAMESPACE
 
     def taps(self, ctx):
         return outputs(ctx.playout_ms)
@@ -339,6 +356,50 @@ class Moqt(Lane):
             return f'moqt://{ctx.paths.dst_ip()}:{MOQT_PORT}/', f'-Q -p {MOQT_PORT} --cert /tmp/cert.pem --key /tmp/priv.key'
         _, pub, sub = ctx.paths.relay_addresses(ctx.placement)
         return f'moqt://{pub}:{MOQT_PORT}/moq-relay', f'moqt://{sub}:{MOQT_PORT}/moq-relay'
+
+    def viewer_kind(self, ctx):
+        """(the viewer the extra subscribers run, why it is not ctx.viewer or None)."""
+        if ctx.viewer == 'moq2ts':
+            if self.codec != 'ts':
+                return 'sub_media', 'moq2ts-receiver reads TS tracks only'
+            draft = ctx.variant.get('draft', DRAFT)
+            if draft not in MOQ2TS_DRAFTS:
+                return 'sub_media', f'the moq2ts viewer runs draft {" and ".join(map(str, MOQ2TS_DRAFTS))}'
+        return ctx.viewer, None
+
+    def viewers(self, ctx):
+        """Extra subscribers run in the relay's namespace and dial it on loopback, so their traffic never
+        crosses the impaired hop; on the deployment's viewers node's cpus when it has one."""
+        if ctx.subscribers <= 1:
+            return None
+        if ctx.relay == 'none':
+            return dict(n=0, why='the lane has no relay')
+        kind, why = self.viewer_kind(ctx)
+        ns = self.relay_ns(ctx)
+        return dict(n=ctx.subscribers - 1, viewer=kind, asked=ctx.viewer, why=why, ns=ns,
+                    cpus=ctx.viewer_node or ns, url=f'moqt://127.0.0.1:{MOQT_PORT}/moq-relay')
+
+    def viewer_procs(self, ctx):
+        v = self.viewers(ctx)
+        if not v or not v['n']:
+            return []
+        draft = ctx.variant.get('draft', DRAFT)
+        out = []
+        for i in range(2, v['n'] + 2):
+            name = f'viewer{i}'
+            if v['viewer'] == 'moq2ts':
+                cmd = (f'moq2ts-receiver --url {v["url"]} --namespace {self.namespace} --draft {draft} --insecure '
+                       f'--out - --stats-json /out/{name}.json >/dev/null')
+                image, env = 'moq2ts', {}
+            else:
+                sub = f'{SUB_MEDIA} {v["url"]} -k --draft {draft} -N {self.namespace} -t 0'
+                # A LOC track cannot go to --ts-out; --analyze is the one mode that writes no media.
+                cmd = (f'{sub} --ts-out /dev/null' if self.codec == 'ts'
+                       else f'{sub} --analyze -i 5 --report /out/{name}-analyze-{STAMP}.jsonl')
+                image, env = 'aiomoqt', dict(AIOPQUIC_GSO='0')
+            out.append(Proc(name, v['ns'], image, again(cmd, name), 'subscriber', env=env,
+                            cpus_node=ctx.viewer_node))
+        return out
 
 
 class Moq2ts(Moqt):

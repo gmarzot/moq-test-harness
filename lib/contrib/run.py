@@ -31,7 +31,7 @@ import threading
 import time
 
 import config
-from contrib import cpu, emu as emulator, lanes, profiles, report, sources
+from contrib import cpu, emu as emulator, lanes, profiles, report, sources, spec
 from contrib.lanes import Proc
 
 STAGES = ('relay', 'receiver', 'sender', 'source', 'subscriber')
@@ -119,6 +119,12 @@ def ensure_source(prov, tier, length_s):
     return folder, name
 
 
+def viewer_node(prov):
+    """The deployment node that hosts extra viewers, or '' to run them on their namespace's cpus."""
+    dep = getattr(prov, 'dep', None)
+    return spec.VIEWER_NODE if spec.VIEWER_NODE in getattr(dep, 'nodes', {}) else ''
+
+
 def probe_features(prov, lane, cache):
     out = {}
     for feature, (image, cmd, text) in lane.needs.items():
@@ -143,7 +149,8 @@ class Cell:
         self.ctx = lanes.Ctx(paths=prov.paths, placement=test.placement, tier=self.tier, rtt_ms=profile.rtt_ms,
                              variant=variant, playout_ms=list(test.playout_ms),
                              slot_max_ms=slot[1] if slot else 0.0, ingest=test.ingest, features=features or {},
-                             relay=test.relay)
+                             relay=test.relay, subscribers=test.subscribers, viewer=test.viewer,
+                             viewer_node=viewer_node(prov))
         self.wall = lane.wall_clock(self.ctx) or prov.paths.wall_clock
         self.names = []
         self.roles = {}
@@ -327,6 +334,11 @@ class Cell:
                 self.roles[n] = (p.name, 'cross' if p.name.startswith('cross') else 'probes')
             time.sleep(1.0)
             lane_procs = self.lane.procs(self.ctx)
+            viewer_procs = self.lane.viewer_procs(self.ctx)
+            viewer_names = {p.name for p in viewer_procs}
+            viewers = self.lane.viewers(self.ctx)
+            if viewers is not None:
+                meta['viewers'] = viewers
             meta['capture'] = dict(mode=self.test.capture, qlog=self.capture_env(lane_procs, run_dir),
                                    ts=['in', *self.ts_captures()] if self.test.capture_ts else [])
             source = [Proc('source', 'src', 'tools',
@@ -334,7 +346,7 @@ class Cell:
             if live:
                 args = ' '.join(shlex.quote(a) for a in self.tier.ffmpeg_args(self.length))
                 source.insert(0, Proc('encoder', 'src', 'ffmpeg', f'ffmpeg {args} -y /out/source.fifo', 'source'))
-            ordered = sorted(lane_procs + source, key=lambda p: STAGES.index(p.stage))
+            ordered = sorted(lane_procs + source + viewer_procs, key=lambda p: STAGES.index(p.stage))
             meta['commands'] = {p.name: dict(ns=p.ns, image=prov.image(p.image), cmd=p.cmd, env=p.env)
                                 for p in helpers + ordered}
             t_source = None
@@ -356,7 +368,7 @@ class Cell:
                 n = prov.start(p, run_dir, bin_dir, self.cid(p), sources_dir=folder)
                 procs.append((p, n))
                 self.names.append((n, p.name))
-                self.roles[n] = (p.name, cpu.STAGE_ROLE[p.stage])
+                self.roles[n] = (p.name, 'viewers' if p.name in viewer_names else cpu.STAGE_ROLE[p.stage])
                 if p.stage == 'source':
                     if self.file_source:
                         t_source = anchor['local']

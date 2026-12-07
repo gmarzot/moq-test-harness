@@ -182,7 +182,7 @@ class DockerContrib:
         args = run_argv(proc, self.image(proc.image), name, f'{LABEL}={self.dep.name}',
                         f'container:{self.holder(proc.ns)}', run_dir, bin_dir,
                         None if proc.image == 'moqx' or proc.root else self.user or self.ids(),
-                        self.dep.cpus(proc.ns), sources_dir)
+                        self.dep.cpus(proc.cpus_node or proc.ns), sources_dir)
         self.sh(' '.join(shlex.quote(a) for a in args))
         return name
 
