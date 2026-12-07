@@ -483,7 +483,8 @@ the run and are not compressed.
                                                            [--keep-ts | --delete-ts]
 ```
 
-Budgets are the run's own D (its variant's `D`, else the test's budgets) plus each `--budget-ms`.
+Budgets are the run's own D (its variant's `D`, else the test's budgets), D plus the profile's one-way
+delay (the scoring's absolute deadline, owd + D, which SRT's latency = D needs), and each `--budget-ms`.
 `--delete-ts` removes `ts-*.ts` from each run graded without error (the `.times` files stay; a later
 regrade then reuses the run's `regrade.json`). Needs PyAV (`pip install av`).
 

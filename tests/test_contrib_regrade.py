@@ -218,14 +218,15 @@ class Regrade(unittest.TestCase):
             for name, times in (('in', offer), ('out', [t + 30 * MS for t in offer])):
                 (cell / f'ts-{name}.ts').write_bytes(b''.join(pkts))
                 (cell / f'ts-{name}.times').write_bytes(b''.join(REC.pack(t, 188) for t in times))
-            meta = dict(label=cell.name, lane='srt', variant={'D': 200}, profile_id='lan', repeat=0, join_s=0, seconds=60)
+            meta = dict(label=cell.name, lane='srt', variant={'D': 200}, profile_id='lan', repeat=0, join_s=0, seconds=60,
+                        rtt_ms=20.0)
             (cell / 'meta.json').write_text(json.dumps(meta))
             summary = dict(wire=dict(source_bytes=1000, fwd_bytes=1100, rev_bytes=50),
                            outputs={'out': {'late_or_lost_pct': {'200': 0.0}}})
             (cell / 'summary.json').write_text(json.dumps(summary))
             self.assertEqual(regrade.main([str(root)], budgets=[10], delete_ts=True), 0)
             rec = json.loads((cell / 'regrade.json').read_text())
-            self.assertEqual(rec['budgets_ms'], [10, 200])
+            self.assertEqual(rec['budgets_ms'], [10, 200, 210])
             self.assertEqual(rec['primary'], 'out')
             self.assertEqual(rec['wire']['ratio'], 1.15)
             self.assertEqual(rec['late_or_lost_pct'], {'200': 0.0})

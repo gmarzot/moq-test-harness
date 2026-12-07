@@ -361,9 +361,11 @@ def grade(src, out, w0, w1, budgets, clocks, start=None):
 
 
 def cell_budgets(meta, extra):
+    """The cell's D, D plus the one-way delay (the scoring's absolute deadline, owd + D), and any extra."""
     d = (meta.get('variant') or {}).get('D')
     base = [int(d)] if d is not None else list(meta.get('budgets_ms') or [])
-    return sorted(set(base) | {int(b) for b in extra or []})
+    owd = int(round((meta.get('rtt_ms') or 0) / 2))
+    return sorted(set(base) | {b + owd for b in base if owd} | {int(b) for b in extra or []})
 
 
 def wire_of(summary):
