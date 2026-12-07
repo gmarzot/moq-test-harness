@@ -29,7 +29,8 @@ Results land in `results/contrib/<deployment>-<stamp>/<NNN>-<lane>-<profile>-<va
 with `suite.json` and `host.json` beside them. `results/` is ignored by git. Each run prints one
 line: delay, PCR loss and breaks at its first output (for a MoQT lane, the first playout buffer), late
 or lost at each D from raw arrivals when the lane has them, the anchor's offset over the one-way delay,
-the absolute score (for SRT, from the captures) and lossless pictures, each with its counts. A short run
+the absolute score (for SRT, from the captures) and lossless pictures, each with its counts, then the
+publisher, relay and subscriber CPU in cores. A short run
 is flagged `SHORT` and warned about.
 
 ## Topology
@@ -384,9 +385,21 @@ The input tap sits on the source group in `src`; output taps sit on the output g
 | receiver | playout buffer depth against target, late packets, reconnections, socket drops (`ss -uamn`) |
 | analyser | `tsp -I ip <out> -P continuity -P pcrverify -O drop` on the main output |
 | clock | 1 ms timer probe in `src` and `dst`: pauses, and wall-clock steps |
+| CPU | each container's CPU time over the window, from its cgroup v2 `cpu.stat`, and cores used (CPU seconds / window seconds), per container and per role |
 
 - **Window.** The measurement window opens `join_s` after the first source datagram, for `seconds`
   (for a file source, to the end of the file).
+- **CPU.** One host-side shell reads every container's `cpu.stat` as the window opens and again as it
+  closes (or the source ends): the systemd driver's `system.slice/docker-<id>.scope`, else the
+  cgroupfs driver's `docker/<id>`, else `docker exec <container> cat /sys/fs/cgroup/cpu.stat`. Roles:
+  `publisher` (sender stage, ingest included), `relay`, `subscriber` (receiver stages, the PCR playout
+  included: its own container for `sub_media`, inside `moq2ts-rcv` for `moq2ts-receiver`),
+  `source`, `probes` (taps, analyser, samplers, captures) and `cross`. `meta.json` has
+  `cpu: {available, window_s, methods, procs: {name: {role, usage_s, user_s, system_s, cores}},
+  roles: {role: {usage_s, cores, n}}}`; a container started inside the window counts from zero and is
+  marked `late`, one gone by the end is marked `missing`. `summary.json` has
+  `cpu: {window_s, cores: {role: cores}}`. VM deployments record
+  `cpu: {available: false, reason}`.
 - **Two scores.** The anchor-relative score measures each unit against the least-delayed unit 3 to 5 s
   into the run, as a playout locked at the live edge would; a sender that carries a standing backlog
   moves that edge, and the score hides the backlog. The absolute score measures against the one-way

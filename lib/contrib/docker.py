@@ -10,7 +10,7 @@ import shlex
 import time
 
 from fabric.docker import Host, FabricError
-from contrib import emu, topology
+from contrib import cpu, emu, topology
 
 ROOT = Path(__file__).resolve().parents[2]
 BIN = ROOT / 'remote' / 'contrib'
@@ -70,6 +70,7 @@ class DockerContrib:
         self.local_dir = ROOT / '.testbed' / 'contrib' / dep.name
         self._work = str(self.local_dir) if self.host.local else None
         self.user = None
+        self.cpu_ids = {}
 
     @property
     def work(self):
@@ -196,6 +197,15 @@ class DockerContrib:
             if 'true' not in running:
                 break
             time.sleep(0.5)
+
+    def cpu_stat(self, names):
+        """One host-side read of each container's cpu.stat, as cpu.sample_cmd prints it; container ids
+        are looked up once per container."""
+        new = [n for n in names if n not in self.cpu_ids]
+        if new:
+            self.cpu_ids.update(cpu.parse_ids(self.sh(cpu.ids_cmd(new), check=False).stdout))
+        ids = {n: self.cpu_ids[n] for n in names if n in self.cpu_ids}
+        return self.sh(cpu.sample_cmd(ids), check=False).stdout
 
     def logs(self, name):
         r = self.sh(f'docker logs -t {name} 2>&1', check=False, timeout=120)

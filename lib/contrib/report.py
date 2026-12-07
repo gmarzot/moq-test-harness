@@ -22,7 +22,7 @@ import re
 import statistics
 import sys
 
-from contrib import capture
+from contrib import capture, cpu
 from fabric.report import pct, r3
 
 SKMEM_DROPS = re.compile(r'skmem:\([^)]*\bd(\d+)\)')
@@ -702,6 +702,9 @@ def analyze(run_dir):
     out = dict(label=meta['label'], lane=meta['lane'], variant=meta['variant'], profile=meta['profile_id'],
                repeat=meta['repeat'], placement=meta['placement'], source=meta['source']['tier'],
                seconds=meta['seconds'], budgets_ms=budgets, exit=meta.get('exit'))
+    c = cpu.compact(meta.get('cpu'))
+    if c:
+        out['cpu'] = c
     if w0 is None:
         out['error'] = 'the source tap saw nothing'
         out['verdict'] = 'FAIL'
@@ -821,7 +824,7 @@ def line(s):
         if sp.get('pcr_units'):
             text += f", pcap owd+D {scored(sp['pcr_units'])}"
         text += lossless(sc.get('pictures') or main.get('pictures'))
-        return f'{text}{wire_txt}  {s["verdict"]}{flags}'
+        return f'{text}{wire_txt}{cpu.text(s.get("cpu"))}  {s["verdict"]}{flags}'
     f = s.get('frames') or {}
     missing_n = f" ({f.get('missing', 0) + f.get('broken', 0)}/{f.get('frames')})" if f.get('frames') else ''
     abs_txt = f", owd+D {scored(f['late_or_lost_abs'])}" if f.get('late_or_lost_abs') else ''
@@ -829,7 +832,7 @@ def line(s):
             f"{(f.get('key_delay_ms') or {}).get('p50')}/{(f.get('key_delay_ms') or {}).get('p99')} ms, other "
             f"{(f.get('other_delay_ms') or {}).get('p50')}/{(f.get('other_delay_ms') or {}).get('p99')} ms, "
             f"late|lost@D {scored(f.get('late_or_lost_pct'), f.get('late_or_lost_n'), f.get('frames'))}{abs_txt}"
-            f"{wire_txt}  {s['verdict']}{flags}")
+            f"{wire_txt}{cpu.text(s.get('cpu'))}  {s['verdict']}{flags}")
 
 
 def main(paths):

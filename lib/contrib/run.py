@@ -31,7 +31,7 @@ import threading
 import time
 
 import config
-from contrib import emu as emulator, lanes, profiles, report, sources
+from contrib import cpu, emu as emulator, lanes, profiles, report, sources
 from contrib.lanes import Proc
 
 STAGES = ('relay', 'receiver', 'sender', 'source', 'subscriber')
@@ -146,6 +146,7 @@ class Cell:
                              relay=test.relay)
         self.wall = lane.wall_clock(self.ctx) or prov.paths.wall_clock
         self.names = []
+        self.roles = {}
         self.samples = []
         self.cross = {}
 
@@ -212,6 +213,7 @@ class Cell:
             t0 = time.time()
             n = self.prov.start(proc, run_dir, bin_dir, self.cid(proc))
             self.names.append((n, name))
+            self.roles[n] = (name, 'cross')
             self.cross[args['name']] = n
             return dict(action='cross_on', **args, command=cmd, t0=t0, t1=time.time())
 
@@ -315,11 +317,14 @@ class Cell:
         procs = []
         timeline = None
         anchored = False
+        cpu_samples = []    # at the window's start and end
         try:
             sampler.start()
             helpers = self.helpers()
             for p in helpers:
-                self.names.append((prov.start(p, run_dir, bin_dir, self.cid(p), sources_dir=folder), p.name))
+                n = prov.start(p, run_dir, bin_dir, self.cid(p), sources_dir=folder)
+                self.names.append((n, p.name))
+                self.roles[n] = (p.name, 'cross' if p.name.startswith('cross') else 'probes')
             time.sleep(1.0)
             lane_procs = self.lane.procs(self.ctx)
             meta['capture'] = dict(mode=self.test.capture, qlog=self.capture_env(lane_procs, run_dir),
@@ -351,6 +356,7 @@ class Cell:
                 n = prov.start(p, run_dir, bin_dir, self.cid(p), sources_dir=folder)
                 procs.append((p, n))
                 self.names.append((n, p.name))
+                self.roles[n] = (p.name, cpu.STAGE_ROLE[p.stage])
                 if p.stage == 'source':
                     if self.file_source:
                         t_source = anchor['local']
@@ -367,12 +373,19 @@ class Cell:
                                               self.cross_handlers(run_dir, bin_dir)),
                                         daemon=True)
             timeline.start()
-            end = t_source + self.scen['join_s'] + self.seconds + 2
+            w0 = t_source + self.scen['join_s']
+            w1 = w0 + self.seconds
             src_name = dict((p.name, n) for p, n in procs)['source']
-            while time.monotonic() < end:
+            while time.monotonic() < w1 + 2:
+                now = time.monotonic()
+                if len(cpu_samples) < 2 and now >= (w0, w1)[len(cpu_samples)]:
+                    cpu_samples.append(self.cpu_sample())
                 if not prov.state(src_name).get('Running', True):
                     break
-                time.sleep(1.0)
+                due = (w0, w1, now + 1.0)[len(cpu_samples)]
+                time.sleep(min(1.0, max(0.05, due - now)))
+            if len(cpu_samples) == 1:
+                cpu_samples.append(self.cpu_sample())
             time.sleep(self.scen['drain_s'])
         finally:
             stop.set()
@@ -381,6 +394,7 @@ class Cell:
             if anchored:
                 emu.finish_anchored(str(self.out / 'faults.jsonl'), wait_s=1.0)
             meta['ended'] = time.time()
+            meta['cpu'] = self.cpu_record(*(cpu_samples + [None, None])[:2])
             lane_names = [n for _, n in reversed(procs)]
             prov.stop(lane_names)
             prov.stop([n for n, _ in self.names if n not in lane_names], signal='TERM')
@@ -408,6 +422,30 @@ class Cell:
         summary = report.analyze(self.out)
         (self.out / 'summary.json').write_text(json.dumps(summary, indent=1) + '\n')
         return summary
+
+    def cpu_sample(self):
+        """Every container's cpu.stat now (cpu.parse_sample), {'error': ...} if the read failed, or None
+        when the provider cannot read them."""
+        read = getattr(self.prov, 'cpu_stat', None)
+        if read is None:
+            return None
+        try:
+            return cpu.parse_sample(read([n for n, _ in self.names]))
+        except Exception as exc:    # CPU accounting never fails a run
+            return {'error': f'{type(exc).__name__}: {exc}'}
+
+    def cpu_record(self, start, end):
+        """meta.json's cpu record from the window's two samples."""
+        if not hasattr(self.prov, 'cpu_stat'):
+            return cpu.unavailable(f'not available on the {getattr(self.prov, "kind", "?")} provider')
+        for s in (start, end):
+            if s is None:
+                return cpu.unavailable('the measurement window did not open')
+            if 'error' in s:
+                return cpu.unavailable(s['error'])
+            if s.get('t_ns') is None:
+                return cpu.unavailable('the host clock read failed')
+        return cpu.window(start, end, self.roles)
 
     def source_meta(self, name):
         t = self.tier
