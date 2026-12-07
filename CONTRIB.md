@@ -484,7 +484,9 @@ the run and are not compressed.
 ```
 
 Budgets are the run's own D (its variant's `D`, else the test's budgets), D plus the profile's one-way
-delay (the scoring's absolute deadline, owd + D, which SRT's latency = D needs), and each `--budget-ms`.
+delay (the scoring's absolute deadline, owd + D), and each `--budget-ms`. An output held for D, such as
+SRT's at latency = D, is released at or just after owd + D and can grade 0 at both: give it larger
+`--budget-ms` values, or compare minimum budgets.
 `--delete-ts` removes `ts-*.ts` from each run graded without error (the `.times` files stay; a later
 regrade then reuses the run's `regrade.json`). Needs PyAV (`pip install av`).
 
