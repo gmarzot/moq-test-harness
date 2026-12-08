@@ -563,7 +563,10 @@ def read_tfvars(name, root=ROOT, provider='oci'):
     for path in sorted((Path(root) / provider / 'envs').glob('*.local.tfvars')):
         head, *lines = path.read_text().splitlines() or ['']
         if head == tfvars_header(name):
-            out[path] = {key: json.loads(value) for key, _, value in (line.partition(' = ') for line in lines)}
+            try:
+                out[path] = {key: json.loads(value) for key, _, value in (line.partition(' = ') for line in lines if line.strip())}
+            except ValueError as exc:
+                raise ConfigError(f'{path}: not as moqbench wrote it: {exc}') from exc
     return out
 
 

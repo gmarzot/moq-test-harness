@@ -422,7 +422,8 @@ region's newest Ubuntu 24.04 image. It then goes round again to open each region
 the other regions' hosts, for MoQT (UDP 4433), peering (UDP 33434) and ping only. A
 run that fails part way leaves hosts up: `down` removes them too. `down` goes by what `up` created, not by the regions
 the file names now, so it must run in the same checkout. It succeeds only when every region has answered that nothing
-is left. After a change of regions, `up` asks for a `down` first.
+is left. After a change of regions, `up` asks for a `down` first. Keep the settings files `up` writes
+(`oci/envs/<deployment>*.local.tfvars`): both commands fail, and say what to do, while one is missing for hosts created here.
 
 Relays peer over their public addresses, since the regions share no private network
 and their private ranges overlap. A relay node that also has the `subscriber` role

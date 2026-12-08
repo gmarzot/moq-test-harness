@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import tomllib
@@ -101,7 +102,7 @@ class UpAndDown(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.cloud, self.calls, self.peers, self.fail = Path(tmp.name) / 'cloud', [], [], None
+        self.cloud, self.calls, self.peers, self.broken = Path(tmp.name) / 'cloud', [], [], None
         (self.cloud / 'bin').mkdir(parents=True)
         (self.cloud / 'bin/oci').write_text(OCI)
         (self.cloud / 'bin/oci').chmod(0o755)
@@ -117,13 +118,13 @@ class UpAndDown(unittest.TestCase):
 
     @staticmethod
     def worktree(root):
-        (root / '.testbed').mkdir(parents=True)
+        (root / '.testbed/deployments').mkdir(parents=True)
         (root / 'oci/envs').mkdir(parents=True)
         return root
 
     def write_tfvars(self, dep):
         self.peers.append((dep.region, dep.tfvars().get('fabric_peers')))
-        self.real_write(dep, self.root)
+        return self.real_write(dep, self.root)
 
     def call(self, cmd, env=None, dry=False, stdout=None):
         name, verb = cmd[1], cmd[2]
@@ -132,15 +133,21 @@ class UpAndDown(unittest.TestCase):
             return 0
         settings = (self.root / 'oci/envs' / f'{name}.local.tfvars').read_text()
         region = json.loads(settings.partition('\nregion = ')[2].partition('\n')[0])
-        hosted = self.cloud / region / name
+        hosted, record = self.cloud / region / name, self.root / '.testbed/deployments' / name
+        state = self.root / 'oci/terraform.tfstate.d' / name / 'terraform.tfstate'
         if verb == 'up':
             hosted.parent.mkdir(exist_ok=True)
             hosted.touch()
+            state.parent.mkdir(parents=True, exist_ok=True)
+            state.write_text('{"resources": [{}]}')
+            if name != self.broken:
+                record.write_text(f'oci {name}\n')
             known = region if region in REGIONS else REGIONS[2]
             (self.root / '.testbed/inventory.json').write_text(json.dumps(hosts(known, probes=region == REGIONS[0])))
-        elif name != self.fail:
-            hosted.unlink(missing_ok=True)
-        return int(name == self.fail)
+        elif name != self.broken:
+            for path in (hosted, record, state):
+                path.unlink(missing_ok=True)
+        return int(name == self.broken)
 
     def running(self):
         return sorted(f'{p.parent.name}/{p.name}' for p in self.cloud.glob('*/fab*'))
@@ -161,22 +168,22 @@ class UpAndDown(unittest.TestCase):
         self.assertEqual((inv['deployment'], [h['region'] for h in inv['relays']], len(inv['probes'])), ('fab', REGIONS, 1))
 
     def test_a_failed_region_stops_and_is_still_removed(self):
-        self.fail = 'fab-us-chicago-1'
+        self.broken = 'fab-us-chicago-1'
         self.assertEqual(self.quiet(moqbench.do_up, self.dep, False), 1)
         self.assertIn('moqbench down fab', self.out.getvalue())
         self.assertEqual(len(self.running()), 2)
-        self.fail, self.calls = None, []
+        self.broken, self.calls = None, []
         self.assertEqual(self.quiet(moqbench.do_down, self.dep, False), 0)
         self.assertEqual(self.calls, [('fab-us-ashburn-1', 'destroy'), ('fab-us-chicago-1', 'destroy')])
         self.assertEqual(self.running(), [])
 
     def test_down_asks_every_region_what_is_left(self):
         self.quiet(moqbench.do_up, self.dep, False)
-        self.fail = 'fab-us-phoenix-1'
+        self.broken = 'fab-us-phoenix-1'
         self.assertEqual(self.quiet(moqbench.do_down, self.dep, False), 1)
         self.assertIn('us-phoenix-1: LEFT', self.out.getvalue())
         self.assertTrue((self.root / '.testbed/inventory.json').exists())
-        self.fail = None
+        self.broken = None
         self.assertEqual(self.quiet(moqbench.do_down, self.dep, False), 0)
         self.assertEqual(self.running(), [])
         self.assertFalse((self.root / '.testbed/inventory.json').exists())
@@ -225,6 +232,65 @@ class UpAndDown(unittest.TestCase):
         self.assertIn(f'fab-us-phoenix-1 is gone, delete {record}', self.out.getvalue())
         (self.root / record).unlink()
         self.assertEqual(self.quiet(moqbench.do_up, edited, False), 0)
+
+    def lose(self, name):
+        (self.root / 'oci/envs' / f'{name}.local.tfvars').unlink()
+
+    def test_a_lost_region_fails_up_and_down_until_its_record_is_gone(self):
+        edited = deployment(lambda d: d['nodes'][2].update(region='uk-london-1'))
+        for failed in (None, 'fab-us-phoenix-1'):  # phoenix created whole, or only in part
+            with self.subTest(failed=failed):
+                self.broken = failed
+                self.quiet(moqbench.do_up, self.dep, False)
+                self.broken = None
+                self.lose('fab-us-phoenix-1')
+                for verb in (moqbench.do_up, moqbench.do_down):
+                    self.assertEqual(self.quiet(verb, edited, False), 1)
+                    self.assertIn('fab-us-phoenix-1 was created here in us-phoenix-1', self.out.getvalue())
+                self.assertEqual(self.running(), ['us-phoenix-1/fab-us-phoenix-1'])
+                (self.cloud / 'us-phoenix-1/fab-us-phoenix-1').unlink()
+                record = self.out.getvalue().partition('then delete ')[2].split()[0]
+                self.assertEqual(record.startswith('oci/terraform.tfstate.d'), bool(failed))
+                shutil.rmtree(self.root / record) if failed else (self.root / record).unlink()
+                shutil.rmtree(self.root / 'oci/terraform.tfstate.d')
+                self.assertEqual(self.quiet(moqbench.do_up, edited, False), 0)
+                self.assertEqual(self.quiet(moqbench.do_down, edited, False), 0)
+
+    def test_a_lost_single_region_is_not_forgotten(self):
+        def one(d):
+            for n in d['nodes']:
+                n['region'] = 'us-ashburn-1'
+        self.quiet(moqbench.do_up, deployment(one), False)
+        self.lose('fab')
+        for verb in (moqbench.do_up, moqbench.do_down):
+            for dep in (self.dep, deployment(one)):
+                self.assertEqual(self.quiet(verb, dep, False), 1)
+                self.assertIn('fab was created here', self.out.getvalue())
+        self.assertEqual(self.running(), ['us-ashburn-1/fab'])
+
+    def test_down_writes_the_settings_of_a_region_still_named(self):
+        self.quiet(moqbench.do_up, self.dep, False)
+        self.lose('fab-us-phoenix-1')
+        self.assertEqual(self.quiet(moqbench.do_down, self.dep, False), 0)
+        self.assertEqual(self.running(), [])
+
+    def test_a_failed_destroy_never_suggests_deleting_its_settings(self):
+        self.quiet(moqbench.do_up, self.dep, False)
+        self.broken = 'fab-us-phoenix-1'
+        (self.cloud / 'expired').touch()
+        self.assertEqual(self.quiet(moqbench.do_down, self.dep, False), 1)
+        self.assertNotIn('delete oci/envs/fab-us-phoenix-1', self.out.getvalue())
+        self.assertIn('delete oci/envs/fab-us-chicago-1', self.out.getvalue())
+
+    def test_settings_edited_by_hand(self):
+        self.quiet(moqbench.do_up, self.dep, False)
+        path = self.root / 'oci/envs/fab-us-phoenix-1.local.tfvars'
+        path.write_text(path.read_text() + '\n\n')
+        self.assertEqual(self.quiet(moqbench.do_down, self.dep, False), 0)
+        self.quiet(moqbench.do_up, self.dep, False)
+        path.write_text(path.read_text() + 'x = y\n')
+        with self.assertRaisesRegex(config.ConfigError, 'fab-us-phoenix-1.local.tfvars: not as moqbench wrote it'):
+            self.quiet(moqbench.do_down, self.dep, False)
 
     def test_down_fails_where_nothing_was_created(self):
         self.quiet(moqbench.do_up, self.dep, False)

@@ -23,6 +23,7 @@ import datetime
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -103,7 +104,7 @@ def moved(deployment):
     if old:
         print(f'{deployment.name} may still have hosts in {", ".join(old)} from an earlier up: '
               f'run ./bin/moqbench down {deployment.name} first', file=sys.stderr)
-    return bool(old)
+    return bool(oci_lost(deployment) or old)
 
 
 def up_regions(deployment, dry):
@@ -165,6 +166,37 @@ def oci_records(deployment):
     return out
 
 
+def oci_created():
+    """{name: its record} for what moqbench created in this checkout and has not seen destroyed: bin/testbed.sh's record,
+    or a Terraform state with resources where creation failed before that was written."""
+    out = {}
+    for path in sorted((ROOT / 'oci/terraform.tfstate.d').glob('*/terraform.tfstate')):
+        if json.loads(path.read_text() or '{}').get('resources'):
+            out[path.parent.name] = path.parent
+    for path in (ROOT / '.testbed/deployments').glob('*'):
+        if path.read_text().split() == ['oci', path.name]:
+            out[path.name] = path
+        else:
+            out.pop(path.name, None)
+    return out
+
+
+def oci_lost(deployment):
+    """What was created for this deployment and has no settings file left to remove it by; says so. A region the
+    deployment's file still names is not lost: its settings can be written again."""
+    region, lost = re.compile(re.escape(deployment.name) + r'-([a-z]+(?:-[a-z]+)+-\d+)'), []
+    again = {p.name for p in deployment.parts().values()} - {deployment.name}
+    for name, record in oci_created().items():
+        where, settings = region.fullmatch(name), ROOT / 'oci/envs' / f'{name}.local.tfvars'
+        if not (where or name == deployment.name) or name in again or settings.exists():
+            continue
+        lost.append(name)
+        print(f'{name} was created here{f" in {where[1]}" if where else ""} and its settings file is gone, so it cannot be '
+              f'removed from here; its hosts may still be running.\n  Put {settings.relative_to(ROOT)} back, or remove its '
+              f'hosts in the console and then delete {record.relative_to(ROOT)}', file=sys.stderr)
+    return lost
+
+
 def oci_instances(deployment):
     """[name, state] of the instances an OCI deployment still has in its region; None when the query failed."""
     account = deployment.account
@@ -189,19 +221,27 @@ def down_oci(deployment, dry):
     """Destroy the deployment in every region it was created in, then ask those regions and the ones its file names
     what is left. Success means that each of them answered and has nothing."""
     made, parts = oci_records(deployment), {p.name: p for p in deployment.parts().values()}
-    # bin/testbed.sh's own record, for one not created through moqbench.
-    made.update({n: p for n, p in parts.items() if n not in made and (ROOT / '.testbed/deployments' / n).exists()})
+    lost, created = oci_lost(deployment), oci_created()
+    for name, part in parts.items():
+        if name in made or name in lost:
+            continue
+        if name in created:
+            made[name] = part
+            if not dry:
+                part.record = config.write_tfvars(part)
+        elif (ROOT / '.testbed/deployments' / name).exists():
+            made[name] = part  # created with bin/testbed.sh from an environment of its own
     if dry:
         return max(call(['./bin/testbed.sh', name, 'destroy', '-y'], dry=True) for name in {**made, **parts})
     failed = {name for name in made if call(['./bin/testbed.sh', name, 'destroy', '-y'])}
-    status = 1 if failed or not made else 0
-    if not made:
+    status = 1 if failed or lost or not made else 0
+    if not made and not lost:
         print(f'{deployment.name}: nothing here was created from it; run down where up ran', file=sys.stderr)
     for name, part in {**parts, **made}.items():
         left = oci_instances(part)
         if left is None:
             print(f'{part.region}: could not check for leftovers; hosts may still be running', file=sys.stderr)
-            if part.record:
+            if part.record and name not in failed:
                 print(f'  if you have seen in the console that {name} is gone, delete {part.record.relative_to(ROOT)}', file=sys.stderr)
             status = 1
         elif left:
