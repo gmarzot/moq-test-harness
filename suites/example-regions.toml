@@ -1,0 +1,14 @@
+description = "Example: a fabric across regions. Steady delivery to a subscriber beside each relay, then path changes between the direct link and the transit relay. Run with moqbench fabric run oci-regions example-regions."
+requires    = { relay = 3, subscriber = 1, probe = 1 }
+
+[[test]]
+type     = "fabric"
+scenario = "steady"
+topology = "full"
+seconds  = 60
+
+[[test]]
+type     = "fabric"
+scenario = "metric-flip"
+topology = "full"
+seconds  = 105

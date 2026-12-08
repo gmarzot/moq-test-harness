@@ -48,8 +48,13 @@ def ts_with_pcr(pcr):
 
 
 def srt_packet(seq, pcr, retransmitted=False):
-    hdr = struct.pack('>IIII', seq, (1 << 31) | (int(retransmitted) << 26), 0, 7)
+    hdr = struct.pack('>IIII', seq, (1 << 31) | (int(retransmitted) << 26) | (seq + 1), 0, 7)
     return hdr + ts_with_pcr(pcr)
+
+
+def srt_filter_packet(seq):
+    """A packet-filter (FEC) control packet: data header, message number 0, R clear."""
+    return struct.pack('>IIII', seq, 1 << 31, 0, 7) + b'\x5a' * 40
 
 
 def pcr(i):
@@ -147,6 +152,38 @@ def quic_sender(run, lost=(), resend_after_ms=150, stream=4):
         pn += 1
     ev.sort(key=lambda e: e[0])
     qlog(run.dir / 'qlog-aiomoqt-pub' / 'c1.client.qlog.gz', ev)
+
+
+def quic_sender_04(run, lost=(), resend_after_ms=150, stream=4):
+    """quic_sender's run in picoquic's qlog 0.4 shape: ISO epoch reference, float ms times, named events."""
+    import datetime
+    ref = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc) + datetime.timedelta(microseconds=T0 // 1000)
+    ms = lambda t_ns: (t_ns - T0) / MS  # noqa: E731
+    ev = [dict(time=0.0, name='quic:tuple_assigned', data=dict(tuple_id='a', tuple_remote=dict(address_v4=dict(ip=DST, port=1))))]
+    pn = 0
+    for i in range(N):
+        t = t_in(i) + MS
+        ev.append(dict(time=ms(t), name='quic:packet_sent', data=dict(
+            header=dict(packet_type='1RTT', packet_number=pn), raw=dict(length=UNIT_BYTES),
+            frames=[dict(frame_type='stream', stream_id=stream, offset=i * UNIT_BYTES, raw=dict(length=UNIT_BYTES))])))
+        if i in lost:
+            ev.append(dict(time=ms(t) + 40.0, name='quic:packet_lost', data=dict(header=dict(packet_number=pn))))
+            ev.append(dict(time=ms(t + resend_after_ms * MS), name='quic:packet_sent', data=dict(
+                header=dict(packet_type='1RTT', packet_number=10_000 + pn), raw=dict(length=UNIT_BYTES),
+                frames=[dict(frame_type='stream', stream_id=stream, offset=i * UNIT_BYTES, raw=dict(length=UNIT_BYTES))])))
+        if i % 10 == 0:
+            ev.append(dict(time=ms(t), name='quic:recovery_metrics_updated', data=dict(
+                congestion_window=100_000, bytes_in_flight=5_000, pacing_rate=10_000_000, smoothed_rtt=20.0)))
+        pn += 1
+    ev.sort(key=lambda e: e['time'])
+    text = json.dumps(dict(file_schema='urn:ietf:params:qlog:file:contained', traces=[dict(
+        common_fields=dict(time_format='relative_to_epoch', reference_time=dict(
+            clock_type='system', epoch=ref.strftime('%Y-%m-%dT%H:%M:%S.%fZ'))),
+        vantage_point=dict(name='x', type='client'), events=ev)]))
+    path = run.dir / 'qlog-aiomoqt-pub' / 'c1.client.qlog.gz'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(path, 'wt') as f:
+        f.write(text)
 
 
 def explained(run):
@@ -263,8 +300,9 @@ class Causes(Base):
         self.assertEqual(e['clock']['anchor'], 'srt-pcr')
         self.assertLess(abs(e['clock']['offset_ns'] - OFF - 100_000), 1000)
 
-    def srt_with_loss(self, owd_ms=10, queue_from=None):
-        """SRT where seq 300's first copy is dropped and its retransmission lands 60 ms later."""
+    def srt_with_loss(self, owd_ms=10, queue_from=None, fec=False):
+        """SRT where seq 300's first copy is dropped and its retransmission lands 60 ms later; with fec, a
+        packet-filter packet that reuses seq 300 gets through."""
         r = Run(self.root, '001-srt')
         r.late(300, 303, delay_ms=150)
         r.write()
@@ -279,6 +317,10 @@ class Causes(Base):
         rt = eth_udp(SRC, DST, 5000, 6000, srt_packet(300, pcr(300), retransmitted=True), ulen=UNIT_BYTES)
         src.append((t_in(300) + 100_000 + 50 * MS + OFF, rt, UNIT_BYTES + 34))
         dst.append((t_in(300) + 100_000 + 60 * MS + OFF, rt, UNIT_BYTES + 34))
+        if fec:
+            f = eth_udp(SRC, DST, 5000, 6000, srt_filter_packet(300), ulen=UNIT_BYTES)
+            src.append((t_in(300) + 200_000 + OFF, f, UNIT_BYTES + 34))
+            dst.append((t_in(300) + 200_000 + owd_ms * MS + OFF, f, UNIT_BYTES + 34))
         write_pcap(r.dir / 'src0.pcap.gz', src)
         write_pcap(r.dir / 'dst0.pcap.gz', dst)
         explained(r)
@@ -291,6 +333,11 @@ class Causes(Base):
         self.assertEqual((ev['wan_losses'], ev['repaired'], ev['losses_from']), (1, 1, 'pcap srt'))
         self.assertAlmostEqual(ev['repair_ms_p50'], 50.0, places=1)
         self.assertLess(ev['queue_ms_max'], 1)
+
+    def test_a_surviving_fec_packet_does_not_hide_the_loss_it_shares_a_sequence_with(self):
+        r = self.srt_with_loss(fec=True)
+        ev = self.one(r, 100, 'repair')['evidence']
+        self.assertEqual((ev['wan_losses'], ev['repaired'], ev['losses_from']), (1, 1, 'pcap srt'))
 
     def test_queueing_from_pcap_one_way_delay_takes_priority_over_repair(self):
         r = self.srt_with_loss(queue_from=295)
@@ -311,7 +358,23 @@ class Causes(Base):
         self.assertEqual(ev['losses_from'], 'qlog')
         self.assertEqual(ev['repair_ms_p50'], 150.0)
         self.assertEqual(ev['qlog']['cwnd_min'], 100_000)
+        self.assertEqual(ev['qlog']['pacing_mbit_min'], 10.0)   # picoquic logs pacing_rate in bits/s
         self.assertEqual(ev['egress_from'], 'qlog bytes sent')
+        self.assertIn('qlog (WAN sender)', e['inputs']['present'])
+
+    def test_qlog_04_format_reads_like_the_old_one(self):
+        r = Run(self.root, '001-moqt', lane='moqt-aiomoqt-msfts')
+        r.late(300, 306, delay_ms=200)
+        r.write()
+        r.arrival_log()
+        quic_sender_04(r, lost={300})
+        e = explained(r)
+        ev = self.one(r, 100, 'head-of-line')['evidence']
+        self.assertEqual(ev['losses_from'], 'qlog')
+        self.assertEqual(ev['repair_ms_p50'], 150.0)
+        self.assertEqual(ev['qlog']['cwnd_min'], 100_000)
+        self.assertEqual(ev['qlog']['pacing_mbit_min'], 10.0)
+        self.assertEqual(ev['qlog']['srtt_ms_max'], 20.0)
         self.assertIn('qlog (WAN sender)', e['inputs']['present'])
 
     def test_repair_when_the_late_units_lost_their_own_data(self):
@@ -414,11 +477,48 @@ class Folder(Base):
         md = (self.root / 'explain.md').read_text()
         self.assertIn('## BX', md)
         self.assertIn('## BY', md)
-        self.assertIn('| moqt-aiomoqt-msfts cc=bbr | 1 | 1.4 (hol 100) | 0.0 |', md)
-        self.assertIn('| srt D=100 | 1 | 0.6 (unexpl 100) |', md)
-        self.assertIn('- D=100: SRT 0.6% vs moqt-aiomoqt-msfts cc=bbr 1.4% (+4 late units, +0.8 pts)', md)
+        self.assertIn('| moqt-aiomoqt-msfts cc=bbr | 1 | 1.4 (7/500) (hol 100) | 0.0 (0/500) |', md)
+        self.assertIn('| srt D=100 | 1 | 0.6 (3/500) (unexpl 100) |', md)
+        self.assertIn('- D=100: SRT 0.6% (3/500) vs moqt-aiomoqt-msfts cc=bbr 1.4% (7/500) (+4 late units, +0.8 pts)', md)
         self.assertIn('head-of-line +7', md)
         self.assertIn('No SRT run at latency D for D=300', md)
+
+
+
+class SrtCaptureScore(Base):
+    def test_srt_scored_from_the_captures_by_pcr_unit_and_packet(self):
+        """owd 10 ms: seq 300 repaired in 60 ms, seq 350 repaired in 200 ms behind a surviving FEC packet that
+        reuses its sequence, seq 400 never arrives, seq 450 never arrives but FEC rebuilds it; only every 7th
+        payload starts with a PCR."""
+        r = Run(self.root, '001-srt', budgets=(100, 300))
+        r.late(400, 400)
+        r.write()
+        src, dst = [], []
+
+        def add(acc, t, payload):
+            acc.append((t + OFF, eth_udp(SRC, DST, 5000, 6000, payload, ulen=UNIT_BYTES), UNIT_BYTES + 34))
+        for i in range(N):
+            t = t_in(i) + 100_000
+            pkt = srt_packet(i, pcr(i)) if i % 7 == 0 else srt_packet(i, pcr(i))[:16] + b'\x47\x01\x00\x10' + b'\xff' * 40
+            add(src, t, pkt)
+            if i not in (300, 350, 400, 450):
+                add(dst, t + 10 * MS, pkt)
+        for seq, after in ((300, 60), (350, 200)):
+            rt = srt_packet(seq, pcr(seq), retransmitted=True)
+            add(src, t_in(seq) + 100_000 + (after - 10) * MS, rt)
+            add(dst, t_in(seq) + 100_000 + after * MS, rt)
+        add(src, t_in(350) + 200_000, srt_filter_packet(350))
+        add(dst, t_in(350) + 200_000 + 10 * MS, srt_filter_packet(350))
+        write_pcap(r.dir / 'src0.pcap.gz', src)
+        write_pcap(r.dir / 'dst0.pcap.gz', dst)
+        sp = report.analyze(r.dir)['srt_pcap']
+        self.assertEqual(sp['owd_ms'], 10.0)
+        self.assertEqual(sp['pcr_units']['100'], dict(pct=0.4, late=2, total=N))
+        self.assertEqual(sp['pcr_units']['300'], dict(pct=0.2, late=1, total=N))
+        self.assertEqual(sp['packets']['100'], dict(pct=0.6, late=3, total=N))
+        self.assertEqual(sp['never_arrived']['late'], 2)
+        self.assertEqual(sp['rebuilt_units'], 1)
+        self.assertIn('pcap owd+D 100: 0.4% (2/500)', report.line(report.analyze(r.dir)))
 
 
 if __name__ == '__main__':

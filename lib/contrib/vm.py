@@ -15,7 +15,7 @@ import time
 
 from fabric.docker import Host, FabricError
 from contrib import emu, topology
-from contrib.docker import BIN, LABEL, run_argv, stack_work
+from contrib.docker import BIN, LABEL, run_argv, run_parallel, stack_work
 
 PING_RE = re.compile(r'= ([\d.]+)/([\d.]+)/([\d.]+)/([\d.]+) ms')
 
@@ -242,12 +242,18 @@ class VmContrib:
             if r.returncode:
                 raise FabricError(f'{ns}: cannot write {name}: {r.stderr}')
 
-    def start(self, proc, run_dir, bin_dir, cell, sources_dir=None):
-        """Start one process on its node with host networking; returns the container name."""
+    def container(self, proc, cell):
+        """The container's name, its node noted for logs, stop and removal."""
+        name = f'{self.prefix}-{cell}'
+        self.where[name] = proc.ns
+        return name
+
+    def run_cmd(self, proc, run_dir, bin_dir, cell, sources_dir=None):
+        """(container name, docker run command) of one process, host networking."""
         if proc.ns not in self.nodes:
             raise FabricError(f'{proc.name}: a VM deployment has no {proc.ns} namespace')
         node = self.nodes[proc.ns]
-        name = f'{self.prefix}-{cell}'
+        name = self.container(proc, cell)
         rd = self.on(proc.ns, run_dir)
         qlog = proc.env.get('AIOPQUIC_QLOG_DIR', '')
         if qlog.startswith('/out/'):
@@ -256,9 +262,21 @@ class VmContrib:
         # Sources exist on src only.
         args = run_argv(proc, self.image(proc.image), name, f'{LABEL}={self.dep.name}', 'host', rd,
                         self.on(proc.ns, bin_dir), user, node.cpus, sources_dir if proc.ns == 'src' else None)
-        node.sh(' '.join(shlex.quote(a) for a in args))
-        self.where[name] = proc.ns
+        return name, ' '.join(shlex.quote(a) for a in args)
+
+    def start(self, proc, run_dir, bin_dir, cell, sources_dir=None):
+        """Start one process on its node; returns the container name."""
+        name, cmd = self.run_cmd(proc, run_dir, bin_dir, cell, sources_dir)
+        self.nodes[proc.ns].sh(cmd)
         return name
+
+    def start_many(self, procs, run_dir, bin_dir):
+        """Start (process, cell) pairs side by side on their nodes; returns when every container runs."""
+        by_node = {}
+        for p, cell in procs:
+            by_node.setdefault(p.ns, []).append(self.run_cmd(p, run_dir, bin_dir, cell)[1])
+        for ns, cmds in by_node.items():
+            run_parallel(self.nodes[ns].sh, cmds)
 
     def by_node(self, names):
         out = {}

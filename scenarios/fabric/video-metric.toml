@@ -1,0 +1,44 @@
+description = "Video while path costs change: the deployment's clip, looped by pub_media on the ingest relay beside the reference stream, for browsers to watch. Every 30 s the ingest relay makes its direct session to the egress relay cheaper or dearer, each time at a group's end, so the egress relay's traffic moves between the direct link and the transit relay."
+mode        = "stream"
+publisher   = "ingest"
+subscribers = ["all"]
+video       = true
+sub_start_s = 2
+peering_poll_s = 1
+relay_events = true
+
+[[event]]
+at_s   = 30
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 100
+expect = "hitless"
+label  = "onto the direct link"
+
+[[event]]
+at_s   = 60
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 300
+expect = "hitless"
+label  = "back through the transit relay"
+
+[[event]]
+at_s   = 90
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 100
+expect = "hitless"
+label  = "onto the direct link again"
+
+[[event]]
+at_s   = 120
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 300
+expect = "hitless"
+label  = "back through the transit relay again"

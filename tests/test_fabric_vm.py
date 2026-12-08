@@ -279,6 +279,11 @@ class AiomoqtRelayOnVM(unittest.TestCase):
         mon = next(s for t, s in self.log if t == 'r2' and 'load-monitor.py' in s)
         self.assertIn('--json-url peering=http+unix://moqbench-fabric%2Ffab%2Fnodes%2Fr2%2Frun%2Fcontrol.sock/moq-fabric',
                       mon)
+        self.assertFalse([s for _, s in self.log if '--events' in s])
+        self.fab.telemetry('t', 30, events_s=0.5)
+        followed = [(t, s) for t, s in self.log if '--events' in s]
+        self.assertEqual([t for t, _ in followed], ['r2'])
+        self.assertIn('%2Fcontrol.sock/moq-fabric/events --interval 0.5 --duration 30 ', followed[0][1])
 
     def test_build_script_parses(self):
         import subprocess

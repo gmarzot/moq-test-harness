@@ -3,6 +3,7 @@
 monitors/<name>.local.toml (or any path):
 
   name = "artemis"                       # default: the file's stem
+  path = "sender → receiver, 60 ms RTT"  # optional: the path, for the dashboard's run line
   [receiver]
   ssh = "user@host"                      # address = what senders dial (default: the ssh host)
   dir = "moqmon"                         # remote paths are relative to the remote home unless absolute
@@ -27,6 +28,8 @@ monitors/<name>.local.toml (or any path):
   name = "moqt"; kind = "moqt"; port = 4440; buffers = [500]; repair_ms = 0; msfts_packets = 348; cc = "bbr"
   [[lane]]                               # kind = srt: an SRT caller to a listener on the receiver
   name = "srt-500"; kind = "srt"; port = 4442; latency_ms = 500; rtt_ms = 60
+  label = "SRT, direct"                  # any lane, optional: the dashboard's name for it (default: name)
+  detail = "latency 500 ms"              # any lane, optional: a one-line subtitle
 """
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -37,6 +40,7 @@ KINDS = ('relay', 'moqt', 'srt')
 HA_MODES = ('merge', 'failover')
 RELAY_BUFFERS = (100, 200, 300, 500, 1000)   # sub_media --analyze's playout buffers
 NAME = re.compile(r'^[a-z0-9][a-z0-9-]*$')
+TEXT_MAX = {'label': 48, 'detail': 120, 'path': 120}
 
 
 class SpecError(ValueError):
@@ -73,6 +77,8 @@ class Lane:
     cc: str = 'bbr'
     latency_ms: int = 0
     rtt_ms: int = 0
+    label: str = ''
+    detail: str = ''
 
 
 @dataclass
@@ -81,6 +87,7 @@ class Monitor:
     receiver: Host
     sender: Host | None
     lanes: list
+    path: str = ''
 
     def p2p(self):
         return [lane for lane in self.lanes if lane.kind != 'relay']
@@ -100,6 +107,13 @@ def host(d, role):
     return h
 
 
+def text(where, key, v):
+    """A one-line display string of at most TEXT_MAX[key] characters."""
+    if not isinstance(v, str) or '\n' in v or len(v) > TEXT_MAX[key]:
+        raise SpecError(f'{where}: {key} is one line of at most {TEXT_MAX[key]} characters')
+    return v.strip()
+
+
 def lane(d):
     name, kind = d.get('name', ''), d.get('kind', '')
     if not NAME.match(name):
@@ -110,6 +124,7 @@ def lane(d):
     if extra:
         raise SpecError(f'lane {name}: unknown keys {sorted(extra)}')
     ln = Lane(**d)
+    ln.label, ln.detail = text(f'lane {name}', 'label', ln.label), text(f'lane {name}', 'detail', ln.detail)
     if kind == 'relay':
         if not (ln.url and ln.namespace):
             raise SpecError(f'lane {name}: a relay lane needs url and namespace')
@@ -152,4 +167,4 @@ def load(path):
     name = d.get('name') or path.name.split('.')[0]
     if not NAME.match(name):
         raise SpecError(f'monitor name {name!r}: lower case letters, digits and -')
-    return Monitor(name, host(d['receiver'], 'receiver'), sender, lanes)
+    return Monitor(name, host(d['receiver'], 'receiver'), sender, lanes, text(str(path), 'path', d.get('path', '')))

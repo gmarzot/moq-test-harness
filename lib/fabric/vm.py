@@ -4,7 +4,12 @@ Hosts come from the selected testbed's inventory (.testbed/inventory.json): its
 relays in order are the fabric's relay nodes in deployment order, the first
 probe is the reference host (one clock for every reference client), and the
 clients are the load hosts. Relays run the adapter's image with host
-networking; fabric links are the relays' private addresses.
+networking; fabric links are the relays' private addresses, or in a fabric
+across regions their public ones.
+
+A relay node with the subscriber role runs its own reference subscriber, so a
+viewer's delay is that of one in the relay's region. Those hosts have their own
+clocks; chronyc's record of each is in the results.
 
 An impairment never touches the NIC's tuned qdiscs: a flower filter on the
 peer's address, on the NIC's clsact egress hook (sending side) or ingress hook
@@ -16,12 +21,13 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import time
 
 from fabric import adapter as adapters
 from fabric import certs, faults, topology
-from fabric.docker import (ROOT, REMOTE_BIN, FabricError, Host, apply_link_delays, link_delays, parse_timed,
+from fabric.docker import (CLIP, ROOT, REMOTE_BIN, FabricError, Host, apply_link_delays, link_delays, parse_timed,
                            runtime_metrics, timed_out)
 
 NFT_TABLE = 'moqbench_fabric'
@@ -100,6 +106,10 @@ class VMFabric:
             self.loads.append(f'load-{i}')
         self.clients = ['ref']
         self.nodes = {n['name']: n for n in deployment.nodes}
+        for n in self.order:
+            port = self.adapter_for(n).client_port
+            if self.nodes[n].get('viewer_port', port) != port:
+                raise FabricError(f'{deployment.name}: node {n}: on a VM, viewer_port is the relay\'s own client port, {port}')
         self.user_name = inv.get('user') or 'ubuntu'
         self.key = inv.get('ssh_key_file')
         self.project = f'mb-{deployment.name}'.lower()
@@ -107,10 +117,10 @@ class VMFabric:
         self.bin_dir = f'{self.root}/bin'
         self.python = self.spec.client_python
         self.local_dir = ROOT / '.testbed' / 'fabric' / deployment.name
-        self.addr = {'access': {'subnet': None, 'hosts': {t: h['private'] for t, h in self.hosts.items()}},
-                     'links': {pair: {'name': '-'.join(pair), pair[0]: self.hosts[pair[0]]['private'],
-                                      pair[1]: self.hosts[pair[1]]['private']}
-                               for pair in topology.links('full', self.order)}}
+        self.across = len({self.hosts[n].get('region') for n in self.order}) > 1
+        self.addr = {'access': {'subnet': None, 'hosts': {t: self.address(t, 'ref') for t in self.hosts}},
+                     'links': {(a, b): {'name': f'{a}-{b}', a: self.address(a, b), b: self.address(b, a)}
+                               for a, b in topology.links('full', self.order)}}
         self.host = self.hostfor('ref')
         self.user = None
 
@@ -138,25 +148,44 @@ class VMFabric:
     def results_dir(self, label):
         return f'{self.root}/results/{label}'
 
+    def address(self, node, seen_from):
+        """node's address for another host: private within a region. Regions' private ranges overlap."""
+        a, b = self.hosts[node], self.hosts[seen_from]
+        return a['private'] if not self.across or a.get('region') == b.get('region') else a['public']
+
     def access(self, node):
-        return self.hosts[node]['private']
+        return self.address(node, 'ref')
 
     def link_address(self, node, peer):
-        return self.hosts[peer]['private']
+        return self.address(peer, node)
 
     def names_by_address(self):
-        return {h['private']: t for t, h in self.hosts.items()}
+        return {h['public' if self.across else 'private']: t for t, h in self.hosts.items()}
 
-    def client_url(self, node):
+    def client_url(self, node, where=None):
         a = self.adapter_for(node)
-        return f'moqt://{self.access(node)}:{a.client_port}{a.client_path}'
+        return f'moqt://{self.address(node, where or "ref")}:{a.client_port}{a.client_path}'
+
+    def sub_target(self, node):
+        """Where node's reference subscriber runs: on the relay's own host if it has the subscriber role."""
+        return node if 'subscriber' in self.nodes[node]['roles'] else self.client()
+
+    def viewers(self):
+        """{relay: its WebTransport URL at its public address} for the relays with a viewer_port."""
+        return {n: f'https://{self.hosts[n]["public"]}:{self.nodes[n]["viewer_port"]}'
+                   f'{self.adapter_for(n).client_path or "/"}'
+                for n in self.order if 'viewer_port' in self.nodes[n]}
+
+    def certificate(self, node):
+        return self.local_dir / 'certs' / f'{node}.pem'
 
     def ctx(self):
         roles = {n: self.nodes[n].get('fabric_role', 'edge') for n in self.order}
         return dict(fabric=self.spec, addressing=self.addr, links=self.links, roles=roles,
                     dialers=self.spec.dialers, metrics=self.spec.metrics,
                     images={n: self.spec.node_image(n) for n in self.order},
-                    admin_images={n: self.spec.node_admin_image(n) for n in self.order})
+                    admin_images={n: self.spec.node_admin_image(n) for n in self.order},
+                    relay_args={n: self.nodes[n].get('relay_args', []) for n in self.order})
 
     def exec(self, target, command, user=None, detach=False, check=True, timeout=120):
         script = command
@@ -229,7 +258,7 @@ class VMFabric:
                 raise FabricError(f'{node}: no image {image}; moqbench fabric deploy {self.dep.name}')
 
     def counters(self, node):
-        peers = {p: self.hosts[p]['private'] for p in self.order if p != node}
+        peers = {p: self.link_address(node, p) for p in self.order if p != node}
         self.hostfor(node).sh(f'printf %s {shlex.quote(nft_rules(peers))} | sudo nft -f -')
 
     def up(self, wait_s=90):
@@ -256,6 +285,8 @@ class VMFabric:
             subprocess.run(['rm', '-rf', str(tmp)], check=True)
             tmp.mkdir(parents=True)
             subprocess.run(['cp', '-a', str(stack / 'bin'), str(tmp / 'bin')], check=True)
+            if t == self.client() and self.spec.clip and self.spec.clip.is_file():
+                shutil.copyfile(self.spec.clip, tmp / 'bin' / CLIP)
             host.push(tmp, self.root)
 
         self.each(self.order, relay_up)
@@ -409,9 +440,10 @@ class VMFabric:
         r = self.exec(target, f'cd {self.results_dir(label)} 2>/dev/null && ls *.rc 2>/dev/null || true')
         return {Path(x).stem for x in r.stdout.split()}
 
-    def telemetry(self, label, seconds, peering_s=5, netdev_s=0.25, state_ms=None, state_s=None):
+    def telemetry(self, label, seconds, peering_s=5, netdev_s=0.25, state_ms=None, state_s=None, events_s=None):
         """load-monitor on every host (relays add their process's CPU and memory and the nft counters every
-        sample, /peering every peering_s), and fast /state polling beside each relay when state_ms is given."""
+        sample, /peering every peering_s), and beside each relay, fast /state polling when state_ms is given
+        and its event log when events_s is."""
         out = self.results_dir(label)
         interval = max(0.25, netdev_s)
 
@@ -430,6 +462,10 @@ class VMFabric:
                 self.exec(t, f'python3 {self.bin_dir}/fabric-poll.py --url state={self.adapter_for(t).poll_urls(t, self)["state"]} '
                           f'--interval {state_ms / 1000} --duration {state_s or seconds} '
                           f'--out {out}/poll-state-{t}.jsonl', detach=True)
+            if events_s and t in self.order and 'events' in self.adapter_for(t).poll_urls(t, self):
+                self.exec(t, f'python3 {self.bin_dir}/fabric-poll.py '
+                          f'--events {self.adapter_for(t).poll_urls(t, self)["events"]} --interval {events_s} '
+                          f'--duration {int(seconds)} --out {out}/poll-events-{t}.jsonl', detach=True)
         self.each(self.targets(), start)
 
     def clock(self, label, tag):
@@ -442,7 +478,7 @@ class VMFabric:
         """Impair the traffic sender sends to peer: on sender's egress (send) or peer's ingress (receive)."""
         at, other = (sender, peer) if side == 'send' else (peer, sender)
         index = self.order.index(other) + 1
-        own, far = self.hosts[at]['private'], self.hosts[other]['private']
+        own, far = self.hosts[at]['private'], self.link_address(at, other)
         # The static delay shares the sending side's ifb: an event there keeps it, a clear restores it.
         ms = self.spec.link_delay(sender, peer) if side == 'send' else 0
         if verb == 'link.clear':

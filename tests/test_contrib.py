@@ -1,4 +1,5 @@
 """Contribution mode: profiles, configuration, topology, lanes and the emulator, without Docker."""
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -17,7 +18,8 @@ TARGET_LOSS = {'lan': 0.0, 'regional-clean': 0.02, 'national-managed': 0.1, 'tra
                'outage-ladder': 0.5, 'random-loss': 0.5, 'bloat-cable': 0.0, 'bloat-cellular': 0.0, 'cable-fqcodel': 0.0,
                'cloud-path': 0.0, 'cloud-lossy': 0.5, 'cloud-bloat': 0.0, 'cloud-outage-ladder': 0.5,
                'clean-50': 0.0, 'clean-100': 0.0, 'provisioned': 0.01, 'isp-transit': 0.0, 'geo-satellite': 0.01,
-               'starlink-business': 0.4, 'transit-outage-ladder': 0.0, 'random-stress': 3.0}
+               'starlink-business': 0.4, 'transit-outage-ladder': 0.0, 'random-stress': 3.0,
+               'fifo30-q35-rtt20': 0.0, 'fifo30-q35-rtt90': 0.0}
 
 
 def make_test(**over):
@@ -310,6 +312,36 @@ class Lanes(unittest.TestCase):
         dual = lanes.LANES['moqt-aiomoqt-dual']
         self.assertEqual((dual.relay_ns(c), dual.relay_impl(ctx({}))), ('dst', 'aiomoqt'))
 
+    def test_mixed_lanes(self):
+        t = make_test(lanes=['moqt-moq2ts-aiomoqt', 'moqt-aiomoqt-moq2ts'], sub_repair=['none', 'half'])
+        p = profiles.load('transcontinental')
+        m2a, a2m = lanes.LANES['moqt-moq2ts-aiomoqt'], lanes.LANES['moqt-aiomoqt-moq2ts']
+        self.assertEqual(m2a.variants(t, p), lanes.LANES['moqt-moq2ts'].variants(t, p))
+        msfts = [v for v in lanes.LANES['moqt-aiomoqt-msfts'].variants(t, p) if 'repair' not in v]
+        self.assertEqual(a2m.variants(t, p), msfts)
+        feats = dict(ts_udp=True, msfts=True, ts_out=True)
+        procs = {x.name: x for x in m2a.procs(ctx(dict(relay_cc='bbr2'), features=feats))}
+        self.assertIn('--namespace test/spts', procs['moq2ts-pub'].cmd)
+        sub = procs['aiomoqt-sub']
+        self.assertEqual((sub.ns, sub.image, sub.stage), ('dst', 'aiomoqt', 'subscriber'))
+        self.assertIn('sub_media moqt://10.79.1.10:4433/moq-relay -k --draft 18 -N test/spts -t 0 '
+                      '--ts-out udp://127.0.0.1:6010', sub.cmd)
+        self.assertIn('--udp 127.0.0.1:6010 --out 300:239.79.0.2:6000', procs['playout'].cmd)
+        self.assertNotIn('moq2ts-rcv', procs)
+        self.assertEqual(m2a.pending({}), 'aiomoqt lacks sub_media --ts-out')
+        procs = {x.name: x for x in a2m.procs(ctx(dict(pub_cc='bbr', relay_cc='bbr2', timing='none'), features=feats))}
+        self.assertIn('-N test/msfts --ts udp://@239.79.0.1:5000 --msfts --msfts-packets 7', procs['aiomoqt-pub'].cmd)
+        rx = procs['moq2ts-rcv']
+        self.assertEqual((rx.ns, rx.image), ('dst', 'moq2ts'))
+        for part in ('--url moqt://10.79.1.10:4433/moq-relay', '--namespace test/msfts',
+                     'playout.py --stdin --out 300:239.79.0.2:6000'):
+            self.assertIn(part, rx.cmd)
+        self.assertNotIn('aiomoqt-sub', procs)
+        self.assertIn('msfts', a2m.pending({}))
+        for name in ('moqt-moq2ts-aiomoqt', 'moqt-aiomoqt-moq2ts'):
+            with self.assertRaises(config.ConfigError):
+                make_test(lanes=[name], relay='none', placement='first-mile')
+
     def test_direct_lane(self):
         t = make_test(lanes=['srt', 'moqt-aiomoqt-msfts'], relay='none', placement='first-mile', pub_cc=['bbr', 'bbr1'])
         self.assertEqual(t.relay_cc, [None])
@@ -390,6 +422,88 @@ class Lanes(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(config.ConfigError):
                 make_test(**bad)
 
+    def test_msfts_packets_arm(self):
+        t = make_test(lanes=['moqt-aiomoqt-msfts'], relay='none', placement='first-mile', rtt_multiples=[4],
+                      budgets_ms=[], pub_deadline=['budget'], sub_repair=['half'], msfts_packets=[7, 348])
+        msfts = lanes.LANES['moqt-aiomoqt-msfts']
+        vs = msfts.variants(t, profiles.load('transcontinental'))
+        self.assertEqual(vs, [dict(relay='none', pub_cc='bbr', timing='none', deadline=320, repair=160),
+                              dict(relay='none', pub_cc='bbr', timing='none', deadline=320, repair=160, pkts=348)])
+        self.assertEqual(msfts.label(vs[1]), 'relaynone-pub_ccbbr-timingnone-deadline320-repair160-pkts348')
+        feats = dict(ts_udp=True, msfts=True, ts_out=True, delivery_timeout=True, repair=True)
+        cmds = []
+        for v in vs:
+            c = ctx(v, placement='first-mile', features=feats)
+            c.relay = 'none'
+            cmds.append({p.name: p for p in msfts.procs(c)}['aiomoqt-pub'].cmd)
+        self.assertIn(' --msfts --msfts-packets 7 --fetch-history ', cmds[0])
+        self.assertIn(' --msfts --msfts-packets 348 --fetch-history ', cmds[1])
+        self.assertNotIn('--msfts-packets 7 ', cmds[1])
+        self.assertIn(' --delivery-timeout 320', cmds[1])
+        a2m = lanes.LANES['moqt-aiomoqt-moq2ts']
+        t = make_test(lanes=['moqt-aiomoqt-moq2ts'], msfts_packets=[348])
+        self.assertEqual([v.get('pkts') for v in a2m.variants(t, profiles.load('transcontinental'))], [348])
+        self.assertEqual(lanes.LANES['moqt-moq2ts'].variants(t, profiles.load('transcontinental')),
+                         lanes.LANES['moqt-moq2ts'].variants(make_test(lanes=['moqt-moq2ts']),
+                                                             profiles.load('transcontinental')))
+        for bad in ([], [0], [5001], ['7']):
+            with self.subTest(bad=bad), self.assertRaises(config.ConfigError):
+                make_test(msfts_packets=bad)
+
+    def test_msfts_subgroup_arm(self):
+        t = make_test(lanes=['moqt-aiomoqt-msfts'], relay='none', placement='first-mile', rtt_multiples=[4],
+                      budgets_ms=[], pub_deadline=['budget'], msfts_subgroup_ms=[0, 100])
+        msfts = lanes.LANES['moqt-aiomoqt-msfts']
+        vs = msfts.variants(t, profiles.load('transcontinental'))
+        self.assertEqual(vs, [dict(relay='none', pub_cc='bbr', timing='none', deadline=320),
+                              dict(relay='none', pub_cc='bbr', timing='none', deadline=320, slice=100)])
+        self.assertEqual(msfts.label(vs[1]), 'relaynone-pub_ccbbr-timingnone-deadline320-slice100')
+        feats = dict(ts_udp=True, msfts=True, ts_out=True, delivery_timeout=True, msfts_subgroup=True)
+        cmds = []
+        for v in vs:
+            c = ctx(v, placement='first-mile', features=feats)
+            c.relay = 'none'
+            cmds.append({p.name: p for p in msfts.procs(c)}['aiomoqt-pub'].cmd)
+        self.assertNotIn('--msfts-subgroup-ms', cmds[0])
+        self.assertIn(' --delivery-timeout 320 --msfts-subgroup-ms 100', cmds[1])
+        self.assertIn('--msfts-subgroup-ms', msfts.pending(dict(feats, msfts_subgroup=False), vs[1]))
+        self.assertIsNone(msfts.pending(dict(feats, msfts_subgroup=False), vs[0]))
+        a2m = lanes.LANES['moqt-aiomoqt-moq2ts']
+        t = make_test(lanes=['moqt-aiomoqt-moq2ts'], msfts_subgroup_ms=[100])
+        self.assertEqual([v.get('slice') for v in a2m.variants(t, profiles.load('transcontinental'))], [100])
+        for bad in ([], [-1], [1001], ['100']):
+            with self.subTest(bad=bad), self.assertRaises(config.ConfigError):
+                make_test(msfts_subgroup_ms=bad)
+
+    def test_cc_options_and_sub_deadline_arms(self):
+        t = make_test(lanes=['moqt-aiomoqt-msfts'], relay='none', placement='first-mile', rtt_multiples=[4],
+                      budgets_ms=[], pub_cc=['bbr1-floor'], pub_deadline=['budget'],
+                      pub_cc_options=['none', 'L{D}O{D}'], sub_deadline=['budget'])
+        msfts = lanes.LANES['moqt-aiomoqt-msfts']
+        vs = msfts.variants(t, profiles.load('transcontinental'))
+        base = dict(relay='none', pub_cc='bbr1-floor', timing='none', deadline=320)
+        self.assertEqual(vs, [dict(base, sdl=320), dict(base, cco='L320O320', sdl=320)])
+        self.assertEqual(msfts.label(vs[1]),
+                         'relaynone-pub_ccbbr1-floor-timingnone-deadline320-ccoL320O320-sdl320')
+        feats = dict(ts_udp=True, msfts=True, ts_out=True, delivery_timeout=True, cc_options=True,
+                     sub_delivery_timeout=True)
+        c = ctx(vs[1], placement='first-mile', features=feats)
+        c.relay = 'none'
+        procs = {p.name: p for p in msfts.procs(c)}
+        self.assertIn('--cc-algo bbr1-floor --cc-options L320O320 ', procs['aiomoqt-pub'].cmd)
+        self.assertIn(' --delivery-timeout 320 ', procs['aiomoqt-sub'].cmd)
+        c0 = ctx(vs[0], placement='first-mile', features=feats)
+        c0.relay = 'none'
+        self.assertNotIn('--cc-options', {p.name: p for p in msfts.procs(c0)}['aiomoqt-pub'].cmd)
+        self.assertIn('--cc-options', msfts.pending(dict(feats, cc_options=False), vs[1]))
+        self.assertIn('sub_media --delivery-timeout', msfts.pending(dict(feats, sub_delivery_timeout=False), vs[1]))
+        t = make_test(lanes=['moqt-aiomoqt-msfts'], pub_cc_options=['K1.3'])
+        self.assertEqual({v.get('cco') for v in msfts.variants(t, profiles.load('transcontinental'))}, {'K1.3'})
+        for bad in (dict(pub_cc_options=[]), dict(pub_cc_options=['L 3']), dict(sub_deadline=['half']),
+                    dict(sub_deadline=[])):
+            with self.subTest(bad=bad), self.assertRaises(config.ConfigError):
+                make_test(**bad)
+
     def test_direct_lane_needs_first_mile_and_a_direct_lane(self):
         for over in (dict(placement='last-mile'), dict(placement='first-mile', relay_cc=['bbr']),
                      dict(placement='first-mile', lanes=['moqt-aiomoqt-msfts', 'moqt-moq2ts']),
@@ -455,6 +569,24 @@ class FakeWan:
         if cmd.startswith('nft -j'):
             return 0, '{"nftables": [{"rule": {"comment": "outage", "expr": [{"counter": {"packets": 9, "bytes": 99}}]}}]}'
         return 0, ''
+
+
+class ShellWan:
+    """A wan namespace stand-in that runs each command in sh, with nft and tc as 5 ms stubs and each call
+    taking `overhead` more seconds, split around it, as a container exec does."""
+
+    def __init__(self, overhead=0.0):
+        self.overhead = overhead
+
+    def __call__(self, cmd):
+        import subprocess
+        import time
+        time.sleep(self.overhead / 2)
+        stubs = ('nft() { cat >/dev/null 2>&1 </dev/null; sleep 0.005; [ "$1" = -j ] && echo \'{"nftables": []}\'; true; }; '
+                 'tc() { sleep 0.005; }; ')
+        r = subprocess.run(['sh', '-c', stubs + cmd], capture_output=True, text=True)
+        time.sleep(self.overhead / 2)
+        return r.returncode, r.stdout
 
 
 class Delivered(unittest.TestCase):
@@ -535,6 +667,33 @@ class Emulator(unittest.TestCase):
         self.assertEqual(seen, [dict(name='c#1', port=5201)])
         self.assertEqual([r['action'] for r in done], ['cross_on', 'rate'])
         self.assertIn('tbf rate 25797872bit', wan.cmds[-1])
+
+
+    def test_an_outage_lasts_its_plan_when_qdisc_changes_share_its_time(self):
+        """starlink-business at 27 s: a 60 ms outage, a rate change and a delay change planned together."""
+        import time
+        wan = ShellWan()
+        e = emu.Emulator(topology.Paths('10.79.0.0/16'), wan, 20e6)
+        p = profiles.load('starlink-business')
+        e.build(p)
+        wan.overhead = 0.08
+        acts = [a for a in p.timeline(28) if a[0] < 28]
+        self.assertEqual([a for t, a, _ in acts if t >= 27], ['outage_on', 'rate', 'delay', 'outage_off'])
+        wall, mono = time.time(), time.monotonic()
+        start = mono - 26.7
+        with tempfile.TemporaryDirectory() as d:
+            done = e.run_timeline(acts, start, f'{d}/faults.jsonl')
+            logged = [json.loads(ln) for ln in Path(f'{d}/faults.jsonl').read_text().splitlines()]
+        self.assertEqual(len(logged), len(acts))
+        by = {(r['action'], r['name']): r for r in done}
+        for name in ('reconfiguration#1', 'reconfiguration#2'):
+            on, off = by[('outage_on', name)], by[('outage_off', name)]
+            self.assertLessEqual(off['t1'] - on['t1'], 0.060 + 0.040, name)
+            self.assertGreaterEqual(off['t1'] - on['t1'], 0.060, name)
+            self.assertEqual((on['at_s'], off['at_s']), (on['at_s'], round(on['at_s'] + 0.06, 6)))
+        planned = wall + (start + 27 - mono)
+        for action, name in (('rate', 'capacity-2#1'), ('delay', 'delay-2#1')):
+            self.assertLess(abs(by[(action, name)]['t1'] - planned), 0.25, action)
 
 
 class RemoteWork(unittest.TestCase):

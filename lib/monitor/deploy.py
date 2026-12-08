@@ -18,8 +18,12 @@ GAP_MS = 200          # an output gap this long is errored
 SUB_LOG = '--log-level warning'
 WATCHDOG_S = 30      # a relay listener this long without media in time resubscribes
 RETRY_S = 10         # a relay listener that ends sooner than WATCHDOG_S (no track yet) retries after this
-# Receivers and playout run first; taps read kernel receive timestamps, so a late read costs them nothing.
+# Taps read kernel receive timestamps, so a late read costs nothing until the socket overflows. The moqt tap
+# wakes per datagram (playout paces one at a time), so it runs at lane priority.
 LANE_NICE, TAP_NICE, BACKGROUND_NICE = -5, 15, 10
+# cgroup CPU weights (systemd default 100): a moqt lane's unit runs three processes, so it gets three shares;
+# rollup and web yield to every lane.
+MOQT_WEIGHT, BACKGROUND_WEIGHT = 300, 10
 
 
 def path(home, p):
@@ -68,7 +72,7 @@ def rx_lane_script(mon, i, lane, home):
         return head + (
             '[ -s tls/cert.pem ] || { mkdir -p tls && openssl req -x509 -newkey rsa:2048 -nodes -days 3650 '
             '-subj /CN=moqmon -keyout tls/key.pem -out tls/cert.pem 2>/dev/null; }\n' + run +
-            f'nice -n {TAP_NICE} {py} {d}/bin/tstap.py {taps} --clock real --gap-ms {GAP_MS} --out tap/$run &\n'
+            f'{py} {d}/bin/tstap.py {taps} --clock real --gap-ms {GAP_MS} --out tap/$run &\n'
             f'{py} {d}/bin/playout.py --udp 127.0.0.1:{p0} {play} --log tap/$run/playout.jsonl &\n'
             f'( {again(sub)} | {py} {d}/bin/stamp.py data ) &\n'
             'wait -n\nexit 1\n')
@@ -76,7 +80,7 @@ def rx_lane_script(mon, i, lane, home):
     fc, buf = srt_buffers(lane.latency_ms, lane.rtt_ms, mon.sender.mux_bps)
     srt = path(home, rx.srt)
     pps = int(mon.sender.mux_bps / 8 / 1316)
-    listen = (f'{srt} -chunk:1316 -s:{pps * 10} -pf:json -statsout:tap/$run/srt-rcv.json '
+    listen = (f'{srt} -chunk:1316 -s:{pps} -pf:json -statsout:tap/$run/srt-rcv.json '
               f'"srt://:{lane.port}?mode=listener&latency={lane.latency_ms}&lossmaxttl=32&fc={fc}&rcvbuf={buf}" '
               f'"udp://127.0.0.1:{p0}"')
     return head + run + (
@@ -113,7 +117,7 @@ def tx_scripts(mon, home):
     return out
 
 
-def unit(desc, user, workdir, script, cpus='', deps='', stop='', nice=0):
+def unit(desc, user, workdir, script, cpus='', deps='', stop='', nice=0, weight=0):
     """A unit file; its moqmon-hash line covers the unit and what it runs, so install() restarts only
     changed units. `stop` runs before the main process is signalled, and again after it exits."""
     aff = f'CPUAffinity={cpus.replace(",", " ")}\n' if cpus else ''
@@ -122,6 +126,8 @@ def unit(desc, user, workdir, script, cpus='', deps='', stop='', nice=0):
                 'SuccessExitStatus=137 143\n')
     if nice:
         aff += f'Nice={nice}\n'
+    if weight:
+        aff += f'CPUWeight={weight}\n'
     body = (f'[Unit]\nDescription={desc}\nAfter=network-online.target\nWants=network-online.target\n\n'
             f'[Service]\nUser={user}\nWorkingDirectory={workdir}\nExecStart=/bin/bash {script}\n'
             f'Restart=always\nRestartSec=5\nLimitNOFILE=65536\n{aff}\n[Install]\nWantedBy=multi-user.target\n')
@@ -129,19 +135,46 @@ def unit(desc, user, workdir, script, cpus='', deps='', stop='', nice=0):
     return f'# moqmon-hash {h}\n' + body
 
 
-def monitor_json(mon):
-    return json.dumps(dict(name=mon.name, gap_ms=GAP_MS,
-                           lanes=[dict(name=x.name, kind=x.kind, buffers=x.buffers) for x in mon.lanes]),
-                      indent=1)
+def run_info(mon, builds=None):
+    """What the dashboard's run line shows: the source, the path and the builds on each host."""
+    rtt = next((x.rtt_ms for x in mon.lanes if x.rtt_ms), 0)
+    path = mon.path or (f'sender → receiver, {rtt} ms RTT' if rtt and mon.sender else '')
+    source = f'MPEG-TS, {mon.sender.mux_bps / 1e6:g} Mb/s mux' if mon.p2p() else ''
+    return dict(source=source, path=path, builds=builds or {})
 
 
-def receiver_files(mon, home, user):
-    """({relative path: text}, {unit: text}) for the receiver."""
+def monitor_json(mon, builds=None):
+    def lane(x):
+        d = dict(name=x.name, kind=x.kind, buffers=x.buffers)
+        d.update({k: v for k, v in (('label', x.label), ('detail', x.detail)) if v})
+        return d
+    return json.dumps(dict(name=mon.name, gap_ms=GAP_MS, run=run_info(mon, builds),
+                           lanes=[lane(x) for x in mon.lanes]), indent=1)
+
+
+BUILDS_PY = ("import importlib.metadata as m\n"
+             "for n in ('aiomoqt', 'aiopquic'):\n"
+             "    try:\n        print(n, m.version(n))\n"
+             "    except m.PackageNotFoundError:\n        pass\n")
+
+
+def builds(host, home, h):
+    """{package: version} of the Python packages and srt-live-transmit that host h runs."""
+    cmd = f'{path(home, h.python)} -c {shlex.quote(BUILDS_PY)} 2>/dev/null'
+    if h.srt:
+        cmd += (f'; echo srt $({path(home, h.srt)} -version 2>&1 | '
+                "grep -o '[0-9][0-9]*\\.[0-9][0-9]*\\.[0-9][0-9]*' | head -1)")
+    out = ssh(host, cmd + '; true', check=False)
+    return {k: v.strip() for k, _, v in (line.partition(' ') for line in out.splitlines()) if v.strip()}
+
+
+def receiver_files(mon, home, user, builds=None):
+    """({relative path: text}, {unit: text}) for the receiver; builds = {host role: {package: version}}."""
     rx = mon.receiver
     d, py = path(home, rx.dir), path(home, rx.python)
     files = {f'bin/{Path(h).name}': (ROOT / h).read_text() for h in RX_HELPERS}
     files['www/index.html'] = (ROOT / 'remote/monitor/www/index.html').read_text()
-    files['monitor.json'] = monitor_json(mon)
+    files['monitor.json'] = monitor_json(mon, builds)
     uses = {'relay': ('stamp.py',), 'moqt': ('stamp.py', 'tstap.py', 'playout.py', 'tslib.py'),
             'srt': ('tstap.py', 'tslib.py')}
     units = {}
@@ -151,16 +184,18 @@ def receiver_files(mon, home, user):
         deps = script + ''.join(files[f'bin/{h}'] for h in uses[lane.kind])
         units[unit_name(mon, 'rx', lane.name)] = unit(f'moqbench monitor {mon.name}: {lane.name}', user,
                                                       f'{d}/lanes/{lane.name}', f'{d}/run/rx-{lane.name}.sh',
-                                                      deps=deps, nice=LANE_NICE)
-    files['run/rollup.sh'] = f'#!/bin/bash\nexec {py} {d}/bin/rollup.py {d} --loop 30\n'
+                                                      deps=deps, nice=LANE_NICE,
+                                                      weight=MOQT_WEIGHT if lane.kind == 'moqt' else 0)
+    files['run/rollup.sh'] = f'#!/bin/bash\nexec {py} {d}/bin/rollup.py {d} --loop 30 --live 5\n'
     files['run/web.sh'] = (f'#!/bin/bash\nexec {py} -m http.server {rx.web_port} --bind 127.0.0.1 '
                            f'--directory {d}/www\n')
     units[unit_name(mon, 'rx', 'rollup')] = unit(f'moqbench monitor {mon.name}: rollup', user, d,
                                                  f'{d}/run/rollup.sh',
                                                  deps=files['run/rollup.sh'] + files['bin/rollup.py'] + files['monitor.json'],
-                                                 nice=BACKGROUND_NICE)
+                                                 nice=BACKGROUND_NICE, weight=BACKGROUND_WEIGHT)
     units[unit_name(mon, 'rx', 'web')] = unit(f'moqbench monitor {mon.name}: dashboard', user, d,
-                                              f'{d}/run/web.sh', deps=files['run/web.sh'], nice=BACKGROUND_NICE)
+                                              f'{d}/run/web.sh', deps=files['run/web.sh'], nice=BACKGROUND_NICE,
+                                              weight=BACKGROUND_WEIGHT)
     return files, units
 
 

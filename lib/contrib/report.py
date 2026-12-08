@@ -4,22 +4,39 @@ TS lanes are matched PCR by PCR (end-to-end delay of each PCR from the source gr
 video PES by PTS (keyframes apart); the LOC lane is matched frame by frame on a hash of the slice
 data. The measurement window opens join_s after the first source datagram. Output breaks are gaps of
 break_ms or more at an output; late-or-lost at budget D counts units missing, or later than the first
-live-edge delay plus D (what a playout locked at the live edge with buffer D would miss). Taps stamp
-CLOCK_MONOTONIC; a run matched against a wall-clock log (the LOC lane) whose clock probe saw a
+live-edge delay plus D (what a playout locked at the live edge with buffer D would miss). The absolute
+score counts units missing, or later than the one-way delay plus D after input, on arrival taps; SRT,
+whose output sits after its TSBPD buffer, is scored that way from the captures. A picture is lossless
+when it and every picture back to its keyframe arrived whole: on an arrival tap by that deadline, on a
+playout output (SRT's included) no later than PLAYOUT_SLACK_MS behind that output's own live-edge delay.
+Taps stamp CLOCK_MONOTONIC; a run matched against a wall-clock log (the LOC lane) whose clock probe saw a
 wall-clock step above CLOCK_STEP_MS is marked clock_disturbed. On two VMs every tap stamps
 CLOCK_REALTIME, and a run is also clock_disturbed when chrony put either node more than
 SYNC_OFFSET_MS from NTP time at its start or end.
 """
+import bisect
 import csv
 import json
 from pathlib import Path
 import re
 import statistics
+import sys
 
+from contrib import capture, cpu
 from fabric.report import pct, r3
 
 SKMEM_DROPS = re.compile(r'skmem:\([^)]*\bd(\d+)\)')
 NS = 1_000_000_000
+PCR_HZ = 27_000_000
+# Taps that stamp units on arrival, before any playout buffer: the absolute deadline applies to them.
+ARRIVAL_TAPS = ('raw',)
+VIEWER_LOG = re.compile(r'viewer\d+\.log')
+# An extra viewer received the stream when it got this share of the window.
+VIEWER_FLOOR = 0.9
+# A run whose window holds fewer input units than this share of what its seconds imply is short.
+SHORT_RUN = 0.9
+# A playout output's picture is on time up to this far behind the output's own live-edge delay.
+PLAYOUT_SLACK_MS = 50
 
 
 def rows(path):
@@ -71,18 +88,26 @@ def frames(run, name, by):
         k = r[by]
         if k and k not in out:
             out[k] = dict(key=int(r['key']), size=int(r['size']), t_first=int(r['t_first_ns']),
-                          t_last=int(r['t_last_ns']), broken=int(r['broken']))
+                          t_last=int(r['t_last_ns']), broken=int(r['broken']), hash=r.get('hash') or '')
     return out
 
 
-def window(run, meta):
-    """[first source datagram + join_s, + seconds), on the wall clock of the source tap."""
-    s = json.loads((run / 'in-summary.json').read_text()) if (run / 'in-summary.json').is_file() else {}
-    first = s.get('first_ns')
-    if first is None:
-        return None, None, s
+def window_ns(meta, first, last=None):
+    """[first source datagram + join_s, + seconds), on the source tap's clock; a file source's window reaches
+    its last datagram, however the file was paced."""
     w0 = first + int(meta['join_s'] * NS)
-    return w0, w0 + int(meta['seconds'] * NS), s
+    w1 = w0 + int(meta['seconds'] * NS)
+    if last is not None and (meta.get('source') or {}).get('kind') == 'file':
+        w1 = max(w1, last + 1)
+    return w0, w1
+
+
+def window(run, meta):
+    """The measurement window and the source tap's summary."""
+    s = json.loads((run / 'in-summary.json').read_text()) if (run / 'in-summary.json').is_file() else {}
+    if s.get('first_ns') is None:
+        return None, None, s
+    return *window_ns(meta, s['first_ns'], s.get('last_ns')), s
 
 
 def match_units(ins, outs, w0, w1):
@@ -108,14 +133,49 @@ def live_anchor(units):
     return min(near, key=lambda u: u[1] - u[0])
 
 
+def late_count(units, limit_ns):
+    return sum(1 for t_in, t_out in units if t_out is None or t_out - t_in > limit_ns)
+
+
 def late_or_lost(units, anchor_delay_ns, budgets_ms):
     out = {}
     total = len(units)
     for d in budgets_ms:
-        limit = anchor_delay_ns + d * 1e6
-        bad = sum(1 for t_in, t_out in units if t_out is None or t_out - t_in > limit)
+        bad = late_count(units, anchor_delay_ns + d * 1e6)
         out[str(d)] = r3(100 * bad / total) if total else None
     return out
+
+
+def late_or_lost_n(units, anchor_delay_ns, budgets_ms):
+    """Late-or-lost units at each D, as late_or_lost counts them."""
+    return {str(d): late_count(units, anchor_delay_ns + d * 1e6) for d in budgets_ms}
+
+
+def counted(bad, total):
+    return dict(pct=r3(100 * bad / total) if total else None, late=bad, total=total)
+
+
+def owd_ns(meta):
+    """The one-way delay floor: half the profile's RTT, plus half the measured base RTT on VMs."""
+    base = ((meta.get('path') or {}).get('start') or {}).get('base_rtt_ms') or {}
+    return int((meta['rtt_ms'] + (base.get('min') or 0)) / 2 * 1e6)
+
+
+def late_abs(units, owd, budgets_ms):
+    """Units missing, or later than owd + D after input, at each D: a deadline no live edge can move."""
+    return {str(d): counted(late_count(units, owd + d * 1e6), len(units)) for d in budgets_ms}
+
+
+def anchor_fields(res, units, first, owd, budgets, arrival):
+    """The anchor-relative score, the anchor's offset above the floor and, on an arrival tap, the absolute score."""
+    anchor = first[1] - first[0]
+    res['anchor_delay_ms'] = r3(anchor / 1e6)
+    res['owd_ms'] = r3(owd / 1e6)
+    res['anchor_offset_ms'] = r3((anchor - owd) / 1e6)
+    res['late_or_lost_pct'] = late_or_lost(units, anchor, budgets)
+    res['late_or_lost_n'] = late_or_lost_n(units, anchor, budgets)
+    if arrival:
+        res['late_or_lost_abs'] = late_abs(units, owd, budgets)
 
 
 def playout_breaks(units, anchor, buffer_ms, break_ms):
@@ -171,13 +231,24 @@ def output_metrics(run, meta, name, ins, in_counts, in_frames, w0, w1, budgets):
                delay_ms=stats(delays), breaks=tap_breaks(run, name, w0, w1, break_ms))
     period = statistics.median([(b - a) for (a, _), (b, _) in zip(units, units[1:])]) / 1e9 if len(units) > 2 else 0.02
     res['programme_lost_s'] = r3(missing * period)
+    owd = owd_ns(meta)
+    arrival = name in ARRIVAL_TAPS
+    anchor = None
     if units:
         first = live_anchor(match_units(ins, outs, 0, w1))
         if first:
-            res['anchor_delay_ms'] = r3((first[1] - first[0]) / 1e6)
-            res['late_or_lost_pct'] = late_or_lost(units, first[1] - first[0], budgets)
+            anchor_fields(res, units, first, owd, budgets, arrival)
+            anchor = first[1] - first[0]
     if in_frames:
-        res['frames'] = frame_metrics(in_frames, frames(run, name, 'pts'), w0, w1)
+        out_frames = frames(run, name, 'pts')
+        res['frames'] = frame_metrics(in_frames, out_frames, w0, w1)
+        if ready_at_start(meta):
+            res['start'] = dict(output='arrival' if arrival else 'held', **start_times(in_frames, out_frames))
+        if arrival:
+            res['pictures'] = pictures(in_frames, out_frames, w0, w1, owd, budgets)
+        else:
+            res['pictures'] = pictures(in_frames, out_frames, w0, w1, owd, None,
+                                       None if anchor is None else anchor + PLAYOUT_SLACK_MS * 1e6)
     res['ts'] = ts_residual(ins, in_counts, outs, out_counts, w0, w1)
     res['ts']['cc_errors'] = ts_counts(run, name, w0, w1 + 5 * NS)['cc_errors']
     return res, units
@@ -217,6 +288,173 @@ def frame_metrics(in_frames, out_frames, w0, w1):
                 key_delay_ms=stats(key), other_delay_ms=stats(other), complete_delay_ms=stats(whole))
 
 
+def is_whole(f, o):
+    """The output has the source's picture with the same size (and hash, when both taps hash), unbroken."""
+    return (o is not None and o['size'] == f['size'] and not o['broken']
+            and (not f['hash'] or not o['hash'] or f['hash'] == o['hash']))
+
+
+def ready_at_start(meta):
+    """The receiver was up before the source started: every lane but MoQT through a relay, which joins later.
+    A MoQT publisher may still connect and announce its track after the source starts."""
+    return not meta['lane'].startswith('moqt') or (meta.get('variant') or {}).get('relay') == 'none'
+
+
+def start_times(in_frames, out_frames):
+    """Time to the output's first video byte and to the end of its first whole keyframe, from the source's
+    first video byte; and how many source pictures came before that keyframe."""
+    order = sorted(in_frames.items(), key=lambda kv: kv[1]['t_first'])
+    t0 = order[0][1]['t_first']
+    got = [out_frames[k]['t_first'] for k, _ in order if k in out_frames]
+    keys = [(out_frames[k]['t_last'], i) for i, (k, f) in enumerate(order) if f['key'] and is_whole(f, out_frames.get(k))]
+    first, skipped = min(keys) if keys else (None, None)
+    return dict(ttfb_ms=r3((min(got) - t0) / 1e6) if got else None,
+                ttff_ms=r3((first - t0) / 1e6) if keys else None, skipped_pictures=skipped)
+
+
+def pictures(in_frames, out_frames, w0, w1, owd, budgets, playout_limit=None):
+    """Lossless picture delivery. A picture is whole when the output has it with the source's size (and hash,
+    when both taps hash), unbroken; at D it must also end within owd + D of the source's last byte. With
+    budgets None (a playout output, whose buffer sets its own deadline) it must end within playout_limit:
+    the output's live-edge delay plus PLAYOUT_SLACK_MS, so a buffer that drifts later (SRT's TSBPD as a
+    queue grows) does not count as on time; with no limit, arriving whole is enough. It is lossless when it
+    and every picture back to the most recent keyframe are whole. The MPEG-2 sources have no B pictures, so
+    each picture references only those before it: this is what an exact decode shows."""
+    order = sorted(in_frames.items(), key=lambda kv: kv[1]['t_first'])
+    if not any(w0 <= f['t_first'] < w1 for _, f in order):
+        return None
+    pts = [int(k) for k, _ in order]
+    steps = [b - a for a, b in zip(pts, pts[1:]) if b > a]
+    period = statistics.median(steps) / 90000 if steps else 0.04
+    if budgets is not None:
+        rules, rule = {str(d): owd + d * 1e6 for d in budgets}, 'owd+D'
+    else:
+        rules = {'playout': playout_limit}
+        rule = 'arrived whole' if playout_limit is None else f'by own live edge + {PLAYOUT_SLACK_MS} ms'
+    out = dict(rule=rule, frame_s=r3(period))
+    if playout_limit is not None and budgets is None:
+        out['limit_ms'] = r3(playout_limit / 1e6)
+    for key, limit in rules.items():
+        chain, gop, total, good = False, 0, 0, 0
+        damaged, gop_len, run, longest = set(), {}, 0, 0
+        for k, f in order:
+            o = out_frames.get(k)
+            whole = is_whole(f, o) and (limit is None or o['t_last'] - f['t_last'] <= limit)
+            if f['key']:
+                gop += 1
+            chain = whole and (bool(f['key']) or chain)
+            if not w0 <= f['t_first'] < w1:
+                continue
+            total += 1
+            gop_len[gop] = gop_len.get(gop, 0) + 1
+            if chain:
+                good += 1
+                run = 0
+            else:
+                damaged.add(gop)
+                run += 1
+                longest = max(longest, run)
+        out[key] = dict(lossless_pct=r3(100 * good / total), lossless=good, total=total, damaged=total - good,
+                        damaged_gops=len(damaged), gops=len(gop_len),
+                        damaged_gop_s=r3(sum(gop_len[g] for g in damaged) * period),
+                        longest_damaged_s=r3(longest * period))
+    return out
+
+
+def srt_pcap(run, meta, ins, w0, w1, budgets, owd, outs):
+    """SRT scored from the captures, since its output tap sits after TSBPD. A data packet (packet-filter
+    packets left out) is on time at D when its first copy reaches the dst capture within owd + D of its first
+    send in the src capture. A PCR unit is timed from the input tap instead, moved onto the capture clock by
+    the PCRs at the front of SRT payloads, so sender queueing counts as it does for MoQT. Its packet is found
+    by interpolating sequence numbers on the PCR between those PCRs: SRT numbers packets in input order and
+    the multiplex is constant-rate, so this lands within a few packets. A unit no copy of which reached dst
+    but which SRT's output has was rebuilt by FEC and is on time; the packet score counts rebuilds lost."""
+    src, dst, _, _ = capture.forward_packets(run, meta['topology']['links'])
+    if not src or not dst:
+        return None
+    a = capture.anchor_pcr(src, ins)
+    if a is None:
+        return dict(error='no PCR at the front of an SRT payload in the src capture')
+    off = a[0]
+    isn, sent, got = None, {}, {}
+    for t, _, _, _, _, _, pay in src:
+        d = capture.srt_data(pay)
+        if d:
+            isn = d[0] if isn is None else isn
+            sent.setdefault((d[0] - isn) % capture.SEQ_MOD, t)
+    for t, _, _, _, _, _, pay in dst:
+        d = capture.srt_data(pay)
+        if d and isn is not None:
+            got.setdefault((d[0] - isn) % capture.SEQ_MOD, t)
+    by_pcr = {pcr: t for (_, pcr), t in ins.items()}
+    knots = []
+    for t, pcr, u in sorted({(by_pcr[pcr], pcr, (seq - isn) % capture.SEQ_MOD)
+                             for _, seq, pcr in capture.srt_front_pcrs(src) if pcr in by_pcr}):
+        if not knots or (t > knots[-1][0] and u > knots[-1][2]):
+            knots.append((t, pcr, u))
+    if len(knots) < 2:
+        return dict(error='fewer than two PCRs at the front of SRT payloads')
+    rate = (knots[-1][2] - knots[0][2]) / (knots[-1][0] - knots[0][0])
+    segs = [(seg, [k[1] for k in seg]) for seg in pcr_segments(knots)]
+    kt = [k[0] for k in knots]
+
+    def seq_at(t, pcr=None):
+        """On the PCR within a continuous stretch (input arrives in bursts, its PCR is regular), else on time."""
+        for seg, ps in segs if pcr is not None else ():
+            if seg[0][0] - NS <= t <= seg[-1][0] + NS and ps[0] - PCR_HZ <= pcr <= ps[-1] + PCR_HZ:
+                if len(seg) == 1:
+                    return round(seg[0][2] + (pcr - ps[0]) / PCR_HZ * NS * rate)
+                i = min(max(bisect.bisect_right(ps, pcr), 1), len(seg) - 1)
+                (_, pa, ua), (_, pb, ub) = seg[i - 1], seg[i]
+                return round(ua + (ub - ua) * (pcr - pa) / (pb - pa))
+        i = bisect.bisect_right(kt, t)
+        if 0 < i < len(knots):
+            (ta, _, ua), (tb, _, ub) = knots[i - 1], knots[i]
+            return round(ua + (ub - ua) * (t - ta) / (tb - ta))
+        ta, _, ua = knots[0] if i == 0 else knots[-1]
+        return round(ua + (t - ta) * rate)
+
+    units, rebuilt = [], 0
+    for k, t in sorted(((k, t) for k, t in ins.items() if w0 <= t < w1), key=lambda x: x[1]):
+        g = got.get(seq_at(t, k[1]))
+        if g is None and k in outs:
+            g, rebuilt = t + off, rebuilt + 1
+        units.append((t + off, g))
+    pkts = [(sent.get(u), got.get(u)) for u in range(seq_at(w0), seq_at(w1))]
+    never = sum(1 for t, g in pkts if t is None or g is None)
+    return dict(owd_ms=r3(owd / 1e6), clock_offset_ms=r3(off / 1e6), pcr_anchors=len(knots),
+                pcr_units={str(d): counted(late_count(units, owd + d * 1e6), len(units)) for d in budgets},
+                packets={str(d): counted(sum(1 for t, g in pkts if t is None or g is None or g - t > owd + d * 1e6),
+                                         len(pkts)) for d in budgets},
+                never_arrived=counted(never, len(pkts)), rebuilt_units=rebuilt)
+
+
+def pcr_segments(knots):
+    """(t, pcr, seq) knots split where the PCR steps back or drifts from the tap's clock by over a second."""
+    segs = [[knots[0]]]
+    for a, b in zip(knots, knots[1:]):
+        if b[1] <= a[1] or abs((b[1] - a[1]) / PCR_HZ - (b[0] - a[0]) / NS) > 1:
+            segs.append([])
+        segs[-1].append(b)
+    return segs
+
+
+def unit_rate(ins, w0, w1, seconds):
+    """Input units in the window against those the run's seconds imply at the source's PCR interval."""
+    by_pid = {}
+    for (pid, pcr), t in ins.items():
+        by_pid.setdefault(pid, []).append((t, pcr))
+    if not by_pid:
+        return None
+    seq = sorted(max(by_pid.values(), key=len))
+    steps = [b - a for (_, a), (_, b) in zip(seq, seq[1:]) if b > a]
+    if not steps:
+        return None
+    expected = int(seconds / (statistics.median(steps) / PCR_HZ))
+    observed = sum(1 for t in ins.values() if w0 <= t < w1)
+    return dict(observed=observed, expected=expected, ratio=r3(observed / expected) if expected else None)
+
+
 def frame_log(run):
     """{sha1: frame} from the subscriber's frame logs, one per connection."""
     out = {}
@@ -241,8 +479,7 @@ def loc_metrics(run, meta, w0, w1, budgets):
     first = live_anchor(sorted(((f['t_first'], outs[k]['t_last'] if k in outs else None) for k, f in ins.items()
                                 if f['t_first'] < w1), key=lambda x: x[0]))
     if first:
-        res['anchor_delay_ms'] = r3((first[1] - first[0]) / 1e6)
-        res['late_or_lost_pct'] = late_or_lost(units, first[1] - first[0], budgets)
+        anchor_fields(res, units, first, owd_ns(meta), budgets, True)
         res['playout'] = {str(b): playout_breaks(units, first, b, meta['break_ms']) for b in meta['playout_ms']}
     return res
 
@@ -342,12 +579,53 @@ def queue_fill(run):
     return out
 
 
+def restarts(path):
+    return sum(1 for line in path.read_text(errors='replace').splitlines() if '[harness]' in line and 'reconnecting' in line)
+
+
 def reconnections(run):
-    """Receiver restarts the lane's reconnect loop logged."""
-    n = 0
-    for p in run.glob('*.log'):
-        n += sum(1 for line in p.read_text(errors='replace').splitlines() if '[harness]' in line and 'reconnecting' in line)
-    return n
+    """Receiver restarts the lane's reconnect loop logged, the extra viewers' apart."""
+    return sum(restarts(p) for p in run.glob('*.log') if not VIEWER_LOG.fullmatch(p.name))
+
+
+def viewer_received(run, name):
+    """What a viewer received over its life: TS bytes, or a LOC viewer's video objects; None without a count."""
+    f = run / f'{name}.bytes'
+    if f.is_file():
+        text = f.read_text().strip()
+        return int(text) if text.isdigit() else None
+    total = None
+    for path in run.glob(f'{name}-analyze-*.csv'):
+        video = [r for r in rows(path) if 'video' in (r.get('track') or '') and (r.get('objects') or '').isdigit()]
+        final = [r for r in video if r['kind'] == 'summary']
+        total = (total or 0) + sum(int(r['objects']) for r in final or video)
+    return total
+
+
+def viewer_stats(run, meta, w0, w1, frames):
+    """The extra viewers: how many received the stream, which did not, and their restarts. Each must have received
+    VIEWER_FLOOR of what the window held, or of what the measured subscriber got when an impaired publisher hop
+    held both back: non-null TS bytes, or frames (`frames`, the LOC lane's metrics)."""
+    v = meta['viewers']
+    if frames is None:
+        held, got = (ts_counts(run, name, w0, w1)['packets'] * 188 for name in ('in', 'raw'))
+    else:
+        held = frames['frames']
+        got = held - frames['missing']
+    floor = max(1, int(VIEWER_FLOOR * min(held, got)))
+    received = {f'viewer{i}': viewer_received(run, f'viewer{i}') for i in range(2, v['n'] + 2)}
+    short = [name for name, n in received.items() if n is None or n < floor]
+    logs = [p for p in run.glob('*.log') if VIEWER_LOG.fullmatch(p.name)]
+    return dict(n=v['n'], received=v['n'] - len(short), short=short, unit='TS bytes' if frames is None else 'video frames',
+                floor=floor, least=min((n or 0 for n in received.values()), default=None),
+                restarts=sum(map(restarts, logs)), up_s=v.get('up_s'), late=bool(v.get('late')))
+
+
+def viewers_text(v):
+    if not v:
+        return ''
+    text = f", {v['received']}/{v['n']} viewers received the stream, {v['restarts']} viewer restarts"
+    return text + (f" (viewers up only {v['up_s']} s after the source)" if v['late'] else '')
 
 
 def protocol_stats(run, lane):
@@ -500,12 +778,19 @@ def analyze(run_dir):
     out = dict(label=meta['label'], lane=meta['lane'], variant=meta['variant'], profile=meta['profile_id'],
                repeat=meta['repeat'], placement=meta['placement'], source=meta['source']['tier'],
                seconds=meta['seconds'], budgets_ms=budgets, exit=meta.get('exit'))
+    c = cpu.compact(meta.get('cpu'))
+    if c:
+        out['cpu'] = c
     if w0 is None:
         out['error'] = 'the source tap saw nothing'
         out['verdict'] = 'FAIL'
         return out
     in_counts = {}
     ins = pcrs(run, 'in', in_counts)
+    rate = unit_rate(ins, w0, w1, meta['seconds'])
+    if rate:
+        out['units'] = rate
+        out['short_run'] = bool(rate['expected']) and rate['observed'] < SHORT_RUN * rate['expected']
     out['source'] = dict(out['source'] if isinstance(out['source'], dict) else {'tier': out['source']},
                          in_datagrams=insum.get('datagrams'), in_cc_errors=insum.get('cc_errors'))
     if meta['lane'] == 'moqt-aiomoqt-loc' and 'raw' not in meta.get('taps', []):
@@ -526,6 +811,10 @@ def analyze(run_dir):
                 out['outputs']['raw']['playout'] = {str(b): playout_breaks(raw_units, first, b, meta['break_ms'])
                                                     for b in meta['playout_ms']}
         main = next((out['outputs'][n] for n in meta.get('taps', []) if n != 'raw'), None) or {}
+        if meta['lane'] == 'srt':
+            sp = srt_pcap(run, meta, ins, w0, w1, budgets, owd_ns(meta), pcrs(run, 'out'))
+            if sp:
+                out['srt_pcap'] = sp
     out['impairment'] = impairment(meta, run)
     w = wire(meta, run, w0, w1, insum.get('first_ns'), (out.get('outputs') or {}).get('raw') or main)
     if w:
@@ -541,21 +830,59 @@ def analyze(run_dir):
         out['clock_sync'] = sync
         out['clock_disturbed'] = out['clock_disturbed'] or sync['disturbed']
     out['analyser'] = analyser(run)
+    if (meta.get('viewers') or {}).get('n'):
+        out['viewers'] = viewer_stats(run, meta, w0, w1, out.get('frames'))
     out['verdict'] = verdict(out, main, meta)
     return out
 
 
 def verdict(out, main, meta):
-    """lan must read zero errors; other profiles only fail on no delivery."""
+    """lan must read zero errors; other profiles only fail on no delivery, to the measured subscriber or to an
+    extra viewer, and on viewers that were not up when the window opened."""
     frames = main.get('frames')
     delivered = (main.get('delay_ms') or {}).get('n') or (isinstance(frames, int) and frames > (main.get('missing') or 0))
-    if not delivered:
+    v = out.get('viewers')
+    if not delivered or v and (v['short'] or v['late']):
         return 'FAIL'
     if meta['profile_id'] == 'lan':
         clean = (main.get('pcr_missing', main.get('missing', 0)) == 0 and not (main.get('ts') or {}).get('cc_errors')
                  and not (main.get('breaks') or {}).get('count'))
         return 'PASS' if clean else 'FAIL'
     return 'OK'
+
+
+def scored(pcts, late=None, total=None):
+    """'D: pct% (late/total)' per D; counts left out when the summary has none."""
+    if not pcts:
+        return '-'
+    parts = []
+    for d, v in pcts.items():
+        if isinstance(v, dict):
+            v, n, total_d = v.get('pct'), v.get('late'), v.get('total')
+        else:
+            n, total_d = (late or {}).get(d), total
+        parts.append(f'{d}: {v}%' + (f' ({n}/{total_d})' if n is not None and total_d else ''))
+    return ' '.join(parts)
+
+
+def lossless(p):
+    if not p:
+        return ''
+    keys = [k for k in p if isinstance(p[k], dict)]
+    return ', lossless ' + ' '.join(f"{k}: {p[k]['lossless_pct']}% ({p[k]['lossless']}/{p[k]['total']}, longest damaged "
+                                   f"{p[k]['longest_damaged_s']} s)" for k in keys)
+
+
+def started(outputs):
+    """Every output's first byte and picture, marked as taken on arrival or after the receive buffer."""
+    parts = []
+    for name, o in outputs.items():
+        st = o.get('start')
+        if st:
+            where = 'on arrival' if name in ARRIVAL_TAPS else 'after the receive buffer'
+            skipped = f" after {st['skipped_pictures']} skipped" if st['skipped_pictures'] else ''
+            parts.append(f"{name} ({where}) {st['ttfb_ms']}/{st['ttff_ms']} ms{skipped}")
+    return ', first byte/picture ' + ', '.join(parts) if parts else ''
 
 
 def line(s):
@@ -566,6 +893,7 @@ def line(s):
         return f"{head} {s['error']}"
     w = s.get('wire')
     wire_txt = f", wire fwd/rev {w['fwd_ratio']}/{w['rev_ratio']}x src" if w else ''
+    flags = f"{'  CLOCK' if s.get('clock_disturbed') else ''}{'  SHORT' if s.get('short_run') else ''}"
     main = None
     if 'outputs' in s:
         name = next((n for n in s['outputs'] if n != 'raw'), None)
@@ -574,16 +902,30 @@ def line(s):
         d = main['delay_ms']
         # Late or lost comes from raw arrivals when there are any, so a playout buffer adds nothing to D.
         raw = s['outputs'].get('raw')
-        llol = (raw or main).get('late_or_lost_pct') or {}
-        return (f"{head} {name}: delay p50/p99/max {d['p50']}/{d['p99']}/{d['max']} ms, PCR lost {main['pcr_lost_pct']}%, "
+        sc = raw or main
+        lost_n = f" ({main['pcr_missing']}/{main['pcrs']})" if 'pcrs' in main else ''
+        text = (f"{head} {name}: delay p50/p99/max {d['p50']}/{d['p99']}/{d['max']} ms, PCR lost {main['pcr_lost_pct']}%{lost_n}, "
                 f"breaks {main['breaks']['count']} (longest {main['breaks']['longest_ms']} ms), "
-                f"cc {(main.get('ts') or {}).get('cc_errors')}, late|lost@D{' (raw)' if raw else ''} {llol}{wire_txt}  {s['verdict']}"
-                f"{'  CLOCK' if s.get('clock_disturbed') else ''}")
+                f"cc {(main.get('ts') or {}).get('cc_errors')}, late|lost@D{' (raw)' if raw else ''} "
+                f"{scored(sc.get('late_or_lost_pct'), sc.get('late_or_lost_n'), sc.get('pcrs'))}")
+        if 'anchor_offset_ms' in sc:
+            text += f", anchor {sc['anchor_offset_ms']:+} ms over owd"
+        if sc.get('late_or_lost_abs'):
+            text += f", owd+D {scored(sc['late_or_lost_abs'])}"
+        sp = s.get('srt_pcap') or {}
+        if sp.get('pcr_units'):
+            text += f", pcap owd+D {scored(sp['pcr_units'])}"
+        text += lossless(sc.get('pictures') or main.get('pictures'))
+        text += started(s['outputs'])
+        return f'{text}{wire_txt}{viewers_text(s.get("viewers"))}{cpu.text(s.get("cpu"))}  {s["verdict"]}{flags}'
     f = s.get('frames') or {}
-    return (f"{head} frames {f.get('frames')} missing {f.get('missing_pct')}%, key p50/p99 "
+    missing_n = f" ({f.get('missing', 0) + f.get('broken', 0)}/{f.get('frames')})" if f.get('frames') else ''
+    abs_txt = f", owd+D {scored(f['late_or_lost_abs'])}" if f.get('late_or_lost_abs') else ''
+    return (f"{head} frames {f.get('frames')} missing {f.get('missing_pct')}%{missing_n}, key p50/p99 "
             f"{(f.get('key_delay_ms') or {}).get('p50')}/{(f.get('key_delay_ms') or {}).get('p99')} ms, other "
             f"{(f.get('other_delay_ms') or {}).get('p50')}/{(f.get('other_delay_ms') or {}).get('p99')} ms, "
-            f"late|lost@D {f.get('late_or_lost_pct')}{wire_txt}  {s['verdict']}{'  CLOCK' if s.get('clock_disturbed') else ''}")
+            f"late|lost@D {scored(f.get('late_or_lost_pct'), f.get('late_or_lost_n'), f.get('frames'))}{abs_txt}"
+            f"{wire_txt}{viewers_text(s.get('viewers'))}{cpu.text(s.get('cpu'))}  {s['verdict']}{flags}")
 
 
 def main(paths):
@@ -595,6 +937,10 @@ def main(paths):
             s = analyze(run)
             (run / 'summary.json').write_text(json.dumps(s, indent=1) + '\n')
             print(line(s))
+            if s.get('short_run'):
+                u = s['units']
+                print(f"warning: {s['label']}: short run, {u['observed']} of {u['expected']} expected units",
+                      file=sys.stderr)
             if s['verdict'] == 'FAIL':
                 status = 1
     return status

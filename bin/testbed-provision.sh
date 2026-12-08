@@ -49,7 +49,9 @@ SSH="ssh -i $KEY -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15"
 TOOLS=" ${TOOLS:-aiomoqt moqbench} "
 if [[ $RELAY_LIST == 0 ]]; then RELAY_LIST=none; fi
 has() { [[ $TOOLS == *" $1 "* ]]; }
-LOADHOSTS=("${CLIENTS[@]}" ${PROBES[@]+"${PROBES[@]}"})
+LOADHOSTS=(${CLIENTS[@]+"${CLIENTS[@]}"} ${PROBES[@]+"${PROBES[@]}"})
+# In a fabric across regions every relay host also runs subscribers.
+TOOLHOSTS=("$RELAY"); [[ ${ACROSS_REGIONS:-} ]] && TOOLHOSTS=("${RELAYS[@]}")
 # Clients pull the tooling from the relay. Same-region that is the private
 # address; cross-region there is no shared private network, so RELAY_PRIV is
 # overridable and set to the relay's public address instead.
@@ -78,6 +80,7 @@ AIOMOQT_SPEC="aiomoqt==$AIOMOQT_VERSION"
 # tools run cannot shadow it.
 AIOMOQT_SRC=${AIOMOQT_SRC:-}
 AIOMOQT_PYTHON=${AIOMOQT_PYTHON:-3.13}
+AIOMOQT_IMAGE=${AIOMOQT_IMAGE:-}
 [[ $AIOMOQT_SRC == 1 ]] && AIOMOQT_SRC=origin/gmarzot-0.15.0
 AIOPQUIC_SRC=${AIOPQUIC_SRC:-origin/gmarzot-0.8.0}
 if [[ -n $AIOMOQT_SRC && -n $AIOMOQT_WHEEL ]]; then
@@ -128,7 +131,7 @@ done; wait
 #    root leaves the venv unusable by anyone else. Reinstalled when the pinned
 #    version changes, not just when the venv is missing.
 aiomoqt_jobs=()
-has aiomoqt && for H in "$RELAY" "${LOADHOSTS[@]}"; do
+has aiomoqt && for H in "${TOOLHOSTS[@]}" "${LOADHOSTS[@]}"; do
   { [[ -z $AIOMOQT_WHEEL ]] || scp -q -i "$KEY" "$AIOMOQT_WHEEL" "$RUSER@$H":"$AIOMOQT_SPEC"
   if [[ -n $AIOMOQT_INSTALL_SCRIPT ]]; then
     scp -q -i "$KEY" "$AIOMOQT_INSTALL_SCRIPT" "$RUSER@$H":/tmp/testbed-aiomoqt-install.sh

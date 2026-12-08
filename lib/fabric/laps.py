@@ -12,7 +12,7 @@ import shlex
 import uuid
 
 from fabric import topology
-from fabric.adapter import Adapter
+from fabric.adapter import Adapter, Unsupported
 
 PEERING_PORT = 33434
 CLIENT_PORT = 33435
@@ -63,7 +63,8 @@ class Laps(Adapter):
         return {'image': image, 'entrypoint': ['sleep'], 'command': ['infinity'], 'init': True}
 
     def call(self, fab, node, *methods):
-        """One lapsAdmin call: {t0, t1, status (200 ok, 0 failed), body (the JSON document)}."""
+        """One lapsAdmin call: {t0, t1, status (200 ok, 400 the relay answered with an error, 0 no answer), body (the
+        JSON document)}."""
         argv = ['--uri', f'moq://127.0.0.1:{CLIENT_PORT}', '--endpoint-id', f'mb-admin-{uuid.uuid4().hex[:8]}',
                 *methods]
         # lapsAdmin on PATH (an admin image), else where the builder stage leaves it.
@@ -71,10 +72,13 @@ class Laps(Adapter):
         r = fab.sidecar_exec(node, cmd)
         try:
             doc = json.loads(r['out'])
-            ok = r['rc'] == 0 and 'results' in doc
+            results = doc.get('results') or {}
+            # lapsAdmin reports its own timeout as an error too, but without the relay's node_id.
+            refused = 'node_id' in doc and any(isinstance(x, dict) and 'error' in x for x in results.values())
+            status = 400 if refused else 200 if r['rc'] == 0 and 'results' in doc else 0
         except ValueError:
-            doc, ok = None, False
-        return {'t0': r['t0'], 't1': r['t1'], 'status': 200 if ok else 0,
+            doc, status = None, 0
+        return {'t0': r['t0'], 't1': r['t1'], 'status': status,
                 'body': json.dumps(doc) if doc is not None else r['out']}
 
     def ready(self, fab, node):
@@ -108,6 +112,8 @@ class Laps(Adapter):
         return host, PEERING_PORT
 
     def peer_add(self, fab, node, peer, metric=None, host=None):
+        if host and '://' in host:
+            raise Unsupported(f'{self.name}: peer.add with a URL host (lapsAdmin refuses it before the relay is asked)')
         target = f'{host or fab.link_address(node, peer)}:{PEERING_PORT}' + (f':{metric}' if metric is not None else '')
         return self.call(fab, node, 'add-peer', target)
 

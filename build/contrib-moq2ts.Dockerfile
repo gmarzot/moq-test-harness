@@ -1,9 +1,9 @@
 # moq2ts lane: the moq2ts-cli publisher (built against a pinned moqxr) and the
 # moq5-based moq2ts-receiver, both from pinned commits.
 FROM ubuntu:26.04
-ARG MOQ2TS_REF=5e7b72eedadf7623b0ffee87785a9e333a06e1b5
-ARG MOQXR_REF=v0.4.18
-ARG MOQ5_REF=6594c13e7b974926f9238718551bafa2a8cd8cb3
+ARG MOQ2TS_REF=9a30a2bcf7377d40d1fec7ca7cbf2c5d5514a8ba
+ARG MOQXR_REF=v0.4.25
+ARG MOQ5_REF=573955c166c999d35886ca34cbe2f05fbc1c4de2
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates git build-essential cmake ninja-build pkg-config patch \

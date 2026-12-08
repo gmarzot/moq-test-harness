@@ -1,0 +1,89 @@
+description = "The demo: video while path costs change, ten minutes. As video-metric, with a change every minute, so a presenter has time to talk over each. The ingest relay makes its direct session to the egress relay cheaper or dearer, each time near a group's end."
+mode        = "stream"
+publisher   = "ingest"
+subscribers = ["all"]
+video       = true
+sub_start_s = 2
+peering_poll_s = 1
+relay_events = true
+
+[[event]]
+at_s   = 60
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 100
+expect = "hitless"
+label  = "onto the direct link"
+
+[[event]]
+at_s   = 120
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 300
+expect = "hitless"
+label  = "back through the transit relay"
+
+[[event]]
+at_s   = 180
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 100
+expect = "hitless"
+label  = "onto the direct link"
+
+[[event]]
+at_s   = 240
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 300
+expect = "hitless"
+label  = "back through the transit relay"
+
+[[event]]
+at_s   = 300
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 100
+expect = "hitless"
+label  = "onto the direct link"
+
+[[event]]
+at_s   = 360
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 300
+expect = "hitless"
+label  = "back through the transit relay"
+
+[[event]]
+at_s   = 420
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 100
+expect = "hitless"
+label  = "onto the direct link"
+
+[[event]]
+at_s   = 480
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 300
+expect = "hitless"
+label  = "back through the transit relay"
+
+[[event]]
+at_s   = 540
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 100
+expect = "hitless"
+label  = "onto the direct link"

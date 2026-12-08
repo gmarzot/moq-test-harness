@@ -1,0 +1,8 @@
+description = "Example: video through a fabric across regions for browsers to watch, with the path moving every minute for ten. Run with moqbench fabric run oci-regions example-regions-video."
+requires    = { relay = 3, subscriber = 1, probe = 1 }
+
+[[test]]
+type     = "fabric"
+scenario = "video-demo"
+topology = "full"
+seconds  = 600

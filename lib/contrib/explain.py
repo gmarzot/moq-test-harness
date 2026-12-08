@@ -17,14 +17,13 @@ only qlog is moved, by its first Initial against the src pcap. Standard library 
 """
 import bisect
 import datetime
-import gzip
 import json
 from pathlib import Path
 import re
 import statistics
-import struct
 
 from contrib import report
+from contrib.capture import anchor_pcr, ip4, opener, pcap, read_bytes, srt_data
 from fabric.report import pct, r3
 
 NS = report.NS
@@ -43,59 +42,32 @@ PAD_NS = 50 * MS        # half a qdisc sample period, added around delay windows
 
 # ---------------------------------------------------------------- inputs
 
-def opener(path):
-    p = Path(path)
-    for cand in (p, p.with_name(p.name + '.gz')):
-        if cand.is_file():
-            return cand
-    return None
-
-
-def read_bytes(path):
-    with (gzip.open(path, 'rb') if str(path).endswith('.gz') else open(path, 'rb')) as f:
-        return f.read()
-
-
-def pcap(path):
-    """(t_ns, src ip, dst ip, sport, dport, udp length, payload prefix) of each IPv4/UDP packet of an Ethernet pcap."""
-    d = read_bytes(path)
-    if len(d) < 24:
-        return
-    magic = d[:4]
-    end = '<' if magic in (b'\xd4\xc3\xb2\xa1', b'\x4d\x3c\xb2\xa1') else '>'
-    frac = 1 if magic in (b'\x4d\x3c\xb2\xa1', b'\xa1\xb2\x3c\x4d') else 1000
-    hdr = struct.Struct(end + 'IIII')
-    i = 24
-    while i + 16 <= len(d):
-        sec, sub, incl, _ = hdr.unpack_from(d, i)
-        i += 16
-        pkt = d[i:i + incl]
-        i += incl
-        if len(pkt) < 42 or pkt[12:14] != b'\x08\x00' or pkt[23] != 17:
-            continue
-        ihl = (pkt[14] & 15) * 4
-        u = 14 + ihl
-        if len(pkt) < u + 8:
-            continue
-        sport, dport, ulen = struct.unpack_from('>HHH', pkt, u)
-        yield sec * NS + sub * frac, pkt[26:30], pkt[30:34], sport, dport, ulen, pkt[u + 8:]
-
-
-def ip4(s):
-    return bytes(int(x) for x in s.split('.'))
-
-
 QLOG_REF = re.compile(r'"reference_time"\s*:\s*"?(\d+)')
 QLOG_UNITS = re.compile(r'"time_units"\s*:\s*"(\w+)"')
 QLOG_TYPE = re.compile(r'"vantage_point"\s*:\s*\{[^}]*"type"\s*:\s*"(\w+)"')
 QLOG_PEER = {'client': re.compile(r'"datagram_sent",\s*\{[^}]*"addr_to"\s*:\s*\{\s*"ip_v4"\s*:\s*"([\d.]+)"'),
              'server': re.compile(r'"datagram_received",\s*\{[^}]*?"addr_from"\s*:\s*\{\s*"ip_v4"\s*:\s*"([\d.]+)"')}
+# qlog 0.4: reference_time holds an ISO epoch, times are float ms, events are {time, name, data},
+# the peer is in tuple_assigned.
+QLOG_EPOCH = re.compile(r'"reference_time"\s*:\s*\{[^}]*"epoch"\s*:\s*"([^"]+)"')
+QLOG_TUPLE_PEER = re.compile(r'"tuple_remote"\s*:\s*\{\s*"address_v4"\s*:\s*\{\s*"ip"\s*:\s*"([\d.]+)"')
+QLOG_METRICS = {'cwnd': 'cwnd', 'congestion_window': 'cwnd', 'bytes_in_flight': 'bytes_in_flight',
+                'pacing_rate': 'pacing_rate', 'smoothed_rtt': 'smoothed_rtt'}
 
 
 def qlog_head(text):
     """(reference time ns, vantage type, peer ip, ns per time unit) of a picoquic qlog."""
-    ref, units, vt = QLOG_REF.search(text), QLOG_UNITS.search(text[:4096]), QLOG_TYPE.search(text[:4096])
-    if not ref or not vt:
+    vt = QLOG_TYPE.search(text[:4096])
+    if not vt:
+        return None
+    ep = QLOG_EPOCH.search(text[:4096])
+    if ep:
+        d = datetime.datetime.fromisoformat(ep[1].replace('Z', '+00:00'))
+        ref = (d - datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)) // datetime.timedelta(microseconds=1) * 1000
+        m = QLOG_TUPLE_PEER.search(text, 0, 1 << 20)
+        return ref, vt[1], m[1] if m else None, MS
+    ref, units = QLOG_REF.search(text), QLOG_UNITS.search(text[:4096])
+    if not ref:
         return None
     scale = 1000 if not units or units[1] == 'us' else MS
     peer = QLOG_PEER.get(vt[1])
@@ -122,6 +94,9 @@ def qlog_events(text):
             return
         if isinstance(ev, list) and len(ev) >= 4:
             yield ev
+        elif isinstance(ev, dict) and 'name' in ev and 'time' in ev:
+            cat, _, name = ev['name'].partition(':')
+            yield [ev['time'], cat, name, ev.get('data') or {}]
 
 
 class Conn:
@@ -132,23 +107,28 @@ class Conn:
         self.ref, self.vantage, self.peer, scale = head
         self.sent = []       # (t, pn, size, [(stream, offset, length)])
         self.lost = []       # (t, pn)
-        self.metrics = []    # (t, cwnd, bytes_in_flight, pacing_rate, smoothed_rtt), carried forward
+        self.metrics = []    # (t, cwnd, bytes_in_flight, pacing_rate b/s, smoothed_rtt), carried forward
         self.cc_changes = []
         self.initial_t = None
         last = dict(cwnd=None, bytes_in_flight=None, pacing_rate=None, smoothed_rtt=None)
+        rtt_us = 1000 if scale == MS else 1     # smoothed_rtt is in the trace's time unit
         for rel, _, name, data in qlog_events(text):
-            t = self.ref + int(rel) * scale
+            t = self.ref + int(float(rel) * scale)
             if name == 'packet_sent':
-                frames = [(f['id'], f.get('offset', 0), f.get('length', 0)) for f in data.get('frames') or ()
-                          if f.get('frame_type') == 'stream']
+                frames = [(f.get('id', f.get('stream_id')), f.get('offset', 0),
+                           f.get('length', (f.get('raw') or {}).get('length', 0)))
+                          for f in data.get('frames') or () if f.get('frame_type') == 'stream']
                 h = data.get('header') or {}
-                self.sent.append((t, h.get('packet_number'), h.get('packet_size', 0), frames))
-                if self.initial_t is None and data.get('packet_type') == 'initial':
+                size = h.get('packet_size') or (data.get('raw') or {}).get('length', 0)
+                self.sent.append((t, h.get('packet_number'), size, frames))
+                if self.initial_t is None and 'initial' in (data.get('packet_type'), h.get('packet_type')):
                     self.initial_t = t
             elif name == 'packet_lost':
-                self.lost.append((t, data.get('packet_number')))
-            elif name == 'metrics_updated':
-                last.update({k: v for k, v in data.items() if k in last})
+                self.lost.append((t, data.get('packet_number', (data.get('header') or {}).get('packet_number'))))
+            elif name in ('metrics_updated', 'recovery_metrics_updated'):
+                last.update({QLOG_METRICS[k]: v for k, v in data.items() if k in QLOG_METRICS})
+                if 'smoothed_rtt' in data:
+                    last['smoothed_rtt'] = data['smoothed_rtt'] * rtt_us
                 self.metrics.append((t, last['cwnd'], last['bytes_in_flight'], last['pacing_rate'], last['smoothed_rtt']))
             elif name == 'congestion_state_updated':
                 self.cc_changes.append(t)
@@ -253,21 +233,6 @@ def anchor_qlog(conns, src_pkts, meta):
     first = next((t for t, _, d, _, _, _, pay in src_pkts if d in dst_ips and pay and pay[0] & 0xF0 == 0xC0), None)
     t_q = min((c.initial_t for c in conns if c.initial_t is not None), default=None)
     return (first - t_q, t_q) if first is not None and t_q is not None else None
-
-
-def anchor_pcr(src_pkts, ins):
-    """SRT carries TS in the clear: a PCR at the front of a datagram leaves the sender just after the input tap saw it."""
-    by_pcr = {pcr: t for (_, pcr), t in ins.items()}
-    best = None
-    for t, _, _, _, _, _, pay in src_pkts:
-        ts = pay[16:]
-        if len(ts) < 12 or pay[0] & 0x80 or ts[0] != 0x47 or not ts[3] & 0x20 or ts[4] < 7 or not ts[5] & 0x10:
-            continue
-        b = ts[6:12]
-        pcr = ((b[0] << 25) | (b[1] << 17) | (b[2] << 9) | (b[3] << 1) | (b[4] >> 7)) * 300 + (((b[4] & 1) << 8) | b[5])
-        if pcr in by_pcr and (best is None or t - by_pcr[pcr] < best[0]):
-            best = (t - by_pcr[pcr], by_pcr[pcr])
-    return best
 
 
 def anchor_arrival(run):
@@ -526,19 +491,15 @@ class Evidence:
 
     def srt_losses(self, src_pkts, dst_pkts):
         """Losses by SRT sequence number: a first copy that never reached dst; repair runs from its due arrival to
-        the first retransmitted copy (R flag) at dst."""
-        def data(pay):
-            if len(pay) < 16 or pay[0] & 0x80:
-                return None
-            seq, word = struct.unpack_from('>II', pay)
-            return seq & 0x7FFFFFFF, (word >> 26) & 1
+        the first retransmitted copy (R flag) at dst. Packet-filter (FEC) packets reuse data sequence numbers and
+        are left out."""
         first, got = {}, {}
         for t, _, _, _, _, _, pay in src_pkts:
-            d = data(pay)
+            d = srt_data(pay)
             if d and not d[1]:
                 first.setdefault(d[0], t)
         for t, _, _, _, _, _, pay in dst_pkts:
-            d = data(pay)
+            d = srt_data(pay)
             if d:
                 got.setdefault(d[0], []).append((t, d[1]))
         floor = getattr(self, 'owd_floor', self.rtt_ns // 2)
@@ -602,7 +563,7 @@ class Evidence:
         return dict(cwnd_min=min(cw) if cw else None, cwnd_max=max(cw) if cw else None,
                     bytes_in_flight_max=max(bif) if bif else None,
                     cwnd_limited_share=r3(sum(1 for m in limited if m[2] >= 0.9 * m[1]) / len(limited)) if limited else None,
-                    pacing_mbit_min=r3(min(pace) * 8 / 1e6) if pace else None,
+                    pacing_mbit_min=r3(min(pace) / 1e6) if pace else None,
                     srtt_ms_max=r3(max(rtt) / 1000) if rtt else None,
                     cc_state_changes=sum(1 for c in self.conns for t in c.cc_changes if t0 <= t <= t1))
 
@@ -775,7 +736,7 @@ def arm(e):
 def folder_md(explained, title):
     """explain.md for a results folder: per profile, lanes and arms by D, and where SRT beat a MoQT arm."""
     lines = [f'# Late-or-lost by cause: {title}', '',
-             'Each cell: late-or-lost % at D, then the share of it by cause (% of the late units).', '']
+             'Each cell: late-or-lost % at D (late units / units), then the share of it by cause (% of the late units).', '']
     good = [e for e in explained if 'totals' in e]
     for prof in sorted({e['profile'] for e in good}):
         runs = [e for e in good if e['profile'] == prof]
@@ -816,7 +777,7 @@ def cell(late, n, by):
     if not n:
         return '—'
     parts = ', '.join(f'{SHORT[c]} {share(k, late)}' for c, k in sorted(by.items(), key=lambda x: -x[1]) if k)
-    return f'{100 * late / n:.1f}' + (f' ({parts})' if parts else '')
+    return f'{100 * late / n:.1f} ({late}/{n})' + (f' ({parts})' if parts else '')
 
 
 def share(k, n):
@@ -840,7 +801,7 @@ def compare(arms, agg, budgets):
                 continue
             extra = {c: m_by.get(c, 0) - s_by.get(c, 0) for c in CAUSES}
             top = [f'{c} {v:+d}' for c, v in sorted(extra.items(), key=lambda x: -x[1]) if v > 0][:3]
-            out.append(f'- D={d}: SRT {100 * s_late / s_n:.1f}% vs {k} {100 * m_late / m_n:.1f}% '
+            out.append(f'- D={d}: SRT {100 * s_late / s_n:.1f}% ({s_late}/{s_n}) vs {k} {100 * m_late / m_n:.1f}% ({m_late}/{m_n}) '
                        f'({m_late - s_late:+d} late units, {100 * (m_late / m_n - s_late / s_n):+.1f} pts); '
                        f"MoQT's dominant causes: {', '.join(top) or 'none above SRT'} "
                        f'(SRT: {fmt_by(s_by)}; {k}: {fmt_by(m_by)})')

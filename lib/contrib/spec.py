@@ -2,10 +2,12 @@
 
 A contribution deployment names a provider and its nodes: three namespaces (src, wan, dst) on one
 Docker host, or two VMs (src, dst) reached over ssh, each with the address its peer dials; a suite lists
-lanes, profiles and the parameters to sweep; a scenario sets the run shape (length, join window,
-source mode). Each file is found over the MOQBENCH_CONFIG folders, like every other config.
+lanes, profiles and the parameters to sweep, and may declare file sources (recorded TS files) by name;
+a scenario sets the run shape (length, join window, source mode). Each file is found over the
+MOQBENCH_CONFIG folders, like every other config.
 """
 import ipaddress
+import re
 
 import config
 
@@ -22,9 +24,11 @@ PLACEMENTS = ('last-mile', 'first-mile')
 RELAYS = {'moqx': 'bbr2', 'aiomoqt': 'bbr', 'none': None}
 TEST_KEYS = {'type', 'lanes', 'profiles', 'source', 'scenario', 'repeats', 'placement', 'rtt_multiples',
              'rtt_floor_ms', 'budgets_ms', 'playout_ms', 'relay_cc', 'pub_cc', 'seconds', 'note', 'suffix',
-             'dual_path', 'ingest', 'pub_timing', 'pub_deadline', 'sub_repair', 'srt_crypto', 'srt_fec', 'relay', 'capture'}
+             'dual_path', 'ingest', 'pub_timing', 'pub_deadline', 'sub_repair', 'srt_crypto', 'srt_fec', 'relay', 'capture',
+             'msfts_packets', 'msfts_subgroup_ms', 'pub_cc_options', 'sub_deadline', 'capture_ts', 'srt_latency_ms',
+             'srt_oheadbw', 'draft', 'subscribers', 'viewer'}
 CAPTURES = ('none', 'headers', 'full')
-SUITE_KEYS = {'description', 'requires', 'test', 'lane'}
+SUITE_KEYS = {'description', 'requires', 'test', 'lane', 'file_source'}
 SCENARIO_KEYS = {'description', 'seconds', 'join_s', 'drain_s', 'source_mode', 'gap_ms', 'break_ms',
                  'calibration_s', 'soak'}
 SCENARIO_DEFAULTS = dict(seconds=300, join_s=10, drain_s=5, source_mode='file', gap_ms=50, break_ms=200,
@@ -33,7 +37,11 @@ TEST_DEFAULTS = dict(source='mpeg2-20m', scenario='standard', repeats=1, placeme
                      rtt_multiples=[2, 3, 4, 6], rtt_floor_ms=20, budgets_ms=[200, 300], playout_ms=[300, 200],
                      relay='moqx', relay_cc=None, pub_cc=['bbr'], dual_path=False, ingest='srt',
                      pub_timing=['none'], pub_deadline=['none'], sub_repair=['none'], srt_crypto=['none'], srt_fec=['none'],
-                     capture='none')
+                     capture='none', msfts_packets=[7], msfts_subgroup_ms=[0], pub_cc_options=['none'],
+                     sub_deadline=['none'], capture_ts=False, srt_latency_ms=['budget'], srt_oheadbw=['auto'],
+                     draft=[18], subscribers=1, viewer='moq2ts')
+MAX_SUBSCRIBERS = 200
+VIEWER_NODE = 'viewers'    # docker only: cpus for the extra subscribers
 
 
 class Deployment:
@@ -63,7 +71,10 @@ class Deployment:
         self.nodes = {}
         for node in data.get('nodes') or []:
             config.only_keys(f'{where}: node {node.get("name", "?")}', node, NODE_KEYS)
-            if node.get('name') not in NAMESPACES:
+            if node.get('name') == VIEWER_NODE and self.provider == 'docker':
+                if not node.get('cpus'):
+                    raise config.ConfigError(f'{where}: node {VIEWER_NODE} needs cpus')
+            elif node.get('name') not in NAMESPACES:
                 raise config.ConfigError(f'{where}: contribution nodes are {", ".join(NAMESPACES)}, not {node.get("name")!r}')
             self.nodes[node['name']] = node
         if self.provider != 'docker':
@@ -96,7 +107,7 @@ def load_deployment(name, root=config.ROOT):
 
 
 class Test:
-    def __init__(self, data, where, lane_opts):
+    def __init__(self, data, where, lane_opts, file_sources=None):
         config.only_keys(where, data, TEST_KEYS)
         if data.get('type') != 'contribution':
             raise config.ConfigError(f'{where}: type must be contribution')
@@ -112,8 +123,10 @@ class Test:
         self.profiles = data.get('profiles') or []
         if not self.profiles:
             raise config.ConfigError(f'{where}: profiles names at least one profile')
-        if self.source not in sources.TIERS:
-            raise config.ConfigError(f'{where}: source is one of {", ".join(sorted(sources.TIERS))}')
+        self.file_sources = file_sources or {}
+        if self.source not in sources.TIERS and self.source not in self.file_sources:
+            raise config.ConfigError(f'{where}: source is one of {", ".join(sorted(sources.TIERS))} or a '
+                                     f'[file_source.<name>] of the suite')
         if self.placement not in PLACEMENTS:
             raise config.ConfigError(f'{where}: placement is last-mile or first-mile')
         if self.relay not in RELAYS:
@@ -134,6 +147,8 @@ class Test:
                                          f'hop in {self.placement}')
         if self.capture not in CAPTURES:
             raise config.ConfigError(f'{where}: capture is one of {", ".join(CAPTURES)}')
+        if not isinstance(self.capture_ts, bool):
+            raise config.ConfigError(f'{where}: capture_ts is true or false')
         if self.ingest not in ('srt', 'stdin'):
             raise config.ConfigError(f'{where}: ingest is srt or stdin')
         if not set(self.pub_timing) <= {'none', 'mapping'}:
@@ -146,11 +161,40 @@ class Test:
             raise config.ConfigError(f'{where}: srt_crypto lists {", ".join(lanes.SRT_CRYPTO)}')
         if not set(self.srt_fec) <= set(lanes.SRT_FEC):
             raise config.ConfigError(f'{where}: srt_fec lists {", ".join(lanes.SRT_FEC)}')
+        if not self.msfts_packets or not all(isinstance(n, int) and 1 <= n <= 5000 for n in self.msfts_packets):
+            raise config.ConfigError(f'{where}: msfts_packets lists TS packets per object, 1-5000')
+        if not self.msfts_subgroup_ms or not all(isinstance(n, int) and 0 <= n <= 1000 for n in self.msfts_subgroup_ms):
+            raise config.ConfigError(f'{where}: msfts_subgroup_ms lists subgroup spans in ms, 0 (one per group)-1000')
+        if not self.pub_cc_options or not all(isinstance(o, str) and re.fullmatch(r'none|[A-Za-z0-9.{}]+', o)
+                                                  for o in self.pub_cc_options):
+            raise config.ConfigError(f'{where}: pub_cc_options lists none or --cc-options strings, {{D}} for the budget')
+        if not set(self.sub_deadline) <= {'none', 'budget'} or not self.sub_deadline:
+            raise config.ConfigError(f'{where}: sub_deadline lists none and/or budget')
+        lo, hi = lanes.SRT_LATENCY_MS
+        if not self.srt_latency_ms or not all(v == 'budget' or int_in(v, lo, hi) for v in self.srt_latency_ms):
+            raise config.ConfigError(f'{where}: srt_latency_ms lists budget and/or latencies in ms, {lo}-{hi}')
+        lo, hi = lanes.SRT_OHEADBW
+        if not self.srt_oheadbw or not all(v == 'auto' or int_in(v, lo, hi) for v in self.srt_oheadbw):
+            raise config.ConfigError(f'{where}: srt_oheadbw lists auto and/or overhead ceilings in percent, {lo}-{hi}')
+        if not self.draft or not all(int_in(d, min(lanes.DRAFTS), max(lanes.DRAFTS)) and d in lanes.DRAFTS for d in self.draft):
+            raise config.ConfigError(f'{where}: draft lists MoQT drafts, of {", ".join(map(str, lanes.DRAFTS))}')
+        if not int_in(self.subscribers, 1, MAX_SUBSCRIBERS):
+            raise config.ConfigError(f'{where}: subscribers is 1-{MAX_SUBSCRIBERS}, the measured subscriber and its '
+                                     'extra viewers')
+        if self.viewer not in lanes.VIEWERS:
+            raise config.ConfigError(f'{where}: viewer is {" or ".join(lanes.VIEWERS)}')
+        if self.subscribers > 1 and not any(lanes.LANES[n].relay and (self.relay != 'none' or not lanes.LANES[n].direct)
+                                            for n in self.lanes):
+            raise config.ConfigError(f'{where}: subscribers > 1 needs a lane that runs a relay')
         config.positive_int(where, 'repeats', self.repeats)
         self.seconds = data.get('seconds')
         self.note = data.get('note', '')
         self.suffix = data.get('suffix', '')
         self.lane_opts = lane_opts
+
+    def file_source(self):
+        """The test's FileSource, unresolved, or None for a synthetic tier."""
+        return self.file_sources.get(self.source)
 
     def budgets(self, rtt_ms):
         """Latency budgets D in ms for a profile: multiples of max(RTT, floor), plus the fixed budgets."""
@@ -159,13 +203,21 @@ class Test:
         return sorted(out)
 
 
+def int_in(v, lo, hi):
+    """v is an integer (not a bool) in [lo, hi]."""
+    return isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi
+
+
 class Suite:
     def __init__(self, name, data, where):
         config.only_keys(where, data, SUITE_KEYS)
         self.name = name
         self.description = data.get('description', '')
         lane_opts = data.get('lane', {})
-        self.tests = [Test(t, f'{where}: test {i}', lane_opts) for i, t in enumerate(data.get('test') or [], 1)]
+        from contrib import sources
+        self.file_sources = sources.parse_file_sources(f'{where}: file_source', data.get('file_source'))
+        self.tests = [Test(t, f'{where}: test {i}', lane_opts, self.file_sources)
+                      for i, t in enumerate(data.get('test') or [], 1)]
         if not self.tests:
             raise config.ConfigError(f'{where}: no tests')
 
@@ -183,7 +235,9 @@ def load_scenario(name, root=config.ROOT):
     out = dict(SCENARIO_DEFAULTS, **data)
     if out['source_mode'] not in ('file', 'live'):
         raise config.ConfigError(f'{where}: source_mode is file or live')
-    for key in ('seconds', 'join_s', 'calibration_s'):
+    for key in ('seconds', 'calibration_s'):
         config.positive_int(where, key, out[key])
+    if not (isinstance(out['join_s'], int) and not isinstance(out['join_s'], bool) and out['join_s'] >= 0):
+        raise config.ConfigError(f'{where}: join_s is whole seconds, 0 only for file sources')
     out['name'] = name
     return out

@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import re
 import statistics
+import sys
 
 from fabric import adapter as adapters
 from fabric import topology
@@ -359,7 +360,12 @@ def cpu_series(run_dir):
     """{name: (basis, series)} for usage(): each relay process (or whole host) on VMs, each container on Docker."""
     out = {}
     for path in sorted(Path(run_dir).glob('monitor-*.jsonl')):
-        rows = [json.loads(x) for x in path.read_text().splitlines() if x.strip()]
+        rows = []
+        for raw in path.read_text().splitlines():
+            try:
+                rows.append(json.loads(raw))
+            except ValueError:
+                continue
         hz = next((r['clock_ticks'] for r in rows if r.get('type') == 'metadata'), 100)
         rows = [r for r in rows if 'cpu' in r and 't_wall' in r]
         if any((r.get('comm') or {}).get('count') for r in rows):
@@ -827,10 +833,11 @@ def peer_sessions(run_dir, meta):
             if rows is not None:
                 mine = sorted((r for r in rows if r.get('peer') == y), key=lambda r: r.get('status') not in CONNECTED)
                 row = mine[0] if mine else {}
-            ends[x] = dict(peer=y, row=row, reason=doc.get('peers_skipped') or doc.get('peers_error')
-                           or ('no state' if not doc else None))
+            ends[x] = dict(peer=y, row=row, skipped='peers_skipped' in doc,
+                           reason=doc.get('peers_skipped') or doc.get('peers_error') or 'no peer state')
         links.append(dict(link=f'{a}-{b}', dialer=(meta.get('dialers') or {}).get(f'{a}-{b}', a), ends=ends))
-    identity = {n: dict(identity=d.get('identity'), reason=d.get('identity_skipped') or d.get('identity_error'))
+    identity = {n: dict(identity=d.get('identity'), skipped='identity_skipped' in d,
+                        reason=d.get('identity_skipped') or d.get('identity_error'))
                 for n, d in docs.items()}
     return dict(links=links, identity=identity)
 
@@ -929,10 +936,11 @@ def verdicts(out, meta):
             if ev.get('subs') is not None and name[len('sub-'):] not in ev['subs']:
                 continue
             gap = ev['max_gap_ms']
+            # No gap: nothing arrived after the event.
             if exp == 'hitless':
-                ok = (ev['lost'] or 0) == 0 and ev['dups'] == 0
+                ok = gap is not None and (ev['lost'] or 0) == 0 and ev['dups'] == 0
             elif exp == 'group-loss':
-                ok = (ev['lost'] or 0) <= group and ev['dups'] == 0
+                ok = gap is not None and (ev['lost'] or 0) <= group and ev['dups'] == 0
             elif exp == 'no-gap':
                 ok = (ev['lost'] or 0) == 0 and ev['dups'] == 0 and gap is not None and gap <= ev['gap_bound_ms']
             elif exp == 'bounded-gap':
@@ -1016,7 +1024,8 @@ def verdicts(out, meta):
 
 
 def event_status(events):
-    """A peer.* event that sets accept: accepted (2xx) or refused (any other status), as expected."""
+    """A peer.* event that sets accept: accepted (2xx) or refused (4xx), as expected. No answer (0) and 5xx are
+    neither."""
     res = []
     for ev in events:
         if ev.get('accept') is None or not ev['verb'].startswith('peer.'):
@@ -1026,25 +1035,25 @@ def event_status(events):
         if ev.get('skipped'):
             res.append(dict(row, status='SKIP', reason=ev['skipped']))
             continue
-        accepted = isinstance(ev.get('status'), int) and 200 <= ev['status'] < 300
-        res.append(dict(row, status='PASS' if accepted == ev['accept'] else 'FAIL'))
+        res.append(dict(row, status='PASS' if (ev.get('status') or 0) // 100 == (2 if ev['accept'] else 4) else 'FAIL'))
     return res
 
 
 def session_verdicts(sessions):
     """Per link: both ends connected, the harness's dialer dialed and the other end accepted, a round trip
     measured and the peer identified at both ends; per end, the peer's node id and contact as the peer
-    reports its own."""
+    reports its own. SKIP only where the adapter cannot tell; a relay that did not answer is a FAIL."""
     res = []
     idents = sessions['identity']
     for link in sessions['links']:
         name, ends = link['link'], link['ends']
         rows = {x: e['row'] for x, e in ends.items()}
-        blind = [f'{x}: {e["reason"] or "no peer state"}' for x, e in ends.items() if e['row'] is None]
+        blind = [f'{x}: {e["reason"]}' for x, e in ends.items() if e['row'] is None]
+        unread = 'SKIP' if all(e['skipped'] for e in ends.values() if e['row'] is None) else 'FAIL'
 
         def end_check(check, ok, **fields):
             if blind:
-                res.append(dict(check=f'session {name}: {check}', status='SKIP', reason='; '.join(blind)))
+                res.append(dict(check=f'session {name}: {check}', status=unread, reason='; '.join(blind)))
             else:
                 res.append(dict(check=f'session {name}: {check}', status='PASS' if ok else 'FAIL', **fields))
         end_check('both ends connected', all(r.get('status') in CONNECTED for r in rows.values() if r is not None),
@@ -1062,8 +1071,9 @@ def session_verdicts(sessions):
             own = (idents.get(y) or {}).get('identity')
             check = f'session {name}: {x} sees {y}\'s node_id and contact as {y} reports them'
             if row is None or own is None:
-                why = e['reason'] if row is None else (idents.get(y) or {}).get('reason') or f'no identity from {y}'
-                res.append(dict(check=check, status='SKIP', reason=why))
+                missing = e if row is None else idents.get(y) or {}
+                res.append(dict(check=check, status='SKIP' if missing.get('skipped') else 'FAIL',
+                                reason=missing.get('reason') or f'no identity from {y}'))
             elif row.get('node_id') is None and row.get('contact') is None:
                 res.append(dict(check=check, status='SKIP', reason=f'{x} reports no node_id or contact for its peers'))
             else:
@@ -1232,6 +1242,9 @@ def main(paths):
         arg = Path(arg)
         runs = [arg] if (arg / 'meta.json').is_file() else sorted(m.parent for m in arg.glob('*/meta.json'))
         for run in runs:
+            if json.loads((run / 'meta.json').read_text()).get('partial'):
+                print(f'{run}: still running or cut short (partial meta.json); skipped', file=sys.stderr)
+                continue
             summary = analyze(run)
             (run / 'summary.json').write_text(json.dumps(summary, indent=1) + '\n')
             print(text(summary))

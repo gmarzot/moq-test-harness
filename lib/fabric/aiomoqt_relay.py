@@ -31,13 +31,16 @@ class AiomoqtRelay(Adapter):
 
     def command(self, node, ctx):
         fab = ctx['fabric']
-        argv = ['aiomoqt-relay', '--quic', '--bind', '0.0.0.0', '--port', str(CLIENT_PORT),
+        extra = list(ctx['relay_args'][node])
+        # --dual serves WebTransport beside raw QUIC and excludes --quic.
+        quic = [] if '--dual' in extra else ['--quic']
+        argv = ['aiomoqt-relay', *quic, '--bind', '0.0.0.0', '--port', str(CLIENT_PORT),
                 '--cert', f'{CERT_DIR}/relay.pem', '--key', f'{CERT_DIR}/relay.key', '--control', CONTROL,
                 '--pause-after', str(PAUSE_AFTER_S), '--node-id', node, '--node-metric', str(fab.node_metric(node)),
                 '--peer-port', str(PEERING_PORT)]
         for peer in topology.dial_lists(ctx['links'], fab.order, ctx.get('dialers', ()))[node]:
             argv += ['--peer', f'{topology.link_address(ctx["addressing"], node, peer, peer)}:{PEERING_PORT}']
-        return argv
+        return argv + extra
 
     def render(self, node, ctx):
         return {'command.json': json.dumps(self.command(node, ctx)) + '\n'}
@@ -61,7 +64,8 @@ class AiomoqtRelay(Adapter):
         return 'http+unix://' + urllib.parse.quote(f'{folder}/control.sock', safe='')
 
     def poll_urls(self, node, fab=None):
-        return {'peering': f'{self.base(fab, node)}/moq-fabric'}
+        url = f'{self.base(fab, node)}/moq-fabric'
+        return {'peering': url, 'events': f'{url}/events'}
 
     def call(self, fab, node, method, path):
         return fab.admin(node, method, path, base=self.base(fab, node))

@@ -1,0 +1,59 @@
+# Example: a moq-fabric triangle across three regions, one 2-OCPU relay in each,
+# and a reference VM beside the first for the publisher. moqbench up creates each
+# region's hosts and opens the regions to each other's addresses only. Each relay
+# runs its own reference subscriber (the subscriber role), so a viewer's delay is
+# that of one in the relay's region. ashburn's direct session to phoenix costs 300
+# (set through peer.metric once the links are up), so traffic for phoenix goes
+# through chicago until a metric change makes the direct link cheaper. ashburn and
+# phoenix also serve WebTransport (--dual) to browsers at allowed_cidrs. Account
+# settings go in deployments/oci.local.toml.
+provider = "oci"
+region   = "us-ashburn-1"
+arch     = "amd64"
+tag      = "regions"
+
+[fabric]
+adapter  = "aiomoqt-relay"            # bin/aiomoqt-relay-build.sh, then moqbench fabric deploy
+topology = "full"
+order    = ["ashburn", "chicago", "phoenix"]
+metrics  = [["ashburn", "phoenix", 300]]
+draft    = 18
+check_interval_ms = 2000
+clip     = ".testbed/clip.mp4"        # for video tests; FABRIC.md (Video)
+player   = "http://127.0.0.1:5173/g5-player/?compat=loc-bare"
+
+[[nodes]]
+name      = "ashburn"
+region    = "us-ashburn-1"
+instance  = "VM.Standard.E6.Flex"
+ocpus     = 2
+memory_gb = 8
+roles     = ["relay", "subscriber"]
+relay_args  = ["--dual"]
+viewer_port = 4433
+
+[[nodes]]
+name      = "chicago"
+region    = "us-chicago-1"
+instance  = "VM.Standard.E6.Flex"
+ocpus     = 2
+memory_gb = 8
+roles     = ["relay", "subscriber"]
+
+[[nodes]]
+name      = "phoenix"
+region    = "us-phoenix-1"
+instance  = "VM.Standard.E6.Flex"
+ocpus     = 2
+memory_gb = 8
+roles     = ["relay", "subscriber"]
+relay_args  = ["--dual"]
+viewer_port = 4433
+
+[[nodes]]
+name      = "ref"
+region    = "us-ashburn-1"
+instance  = "VM.Standard.E6.Flex"
+ocpus     = 2
+memory_gb = 8
+roles     = ["probe"]

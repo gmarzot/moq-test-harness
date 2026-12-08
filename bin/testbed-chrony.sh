@@ -3,6 +3,7 @@
 # probe, or REF and REF_PRIV) serves time to every other host on the private
 # network and is itself disciplined by the provider's link-local time service.
 # Offsets then share one nearby source; record them per run (chronyc tracking).
+# Across regions every host follows its own region's time service instead.
 #
 #   ./bin/testbed-chrony.sh            # configure every host, then report
 #   ./bin/testbed-chrony.sh --check    # report only: each host's source, offset and RMS offset
@@ -54,8 +55,10 @@ allow 192.168.0.0/16"
 $ref_conf"
   configure "$REF" "$ref_conf" || { echo "reference $REF: chrony setup failed" >&2; exit 1; }
   sleep 5
+  other_conf="server $REF_PRIV iburst minpoll 2 maxpoll 2 prefer"
+  [[ ${ACROSS_REGIONS:-} && -n $UPSTREAM ]] && other_conf="server $UPSTREAM iburst minpoll 4 maxpoll 4 prefer"
   for h in "${OTHERS[@]}"; do
-    configure "$h" "server $REF_PRIV iburst minpoll 2 maxpoll 2 prefer" &
+    configure "$h" "$other_conf" &
   done; wait
   sleep 10
 fi
