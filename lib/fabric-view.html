@@ -1,0 +1,765 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>moq-fabric view</title>
+<style>
+:root { color-scheme: light; --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink2: #666666; --grid: #e7e7e7;
+  --axis: #c2c2c2; --border: rgba(11,11,11,0.10); --s1: #257de0; --s2: #f47230; --s3: #00b894; --other: #8a8a8a;
+  --good: #0aac23; --warn: #fbb315; --crit: #dc3c3d; }
+@media (prefers-color-scheme: dark) { :root:where(:not([data-theme="light"])) { color-scheme: dark; --page: #0b0b0b;
+  --surface: #191919; --ink: #efefef; --ink2: #9c9c9c; --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10);
+  --s1: #338ced; --s2: #e76624; --s3: #00a888; } }
+:root[data-theme="dark"] { color-scheme: dark; --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink2: #9c9c9c;
+  --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10); --s1: #338ced; --s2: #e76624; --s3: #00a888; }
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 16px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif;
+  display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
+header { display: flex; align-items: center; gap: 14px; padding: 12px 20px 6px; flex-wrap: wrap; }
+h1 { font-size: 24px; margin: 0; font-weight: 650; }
+h2 { font-size: 15px; margin: 0 0 8px; font-weight: 600; color: var(--ink2); text-transform: uppercase; letter-spacing: .04em; }
+#label { font-size: 20px; color: var(--ink2); }
+#desc { flex-basis: 100%; color: var(--ink2); font-size: 15px; margin: -2px 0 0; max-width: 130ch;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.spacer { flex: 1; }
+#clock { font-size: 22px; font-variant-numeric: tabular-nums; }
+button { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+  padding: 4px 12px; cursor: pointer; }
+button[aria-pressed="true"] { background: var(--ink); color: var(--surface); }
+.pill { display: inline-flex; align-items: center; gap: 6px; border-radius: 999px; padding: 3px 12px; font-weight: 650;
+  font-size: 15px; white-space: nowrap; }
+#mode.live { background: var(--crit); color: #fff; }
+#mode.live::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: #fff; animation: pulse 1.6s infinite; }
+#mode.replay { background: var(--ink); color: var(--surface); }
+#mode.idle { background: var(--axis); color: var(--ink); }
+#mode.stale { background: var(--warn); color: #0b0b0b; }
+@keyframes pulse { 50% { opacity: .25; } }
+main { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(440px, 1fr); grid-template-rows: minmax(0, 1fr) 236px;
+  gap: 14px; padding: 8px 20px 12px; min-height: 0; }
+#bottom { grid-column: 1; grid-row: 2; display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(300px, 1fr); gap: 14px; min-height: 0; }
+.panel { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; min-height: 0; }
+#stage { grid-column: 1; grid-row: 1; display: flex; flex-direction: column; }
+#topo { flex: 1; width: 100%; min-height: 320px; }
+#legend { display: flex; gap: 18px; flex-wrap: wrap; font-size: 15px; color: var(--ink2); }
+#legend i { display: inline-block; width: 14px; height: 14px; border-radius: 50%; margin-right: 6px; vertical-align: -2px; }
+#legend .flow { width: 26px; height: 5px; border-radius: 3px; background: var(--ink); }
+#feed, #relaybox { overflow: hidden; }
+#ticker { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; font-size: 16px; }
+#ticker li { display: grid; grid-template-columns: 62px 24px minmax(0, 1fr); gap: 6px; align-items: baseline; }
+#ticker li > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#ticker li.fresh { animation: fresh 2.5s ease-out; }
+@keyframes fresh { from { background: color-mix(in srgb, var(--warn) 30%, transparent); } }
+#ticker .when { color: var(--ink2); font-variant-numeric: tabular-nums; }
+#ticker .note { color: var(--ink2); }
+aside { grid-column: 2; grid-row: 1 / span 2; display: flex; flex-direction: column; gap: 14px; overflow: auto; min-height: 0; }
+aside > .panel { flex: none; }
+.viewer { border-top: 1px solid var(--grid); padding: 10px 0 6px; }
+.viewer:first-of-type { border-top: 0; padding-top: 0; }
+.viewer .top { display: flex; align-items: baseline; gap: 10px; }
+.viewer .name { font-weight: 650; font-size: 18px; }
+.viewer .on { color: var(--ink2); }
+.viewer .big { margin-left: auto; font-size: 34px; font-weight: 650; line-height: 1; }
+.viewer .big small { font-size: 15px; font-weight: 400; color: var(--ink2); margin-left: 4px; }
+.viewer .mid { display: flex; align-items: baseline; gap: 12px; margin: 4px 0 6px; }
+.viewer .path { font-size: 17px; }
+.viewer .facts { margin-left: auto; color: var(--ink2); font-size: 15px; white-space: nowrap; }
+.viewer canvas { display: block; width: 100%; height: 42px; cursor: crosshair; }
+.status { color: #fff; }
+.status.good { background: var(--good); } .status.crit { background: var(--crit); }
+.status.wait { background: var(--axis); color: var(--ink); } .status.warn { background: var(--warn); color: #0b0b0b; }
+table { width: 100%; border-collapse: collapse; font-size: 15px; font-variant-numeric: tabular-nums; }
+th { text-align: left; font-weight: 500; color: var(--ink2); padding: 2px 6px 4px 0; border-bottom: 1px solid var(--axis); }
+td { padding: 5px 6px 5px 0; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+td.num, th.num { text-align: right; }
+.down { color: var(--crit); font-weight: 600; }
+.relay { display: grid; grid-template-columns: 76px 1fr 128px; gap: 8px; align-items: center; margin: 5px 0; font-size: 15px; }
+.bar { height: 10px; background: var(--grid); border-radius: 5px; overflow: hidden; }
+.bar span { display: block; height: 100%; border-radius: 0 4px 4px 0; }
+.relay .num { text-align: right; font-variant-numeric: tabular-nums; color: var(--ink2); }
+#basis { color: var(--ink2); font-size: 13px; margin-top: 4px; }
+footer { display: flex; align-items: center; gap: 10px; padding: 0 20px 14px; }
+footer[hidden] { display: none; }
+#scrub { position: relative; flex: 1; height: 34px; }
+#scrub input { position: absolute; inset: 8px 0 0; width: 100%; margin: 0; }
+#ticks { position: absolute; left: 0; right: 0; top: 0; height: 8px; }
+#ticks span { position: absolute; width: 2px; height: 8px; background: var(--warn); border-radius: 1px; }
+#tip { position: fixed; pointer-events: none; background: var(--ink); color: var(--surface); border-radius: 6px;
+  padding: 4px 8px; font-size: 14px; display: none; z-index: 5; font-variant-numeric: tabular-nums; }
+svg text { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+.link-idle { stroke: var(--axis); stroke-width: 3; fill: none; }
+.link-flow { stroke: var(--ink); fill: none; stroke-linecap: round; stroke-width: 7; stroke-dasharray: 1 17;
+  animation: flow .8s linear infinite; }
+.link-base { stroke: var(--ink); fill: none; opacity: .28; stroke-linecap: round; }
+@keyframes flow { from { stroke-dashoffset: 18; } to { stroke-dashoffset: 0; } }
+.node-ring { stroke: var(--surface); stroke-width: 4; }
+.node-name { fill: #fff; font-weight: 700; font-size: 19px; text-anchor: middle; dominant-baseline: central; }
+.node-sub { fill: var(--ink2); font-size: 15px; text-anchor: middle; }
+.node-role { fill: var(--ink2); font-size: 13px; font-weight: 700; letter-spacing: .08em; text-anchor: middle; }
+.halo { paint-order: stroke; stroke: var(--surface); stroke-width: 6px; stroke-linejoin: round; }
+.cost { fill: var(--surface); stroke: var(--ink); stroke-width: 2; }
+.cost-text { fill: var(--ink); font-size: 15px; font-weight: 650; text-anchor: middle; dominant-baseline: central; }
+.cost.changed { stroke: var(--warn); stroke-width: 4; }
+.badge-text { font-size: 14px; font-weight: 650; dominant-baseline: central; }
+.empty { color: var(--ink2); }
+</style>
+</head>
+<body>
+<header>
+  <span id="mode" class="pill idle">CONNECTING</span>
+  <h1>moq-fabric</h1>
+  <span id="label"></span>
+  <span class="spacer"></span>
+  <span id="clock"></span>
+  <button id="theme" title="Light or dark (T)">◐</button>
+  <p id="desc"></p>
+</header>
+<main>
+  <section id="stage" class="panel">
+    <svg id="topo" viewBox="0 0 1000 600" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Fabric topology"></svg>
+    <div id="legend"></div>
+  </section>
+  <div id="bottom">
+    <section id="feed" class="panel"><h2>Events</h2><ol id="ticker"></ol></section>
+    <section id="relaybox" class="panel"><h2>Relays</h2><div id="relays"></div><div id="basis"></div></section>
+  </div>
+  <aside>
+    <section class="panel"><h2>Viewers</h2><div id="viewers"></div></section>
+    <section class="panel"><h2>Peer sessions</h2><table id="sessions"></table></section>
+  </aside>
+</main>
+<footer id="controls" hidden>
+  <button id="play" title="Play or pause (space)">❚❚</button>
+  <span id="speeds"></span>
+  <div id="scrub"><div id="ticks"></div><input id="pos" type="range" min="0" max="1" step="0.1" value="0" aria-label="Position"></div>
+</footer>
+<div id="tip"></div>
+<script>
+'use strict';
+const IMPL = {
+  'moqx-peering': { name: 'moqx', color: '--s1' },
+  'laps': { name: 'LAPS', color: '--s2' },
+  'aiomoqt-relay': { name: 'aiomoqt-relay', color: '--s3' },
+};
+const LINK_WINDOW_S = 2.5;   // a link rate older than this no longer counts
+const STALL_S = 1.5;         // a viewer with no objects for this long is stalled
+const NO_DATA_S = 5;         // live data older than this says nothing about now
+const SPARK_S = 120;
+const $ = id => document.getElementById(id);
+const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const NS = 'http://www.w3.org/2000/svg';
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+let S = null;
+
+function fresh(h) {
+  return { view: h.view || {}, mode: h.mode, epoch: h.epoch, seq: 0, links: new Map(), cpu: new Map(), peers: new Map(),
+    subs: new Map(), done: new Map(), pub: [], events: [], derived: [], sessionState: new Map(), tmin: null, tmax: null, T: null,
+    playing: true, speed: 1, last: performance.now(), derivedTo: null, prevPaths: new Map(), stalled: new Set(),
+    maxRate: 0, layout: null };
+}
+
+// Seconds since live data last came, once that is too long; 0 while it flows. Timed here, so it grows even when the
+// server is gone.
+function heard(idle_s) { S.heardAt = performance.now() - idle_s * 1000; }
+function noData() {
+  if (S.mode !== 'live' || !S.view.order || S.view.ended) return 0;
+  const idle = (performance.now() - S.heardAt) / 1000;
+  return idle > NO_DATA_S ? idle : 0;
+}
+
+function put(arr, row) {
+  if (!arr.length || arr[arr.length - 1].t <= row.t) { arr.push(row); return; }
+  let i = arr.length - 1;
+  while (i > 0 && arr[i - 1].t > row.t) i--;
+  arr.splice(i, 0, row);
+}
+function series(map, key) { let a = map.get(key); if (!a) map.set(key, a = []); return a; }
+function at(arr, T) {
+  if (!arr || !arr.length || arr[0].t > T) return null;
+  let lo = 0, hi = arr.length - 1;
+  while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (arr[mid].t <= T) lo = mid; else hi = mid - 1; }
+  return arr[lo];
+}
+function idx(arr, T) { const r = at(arr, T); return r ? arr.indexOf(r) : -1; }
+
+function ingest(rows) {
+  for (const r of rows) {
+    S.seq = Math.max(S.seq, r.seq || 0);
+    if (r.k === 'link') { put(series(S.links, r.src + '>' + r.dst), r); S.maxRate = Math.max(S.maxRate, r.bps); }
+    else if (r.k === 'cpu') put(series(S.cpu, r.node), r);
+    else if (r.k === 'peers') { put(series(S.peers, r.node), r); sessionEvents(r); }
+    else if (r.k === 'sub') { put(series(S.subs, r.name), r); deliveryEvents(r); }
+    else if (r.k === 'pub') put(S.pub, r);
+    else if (r.k === 'done') S.done.set(r.name, r.t);
+    else if (r.k === 'event') put(S.events, r);
+    else continue;
+    S.tmin = S.tmin === null ? r.t : Math.min(S.tmin, r.t);
+    S.tmax = S.tmax === null ? r.t : Math.max(S.tmax, r.t);
+  }
+  derivePaths();
+}
+
+// Derived events: what the data says happened, beside what the scenario did.
+function sessionEvents(r) {
+  // A relay that stopped answering starts afresh when it answers again.
+  if (!r.sessions) { S.sessionState.delete(r.node); return; }
+  const now = new Map();
+  for (const s of r.sessions) now.set(s.peer, (now.get(s.peer) || false) || s.up);
+  const before = S.sessionState.get(r.node);
+  if (before) {
+    for (const [peer, up] of before) if (up && !now.get(peer)) S.derived.push({ t: r.t, icon: '✕', crit: true, text: `${r.node} lost its session to ${peer}` });
+    for (const [peer, up] of now) if (up && !before.get(peer)) S.derived.push({ t: r.t, icon: '↺', text: `${r.node} has a session to ${peer} again` });
+  }
+  S.sessionState.set(r.node, now);
+}
+function deliveryEvents(r) {
+  if (r.gap_ms >= 400 || r.lost > 0) {
+    const parts = [];
+    if (r.gap_ms >= 400) parts.push(`waited ${(r.gap_ms / 1000).toFixed(r.gap_ms >= 10000 ? 0 : 1)} s for an object`);
+    if (r.lost > 0) parts.push(`${r.lost} object${r.lost === 1 ? '' : 's'} lost`);
+    S.derived.push({ t: r.last_t || r.t, icon: '!', crit: r.lost > 0 || r.gap_ms >= 1000, text: `${r.name}: ${parts.join(', ')}` });
+  }
+}
+
+function floor() {
+  const v = S.view;
+  return 0.25 * (v.object_size || 1000) * (v.rate || 30);
+}
+function rateAt(key, T) {
+  const r = at(S.links.get(key), T);
+  return r && T - r.t <= LINK_WINDOW_S ? r.bps : 0;
+}
+function carrying(T) {
+  const out = new Set();
+  for (const key of S.links.keys()) if (rateAt(key, T) >= floor()) out.add(key);
+  return out;
+}
+function pathsInto(node, edges, from) {
+  const found = [];
+  const walk = path => {
+    if (path[0] === from) { found.push(path.slice()); return; }
+    if (path.length > 8) return;
+    for (const e of edges) {
+      const [a, b] = e.split('>');
+      if (b === path[0] && !path.includes(a)) walk([a, ...path]);
+    }
+  };
+  if (from) walk([node]);
+  return found;
+}
+function pathText(paths) { return paths.map(p => p.join(' › ')).join('  +  '); }
+function viewerNames() { return [...S.subs.keys()].sort(); }
+
+function derivePaths() {
+  if (S.tmax === null || !S.view.publisher) return;
+  // Live rows can arrive a second late; leave the newest seconds until they have.
+  const upto = Math.floor(S.tmax) - (S.mode === 'live' ? 2 : 0);
+  let s = S.derivedTo === null ? Math.floor(S.tmin) : S.derivedTo + 1;
+  for (; s <= upto; s++) {
+    const edges = carrying(s + 0.5);
+    for (const name of viewerNames()) {
+      const last = at(S.subs.get(name), s + 0.5), done = S.done.get(name);
+      if (last && s + 0.5 - (last.last_t || last.t) > STALL_S && !(done <= s + 0.5)) {
+        if (!S.stalled.has(name)) {
+          S.stalled.add(name);
+          S.derived.push({ t: (last.last_t || last.t) + STALL_S, icon: '■', crit: true, text: `${name}: no objects since ${clockText(last.last_t || last.t)}` });
+        }
+      } else S.stalled.delete(name);
+    }
+    for (const name of viewerNames()) {
+      const row = at(S.subs.get(name), s + 0.5);
+      if (!row || row.node === S.view.publisher) continue;
+      const cur = pathsInto(row.node, edges, S.view.publisher).map(p => p.join(' › '));
+      const before = S.prevPaths.get(name);
+      if (cur.length && cur.join() !== (before || []).join()) {
+        if (before) {
+          const added = cur.filter(x => !before.includes(x));
+          const text = cur.length > 1 && added.length
+            ? `${name}: moving onto ${added.join(', ')} while the old path drains`
+            : `${name}: now on ${cur.join(' + ')}`;
+          S.derived.push({ t: s + 0.5, icon: '⇢', text });
+        }
+        S.prevPaths.set(name, cur);
+      }
+    }
+    S.derivedTo = s;
+  }
+}
+
+// Layout: columns by hop distance from the publisher's relay, links bent around nodes in their way.
+function layout() {
+  const v = S.view, order = v.order || [], links = v.links || [];
+  const adj = new Map(order.map(n => [n, []]));
+  for (const [a, b] of links) { adj.get(a)?.push(b); adj.get(b)?.push(a); }
+  const root = v.publisher || order[0];
+  const dist = new Map([[root, 0]]), queue = [root];
+  while (queue.length) { const n = queue.shift(); for (const m of adj.get(n) || []) if (!dist.has(m)) { dist.set(m, dist.get(n) + 1); queue.push(m); } }
+  const maxd = Math.max(0, ...dist.values());
+  for (const n of order) if (!dist.has(n)) dist.set(n, maxd + 1);
+  const cols = [];
+  for (const n of order) (cols[dist.get(n)] = cols[dist.get(n)] || []).push(n);
+  for (const col of cols) {
+    if (!col) continue;
+    for (const [a, b] of links) {
+      const i = col.indexOf(a), j = col.indexOf(b);
+      if (i < 0 || j < 0 || Math.abs(i - j) === 1) continue;
+      col.splice(j, 1);
+      col.splice(col.indexOf(a) + 1, 0, b);
+    }
+  }
+  const W = 1000, H = 600, mx = 240, my = 110;
+  const pos = new Map();
+  const ncol = cols.filter(Boolean).length;
+  cols.filter(Boolean).forEach((col, ci) => {
+    const x = ncol === 1 ? W / 2 : mx + ci * (W - 2 * mx) / (ncol - 1);
+    const step = col.length > 1 ? Math.min(210, (H - 2 * my) / (col.length - 1)) : 0;
+    col.forEach((n, i) => pos.set(n, { x, y: H / 2 + (i - (col.length - 1) / 2) * step }));
+  });
+  const cx = [...pos.values()].reduce((s, p) => s + p.x, 0) / Math.max(1, pos.size);
+  const cy = [...pos.values()].reduce((s, p) => s + p.y, 0) / Math.max(1, pos.size);
+  const curves = new Map();
+  for (const [a, b] of links) {
+    const p = pos.get(a), q = pos.get(b);
+    if (!p || !q) continue;
+    let ctrl = { x: (p.x + q.x) / 2, y: (p.y + q.y) / 2 };
+    const blocked = order.some(n => n !== a && n !== b && nearSegment(pos.get(n), p, q) < 62);
+    if (blocked) {
+      const dx = q.x - p.x, dy = q.y - p.y, len = Math.hypot(dx, dy) || 1;
+      let nx = -dy / len, ny = dx / len;
+      if ((ctrl.x - cx) * nx + (ctrl.y - cy) * ny > 0) { nx = -nx; ny = -ny; }
+      const bend = Math.max(110, len * 0.38);
+      ctrl = { x: ctrl.x + nx * bend, y: ctrl.y + ny * bend };
+    }
+    curves.set(a + '|' + b, { p, q, ctrl });
+  }
+  return { pos, curves, center: { x: cx, y: cy } };
+}
+function nearSegment(c, p, q) {
+  if (!c) return Infinity;
+  const dx = q.x - p.x, dy = q.y - p.y, len2 = dx * dx + dy * dy || 1;
+  const t = Math.max(0, Math.min(1, ((c.x - p.x) * dx + (c.y - p.y) * dy) / len2));
+  return Math.hypot(c.x - (p.x + t * dx), c.y - (p.y + t * dy));
+}
+function curveFor(a, b) {
+  const c = S.layout.curves.get(a + '|' + b), r = S.layout.curves.get(b + '|' + a);
+  if (c) return c;
+  if (r) return { p: r.q, q: r.p, ctrl: r.ctrl };
+  return null;
+}
+const qpath = c => `M${c.p.x},${c.p.y} Q${c.ctrl.x},${c.ctrl.y} ${c.q.x},${c.q.y}`;
+function qpoint(c, t) {
+  const u = 1 - t;
+  return { x: u * u * c.p.x + 2 * u * t * c.ctrl.x + t * t * c.q.x, y: u * u * c.p.y + 2 * u * t * c.ctrl.y + t * t * c.q.y };
+}
+function el(tag, attrs, parent, text) {
+  const e = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v);
+  if (text !== undefined) e.textContent = text;
+  if (parent) parent.appendChild(e);
+  return e;
+}
+function impl(node) { return IMPL[(S.view.adapters || {})[node]] || { name: (S.view.adapters || {})[node] || '?', color: '--other' }; }
+
+// State at time T.
+function session(node, peer, T) {
+  const r = at(S.peers.get(node), T);
+  if (!r) return undefined;
+  if (!r.sessions) return null;
+  const s = r.sessions.filter(x => x.peer === peer).sort((x, y) => (y.up ? 1 : 0) - (x.up ? 1 : 0))[0];
+  return s ? { ...s, t: r.t } : null;
+}
+function cost(node, peer, T) {
+  // A peer.metric event is newer word on a session's cost than the relay's last report, until its next one.
+  const s = session(node, peer, T);
+  let e = null;
+  for (const x of S.events) { if (x.t > T) break; if (x.verb === 'peer.metric' && x.on === node && x.peer === peer && x.ok !== false) e = x; }
+  if (e && (!s || e.t > s.t)) return Math.max(e.metric, (s && s.node_metric) || 100);
+  return s ? s.metric : null;
+}
+function nodeDown(node, T) {
+  let down = false;
+  for (const e of S.events) {
+    if (e.t > T) break;
+    if (e.on !== node) continue;
+    if (e.verb === 'node.kill' || e.verb === 'node.stop') down = true;
+    if (e.verb === 'node.start' || e.verb === 'node.restart') down = false;
+  }
+  const c = at(S.cpu.get(node), T);
+  return down || (c && c.basis === 'container' && c.cores === null && T - c.t < 3);
+}
+function viewerState(name, T) {
+  const arr = S.subs.get(name), r = at(arr, T);
+  if (!r) return { cls: 'wait', icon: '○', word: 'Waiting', rate: null, row: null };
+  if (noData()) return { cls: 'wait', icon: '○', word: 'No data', rate: null, row: r };
+  const quiet = T - (r.last_t || r.t);
+  if (quiet <= STALL_S) return { cls: 'good', icon: '●', word: 'Receiving', rate: r.n, row: r };
+  const done = S.done.get(name), who = name.slice(name.indexOf('-') + 1);
+  const left = S.events.some(e => (e.verb === 'sub.stop' || e.verb === 'sub.kill') && e.sub === who && e.t <= T && e.t >= r.t - 1);
+  if (left) return { cls: 'wait', icon: '■', word: 'Left', rate: null, row: r };
+  if (done !== undefined && done <= T) {
+    // A viewer whose relay went down after its last object ended with it.
+    return nodeDown(r.node, (r.last_t || r.t) + 0.5) ? { cls: 'crit', icon: '■', word: 'Lost its relay', rate: null, row: r }
+      : { cls: 'wait', icon: '■', word: 'Ended', rate: null, row: r };
+  }
+  if (nodeDown(r.node, T)) return { cls: 'crit', icon: '■', word: 'Relay down', rate: 0, row: r };
+  return { cls: 'crit', icon: '■', word: `Stalled ${quiet.toFixed(quiet < 10 ? 1 : 0)} s`, rate: 0, row: r };
+}
+
+function drawTopo(T) {
+  const svg = $('topo');
+  svg.textContent = '';
+  const v = S.view, { pos } = S.layout;
+  const edges = carrying(T);
+  const maxRate = Math.max(S.maxRate, (v.object_size || 1000) * (v.rate || 30) * 1.2);
+  const width = bps => 5 + 10 * Math.sqrt(Math.min(1, bps / maxRate));
+  for (const [a, b] of v.links || []) {
+    const c = curveFor(a, b);
+    if (!c) continue;
+    const g = el('g', {}, svg);
+    el('title', {}, g, `${a} – ${b}`);
+    el('path', { d: qpath(c), class: 'link-idle' }, g);
+    for (const [s, d] of [[a, b], [b, a]]) {
+      if (!edges.has(s + '>' + d)) continue;
+      const cd = curveFor(s, d), w = width(rateAt(s + '>' + d, T));
+      el('path', { d: qpath(cd), class: 'link-base', 'stroke-width': w }, g);
+      // A negative delay keeps the dots' phase across redraws.
+      el('path', { d: qpath(cd), class: 'link-flow', style: `animation-delay:-${(performance.now() % 800) / 1000}s` }, g);
+    }
+    const sa = session(a, b, T), sb = session(b, a, T);
+    const known = [sa, sb].filter(x => x !== undefined);
+    if (known.length && known.every(x => !x || !x.up) && !(nodeDown(a, T) || nodeDown(b, T))) {
+      const m = qpoint(c, 0.5);
+      el('text', { x: m.x, y: m.y, class: 'badge-text', fill: css('--crit'), 'text-anchor': 'middle', 'font-size': 24 }, g, '✕');
+    }
+    for (const [node, peer, t] of [[a, b, 0.27], [b, a, 0.73]]) {
+      const value = cost(node, peer, T), changed = recentMetric(node, peer, T);
+      const s = session(node, peer, T), floorCost = nodeMetric(node, T) || (s && s.node_metric) || 100;
+      if (!value || (value <= floorCost && !changed)) continue;
+      const m = qpoint(c, t);
+      el('rect', { x: m.x - 24, y: m.y - 14, width: 48, height: 28, rx: 14, class: 'cost' + (changed ? ' changed' : '') }, g);
+      el('text', { x: m.x, y: m.y, class: 'cost-text' }, g, String(value));
+    }
+  }
+  for (const n of v.order || []) {
+    const p = pos.get(n), down = nodeDown(n, T), info = impl(n);
+    const g = el('g', { opacity: down ? 0.35 : 1 }, svg);
+    el('title', {}, g, `${n}: ${info.name}`);
+    el('circle', { cx: p.x, cy: p.y, r: 48, fill: css(info.color), class: 'node-ring' }, g);
+    el('text', { x: p.x, y: p.y, class: 'node-name' }, g, n);
+    const above = labelsAbove(n), y1 = above ? p.y - 84 : p.y + 70, y2 = above ? p.y - 64 : p.y + 90;
+    const nm = nodeMetric(n, T);
+    const name = `${info.name}${nm && nm !== 100 ? ` · cost ${nm}` : ''}${down ? ' · down' : ''}`;
+    el('text', { x: p.x, y: y1, class: 'node-sub halo' }, g, name);
+    const c = at(S.cpu.get(n), T);
+    if (c && c.cores !== null && T - c.t < 3) {
+      const mem = c.mem ? ` · ${Math.round(c.mem / 2 ** 20)} MiB` : '';
+      el('text', { x: p.x, y: y2, class: 'node-sub halo' }, g, `${c.cores.toFixed(2)} cores${mem}`);
+    }
+    const role = nodeRole(n, T);
+    if (role && role !== 'edge') el('text', { x: p.x, y: above ? p.y + 68 : p.y - 60, class: 'node-role halo' }, g, role.toUpperCase());
+  }
+  const slots = new Map();
+  const add = (node, text, cls) => { if (pos.has(node)) (slots.get(node) || slots.set(node, []).get(node)).push({ text, cls }); };
+  if (v.publisher) {
+    const pr = at(S.pub, T), live = pr && T - (pr.last_t || pr.t) <= STALL_S;
+    add(v.publisher, `▶ publisher${live ? ` ${pr.n}/s` : ''}`, live ? 'good' : 'wait');
+  }
+  for (const name of viewerNames()) {
+    const r = at(S.subs.get(name), T) || S.subs.get(name)[0], st = viewerState(name, T);
+    add(r.node, `${st.icon} ${name}`, st.cls);
+  }
+  for (const [node, list] of slots) {
+    const p = pos.get(node);
+    list.forEach((b, i) => badge(svg, { x: p.x, y: p.y + (i - (list.length - 1) / 2) * 34 }, b.text, b.cls, side(p)));
+  }
+}
+function side(p) { return p.x >= S.layout.center.x - 1 ? 'right' : 'left'; }
+function badge(svg, p, text, cls, where) {
+  const fill = { good: css('--good'), crit: css('--crit'), wait: css('--axis'), warn: css('--warn') }[cls];
+  const ink = cls === 'wait' ? css('--ink') : (cls === 'warn' ? '#0b0b0b' : '#ffffff');
+  const label = el('text', { x: 0, y: p.y, class: 'badge-text', fill: ink }, svg, text);
+  const w = label.getComputedTextLength() + 22, h = 28;
+  const x = where === 'left' ? p.x - 60 - w : p.x + 60;
+  label.setAttribute('x', x + 11);
+  svg.insertBefore(el('rect', { x, y: p.y - h / 2, width: w, height: h, rx: 14, fill }), label);
+}
+function recentMetric(node, peer, T) {
+  return S.events.some(e => e.verb === 'peer.metric' && e.on === node && e.peer === peer && e.t <= T && T - e.t < 4);
+}
+function nodeMetric(node, T) { const r = at(S.peers.get(node), T); return r ? r.node_metric : null; }
+function labelsAbove(node) {
+  // Labels go above a relay whose links leave steeply downward, and none upward.
+  const p = S.layout.pos.get(node);
+  let down = false, up = false;
+  for (const [a, b] of S.view.links || []) {
+    if (a !== node && b !== node) continue;
+    const c = curveFor(node, a === node ? b : a);
+    if (!c) continue;
+    const dx = c.ctrl.x === (c.p.x + c.q.x) / 2 ? c.q.x - p.x : c.ctrl.x - p.x;
+    const dy = c.ctrl.y === (c.p.y + c.q.y) / 2 ? c.q.y - p.y : c.ctrl.y - p.y;
+    if (dy > 0 && Math.abs(dx) < dy) down = true;
+    if (dy < 0 && Math.abs(dx) < -dy) up = true;
+  }
+  return down && !up;
+}
+function nodeRole(node, T) {
+  const own = at(S.peers.get(node), T);
+  if (own && own.role) return own.role;
+  for (const [, arr] of S.peers) {
+    const r = at(arr, T);
+    const s = r && r.sessions && r.sessions.find(x => x.peer === node && x.role);
+    if (s) return s.role;
+  }
+  return null;
+}
+
+function drawViewers(T) {
+  const box = $('viewers');
+  const names = viewerNames();
+  if (!names.length) { box.innerHTML = '<div class="empty">No viewer yet</div>'; return; }
+  if (box.dataset.names !== names.join()) {
+    box.dataset.names = names.join();
+    box.innerHTML = names.map(n => `<div class="viewer" data-name="${esc(n)}"><div class="top"><span class="pill status"></span>
+      <span class="name">${esc(n)}</span><span class="on"></span><span class="big"></span></div>
+      <div class="mid"><span class="path"></span><span class="facts"></span></div><canvas></canvas></div>`).join('');
+    box.querySelectorAll('canvas').forEach(cv => hoverSpark(cv));
+  }
+  const edges = carrying(T);
+  for (const div of box.children) {
+    const name = div.dataset.name, arr = S.subs.get(name), st = viewerState(name, T);
+    const r = st.row || arr[0];
+    const pill = div.querySelector('.status');
+    pill.className = `pill status ${st.cls}`;
+    pill.textContent = `${st.icon} ${st.word}`;
+    div.querySelector('.on').textContent = `on ${r.node} · ${impl(r.node).name}`;
+    div.querySelector('.big').innerHTML = st.rate === null ? '' : `${st.rate}<small>objects/s</small>`;
+    const paths = st.cls === 'good' ? pathsInto(r.node, edges, S.view.publisher) : [];
+    div.querySelector('.path').textContent = r.node === S.view.publisher ? 'at the publisher’s relay'
+      : (paths.length ? `path ${pathText(paths)}` : 'path —');
+    let lost = 0, gap = 0, got = 0;
+    const end = idx(arr, T);
+    for (let i = 0; i <= end; i++) { lost += arr[i].lost; got += arr[i].n; if (T - arr[i].t <= 60) gap = Math.max(gap, arr[i].gap_ms); }
+    const facts = div.querySelector('.facts');
+    facts.textContent = `${lost} lost · longest wait ${Math.round(gap)} ms`;
+    facts.title = `${got.toLocaleString()} objects received; the longest wait is over the last minute`;
+    spark(div.querySelector('canvas'), arr, T, impl(r.node).color);
+  }
+}
+function spark(cv, arr, T, color) {
+  const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
+  if (cv.width !== Math.round(w * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); }
+  const g = cv.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+  const t0 = T - SPARK_S, top = 6, bottom = h - 4;
+  const peak = Math.max(1, ...(S.pub.length ? S.pub.map(p => p.n) : arr.map(p => p.n))) * 1.15;
+  const X = t => (t - t0) / SPARK_S * w, Y = v => bottom - v / peak * (bottom - top);
+  g.strokeStyle = css('--axis'); g.lineWidth = 1;
+  g.beginPath(); g.moveTo(0, bottom + .5); g.lineTo(w, bottom + .5); g.stroke();
+  g.strokeStyle = css('--warn'); g.lineWidth = 1;
+  for (const e of S.events) if (e.t > t0 && e.t <= T) { g.beginPath(); g.moveTo(X(e.t), top); g.lineTo(X(e.t), bottom); g.stroke(); }
+  g.strokeStyle = css(color); g.lineWidth = 2; g.lineJoin = g.lineCap = 'round';
+  g.beginPath();
+  let prev = null;
+  for (const r of arr) {
+    if (r.t < t0 - 1 || r.t > T) continue;
+    // A second with no arrivals draws as zero, so a stall shows as a dip.
+    if (prev && r.t - prev.t > 1.5) { g.lineTo(X(prev.t + 1), Y(0)); g.lineTo(X(r.t - 1), Y(0)); }
+    if (prev) g.lineTo(X(r.t), Y(r.n)); else g.moveTo(X(r.t), Y(r.n));
+    prev = r;
+  }
+  if (prev && T - (prev.last_t || prev.t) > STALL_S) { g.lineTo(X(prev.t + 1), Y(0)); g.lineTo(X(T), Y(0)); }
+  g.stroke();
+  g.fillStyle = css('--crit');
+  for (const r of arr) if (r.lost > 0 && r.t > t0 && r.t <= T) { g.beginPath(); g.arc(X(r.t), top + 4, 4, 0, 7); g.fill(); }
+  cv._view = { t0, arr, X };
+}
+function hoverSpark(cv) {
+  const tip = $('tip');
+  cv.addEventListener('mousemove', ev => {
+    const v = cv._view;
+    if (!v) return;
+    const rect = cv.getBoundingClientRect();
+    const t = v.t0 + (ev.clientX - rect.left) / rect.width * SPARK_S;
+    const r = at(v.arr, t + 0.5);
+    tip.style.display = 'block';
+    tip.style.left = (ev.clientX + 14) + 'px'; tip.style.top = (ev.clientY - 30) + 'px';
+    tip.textContent = r && t - r.t < 1.5 ? `${clockText(r.t)} · ${r.n} objects/s · ${r.lost} lost · longest wait ${Math.round(r.gap_ms)} ms`
+      : `${clockText(t)} · no objects`;
+  });
+  cv.addEventListener('mouseleave', () => { tip.style.display = 'none'; });
+}
+
+function drawSessions(T) {
+  const v = S.view;
+  const fmtRate = bps => bps >= 125000 ? `${(bps * 8 / 1e6).toFixed(1)} Mb/s` : `${(bps / 1000).toFixed(1)} kB/s`;
+  let html = '<tr><th>Link</th><th>Session</th><th class="num">Cost</th><th class="num">RTT</th><th class="num">Rate →</th><th class="num">Rate ←</th></tr>';
+  for (const [a, b] of v.links || []) {
+    const sa = session(a, b, T), sb = session(b, a, T);
+    const known = [sa, sb].filter(x => x !== undefined);
+    let state = '—';
+    if (known.length) state = known.some(x => x && x.up) ? 'up' : '<span class="down">✕ down</span>';
+    const costs = [cost(a, b, T), cost(b, a, T)].map(x => x || '—').join(' / ');
+    const rtt = [sa, sb].find(x => x && x.srtt_ms != null);
+    html += `<tr><td>${esc(a)} – ${esc(b)}</td><td>${state}</td><td class="num">${costs}</td>
+      <td class="num">${rtt ? rtt.srtt_ms.toFixed(rtt.srtt_ms < 1 ? 2 : 1) + ' ms' : '—'}</td>
+      <td class="num">${fmtRate(rateAt(a + '>' + b, T))}</td><td class="num">${fmtRate(rateAt(b + '>' + a, T))}</td></tr>`;
+  }
+  $('sessions').innerHTML = html;
+}
+function drawRelays(T) {
+  const order = S.view.order || [];
+  const rows = order.map(n => ({ n, c: at(S.cpu.get(n), T) })).map(x => ({ ...x, c: x.c && T - x.c.t < 3 ? x.c : null }));
+  const peak = Math.max(0.5, ...rows.map(x => (x.c && x.c.cores) || 0));
+  $('relays').innerHTML = rows.map(({ n, c }) => {
+    const cores = c && c.cores !== null ? c.cores : null;
+    const pct = cores === null ? 0 : Math.min(100, cores / peak * 100);
+    const mem = c && c.mem ? `${Math.round(c.mem / 2 ** 20)} MiB` : '';
+    return `<div class="relay"><span>${esc(n)}</span><span class="bar"><span style="width:${pct}%;background:var(${impl(n).color})"></span></span>
+      <span class="num">${cores === null ? '—' : cores.toFixed(2)}${c && c.basis === 'host' ? ' host' : ''}${mem ? ' · ' + mem : ''}</span></div>`;
+  }).join('');
+  const basis = new Set(rows.filter(x => x.c).map(x => x.c.basis));
+  $('basis').textContent = basis.size ? `CPU in cores of the ${[...basis].map(b => ({ container: 'relay container', process: 'relay process', host: 'whole host' })[b]).join(', ')}` : 'No CPU samples';
+}
+
+function eventText(e) {
+  const verb = e.verb || '';
+  const peer = e.peer ? ` ${e.peer}` : '';
+  const what = {
+    'peer.metric': `${e.on} sets the cost of its session to ${e.peer} to ${e.metric}`,
+    'peer.add': `${e.on} adds peer${peer}`, 'peer.remove': `${e.on} removes peer${peer}`,
+    'peer.restart': `${e.on} restarts its session to${peer}`,
+    'node.stop': `${e.on} stops gracefully`, 'node.kill': `${e.on} is killed`, 'node.start': `${e.on} starts`,
+    'node.restart': `${e.on} restarts`, 'link.down': `link ${e.on} – ${e.peer} goes down`,
+    'link.impair': `link ${e.on} – ${e.peer} impaired${e.spec ? ` (${e.spec})` : ''}`, 'link.clear': `link ${e.on} – ${e.peer} cleared`,
+    'sub.start': `viewer ${e.sub} joins on ${e.on}`, 'sub.stop': `viewer ${e.sub} leaves ${e.on}`, 'sub.kill': `viewer ${e.sub} is killed on ${e.on}`,
+  }[verb] || `${verb} ${e.on || ''}${peer}`;
+  return what;
+}
+function drawTicker(T) {
+  const items = [
+    ...S.events.filter(e => e.t <= T).map(e => ({ t: e.t, icon: e.ok === false ? '✕' : '◆', crit: e.ok === false, text: eventText(e), note: e.label })),
+    ...S.derived.filter(e => e.t <= T),
+  ].sort((x, y) => y.t - x.t).slice(0, 7);
+  const ol = $('ticker');
+  const key = items.map(i => i.t + i.text).join('|');
+  if (ol.dataset.key === key) return;
+  const first = ol.dataset.key === undefined, old = new Set((ol.dataset.key || '').split('|'));
+  ol.dataset.key = key;
+  ol.innerHTML = items.length ? '' : '<li class="empty"><span></span><span></span><span>Nothing yet</span></li>';
+  for (const i of items) {
+    const li = document.createElement('li');
+    if (!first && !old.has(i.t + i.text) && S.mode === 'live') li.className = 'fresh';
+    li.innerHTML = `<span class="when">${clockText(i.t)}</span><span style="color:${i.crit ? 'var(--crit)' : 'var(--ink2)'}">${i.icon}</span><span></span>`;
+    li.lastChild.textContent = i.text;
+    if (i.note) { const n = document.createElement('span'); n.className = 'note'; n.textContent = ` · ${i.note}`; li.lastChild.appendChild(n); }
+    ol.appendChild(li);
+  }
+}
+
+function base() { return S.view.t_zero || S.tmin || 0; }
+function clockText(t) {
+  const s = Math.max(0, t - base()), m = Math.floor(s / 60);
+  return `${m}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+}
+function drawHeader(T) {
+  const v = S.view;
+  const mode = $('mode');
+  if (S.mode === 'replay') { mode.className = 'pill replay'; mode.textContent = 'REPLAY'; }
+  else if (!v.order) { mode.className = 'pill idle'; mode.textContent = 'WAITING FOR A TEST'; }
+  else if (v.ended) { mode.className = 'pill idle'; mode.textContent = 'ENDED'; }
+  else if (noData()) { mode.className = 'pill stale'; mode.textContent = `NO DATA FOR ${Math.floor(noData())} S`; }
+  else { mode.className = 'pill live'; mode.textContent = 'LIVE'; }
+  $('label').textContent = v.label ? `${v.deployment || ''} · ${v.label}` : '';
+  $('desc').textContent = v.description || '';
+  $('clock').textContent = T === null ? '' : `t+${clockText(T)}` + (S.mode === 'replay' ? ` / ${clockText(S.tmax)}` : '');
+  const present = [...new Set((v.order || []).map(n => impl(n)))];
+  $('legend').innerHTML = present.map(i => `<span><i style="background:var(${i.color})"></i>${esc(i.name)}</span>`).join('')
+    + (v.order ? `<span><i class="flow"></i>carrying the track</span>` : '');
+}
+
+function tick() {
+  if (!S) return;
+  const now = performance.now(), dt = (now - S.last) / 1000;
+  S.last = now;
+  if (S.tmax === null) { drawHeader(null); return; }
+  if (S.mode === 'replay') {
+    if (S.T === null) S.T = S.tmin;
+    if (S.playing) S.T = Math.min(S.tmax, S.T + dt * S.speed);
+    if (S.T >= S.tmax) setPlaying(false);
+    const pos = $('pos');
+    if (document.activeElement !== pos) pos.value = S.T;
+  } else {
+    S.T = S.tmax + noData();
+  }
+  if (!S.layout) S.layout = layout();
+  const T = S.T;
+  drawHeader(T); drawTopo(T); drawViewers(T); drawSessions(T); drawRelays(T); drawTicker(T);
+}
+
+function setPlaying(on) { S.playing = on; $('play').textContent = on ? '❚❚' : '▶'; }
+function controls() {
+  const c = $('controls');
+  c.hidden = S.mode !== 'replay';
+  if (c.hidden || S.tmax === null) return;
+  const pos = $('pos');
+  pos.min = S.tmin; pos.max = S.tmax; pos.value = S.T ?? S.tmin;
+  pos.oninput = () => { S.T = +pos.value; };
+  $('play').onclick = () => { if (S.T >= S.tmax) S.T = S.tmin; setPlaying(!S.playing); };
+  $('speeds').innerHTML = [1, 2, 5, 10].map(x => `<button data-x="${x}" aria-pressed="${x === S.speed}">${x}×</button>`).join(' ');
+  $('speeds').querySelectorAll('button').forEach(b => b.onclick = () => {
+    S.speed = +b.dataset.x;
+    $('speeds').querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', x === b));
+  });
+  const span = S.tmax - S.tmin || 1;
+  $('ticks').innerHTML = S.events.map(e => `<span style="left:calc(${(e.t - S.tmin) / span * 100}% - 1px)" title="${esc(eventText(e))}"></span>`).join('');
+}
+
+let source = null;
+async function load() {
+  if (source) { source.close(); source = null; }
+  let h;
+  try { h = await (await fetch('/history')).json(); } catch (e) { setTimeout(load, 3000); return; }
+  S = fresh(h);
+  heard(h.idle_s);
+  delete $('ticker').dataset.key;
+  ingest(h.rows);
+  if (S.mode === 'replay') { S.T = S.tmin; controls(); }
+  else {
+    controls();
+    source = new EventSource('/events?since=' + S.seq);
+    source.onmessage = ev => {
+      const m = JSON.parse(ev.data);
+      if (m.epoch !== S.epoch) { load(); return; }
+      heard(m.idle_s);
+      ingest(m.rows);
+    };
+    source.onerror = () => { source.close(); source = null; setTimeout(load, 3000); };
+  }
+}
+
+document.addEventListener('keydown', ev => {
+  if (ev.target.tagName === 'INPUT' && ev.key !== ' ') return;
+  if (ev.key === 't' || ev.key === 'T') toggleTheme();
+  if (!S || S.mode !== 'replay') return;
+  if (ev.key === ' ') { ev.preventDefault(); $('play').click(); }
+  if (ev.key === 'ArrowRight') S.T = Math.min(S.tmax, S.T + 5);
+  if (ev.key === 'ArrowLeft') S.T = Math.max(S.tmin, S.T - 5);
+  if (ev.key === 'Home') S.T = S.tmin;
+});
+function toggleTheme() {
+  const dark = matchMedia('(prefers-color-scheme: dark)').matches;
+  const cur = document.documentElement.dataset.theme || (dark ? 'dark' : 'light');
+  const next = cur === 'dark' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = next;
+  localStorage.setItem('fabric-view-theme', next);
+}
+$('theme').onclick = toggleTheme;
+const saved = new URLSearchParams(location.search).get('theme') || localStorage.getItem('fabric-view-theme');
+if (saved) document.documentElement.dataset.theme = saved;
+load();
+setInterval(tick, 250);
+</script>
+</body>
+</html>

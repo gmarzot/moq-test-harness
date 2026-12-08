@@ -1,0 +1,698 @@
+#!/usr/bin/env python3
+"""Watch a fabric test on a local page: its topology, the traffic on each link, the path the track takes,
+relay CPU and memory, peer sessions, events and each subscriber's delivery.
+
+  ./bin/fabric-view [PATH]                # follow the newest running test under PATH (default: results/fabric)
+  ./bin/fabric-view --replay TEST_DIR     # a finished test, on the same page
+
+Then open http://127.0.0.1:8766/. Live mode only reads what a run already writes: the test's meta.json and
+faults.jsonl in its results folder, and the clients' logs and the pollers' files on the fabric's hosts, each
+followed with a niced tail over the harness's own ssh connections. It starts nothing on a host and the run
+does not know it is there.
+"""
+import argparse
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import math
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import threading
+import time
+from urllib.parse import parse_qs, urlparse
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'lib'))
+import telemetry  # noqa: E402
+from fabric import topology  # noqa: E402
+from fabric.report import DGRAM, NORMAL, RECV, SEND, SUMMARY  # noqa: E402
+
+PAGE = ROOT / 'lib/fabric-view.html'
+RESULTS = ROOT / 'results' / 'fabric'
+MAX_ROWS = 400000  # several hours of a five-relay fabric's per-second rows
+LIST_S = 2         # how often live mode looks for new files and a newer test
+STALE_S = 1.2      # an open second of arrivals is sent once its log has been quiet this long
+HOLD_S = 1.0       # a skipped object this late counts as lost
+MAX_SKIP = 100000
+CONNECTED = ('connected', 'kConnected')
+
+
+def tsline(raw):
+    """(epoch, text) from a tsline-prefixed log line, or (None, None)."""
+    head, _, text = raw.partition(' ')
+    try:
+        return float(head), text
+    except ValueError:
+        return None, None
+
+
+def names_by_address(meta):
+    out = {}
+    addr = meta.get('addressing') or {}
+    for n, ip in ((addr.get('access') or {}).get('hosts') or {}).items():
+        out[ip] = n
+    for link in addr.get('links', []):
+        for n in link['pair']:
+            if n in link:
+                out[link[n]] = n
+    return out
+
+
+def view_of(meta, test_dir):
+    """The page's description of a test, from its meta.json."""
+    order = meta['order']
+    scen = meta.get('scenario') or {}
+    try:
+        publisher = topology.resolve(scen.get('publisher', 'ingest'), order)
+    except topology.TopologyError:
+        publisher = None
+    opts = meta.get('options') or {}
+    named = {k: v['on'] for k, v in (meta.get('named_subscribers') or {}).items()}
+    return dict(label=meta.get('label'), test=str(test_dir), deployment=meta.get('deployment'),
+                description=scen.get('description', ''), order=order, links=meta.get('links', []),
+                adapters=meta.get('adapters') or {n: meta.get('adapter') for n in order},
+                publisher=publisher, named=named, rate=opts.get('rate'), object_size=opts.get('object_size'),
+                group_size=opts.get('group_size'), t_zero=meta.get('t_zero'), ended=meta.get('ended'))
+
+
+class Rate:
+    """Per-second rate of a cumulative counter: a value each time a sample crosses into a new second."""
+
+    def __init__(self):
+        self.last = None
+
+    def feed(self, t, value):
+        if value is None or self.last is None or value < self.last[1]:
+            self.last = None if value is None else (t, value)
+            return None
+        t0, v0 = self.last
+        if t <= t0 or int(t) == int(t0):
+            return None
+        self.last = (t, value)
+        return (value - v0) / (t - t0)
+
+
+def sessions(doc, names):
+    """Peer sessions from a /peering or /moq-fabric document, each named by the node it reaches."""
+    out = []
+    for p in (doc or {}).get('peers', []):
+        peer = p.get('contact') or names.get(p.get('host'))
+        if not peer:
+            continue
+        srtt = p.get('srtt_us')
+        out.append(dict(peer=peer, up=p.get('status') in CONNECTED, origin=p.get('origin'),
+                        srtt_ms=srtt / 1000 if srtt is not None else None,
+                        # A session's cost is the higher of its own metric and the node's.
+                        metric=max(p.get('metric') or 0, p.get('node_metric') or 0) or None,
+                        node_metric=p.get('node_metric'), role=p.get('node_type')))
+    return out
+
+
+def peers_row(node, t, doc, names):
+    doc = doc or {}
+    return dict(k='peers', node=node, t=t, role=doc.get('node_type'),
+                node_metric=doc.get('node_metric', doc.get('metric')), sessions=sessions(doc, names))
+
+
+class Poll:
+    """poll-<node>.jsonl: the relay's peer sessions each time its peering document changes."""
+
+    def __init__(self, node, ctx):
+        self.node, self.names = node, ctx['names']
+
+    def feed(self, line):
+        row = json.loads(line)
+        if row.get('name') != 'peering':
+            return []
+        if row.get('status') not in (None, 200):
+            return [dict(k='peers', node=self.node, t=row['t'], sessions=None)]
+        if not row.get('body'):
+            return []
+        return [peers_row(self.node, row['t'], json.loads(row['body']), self.names)]
+
+
+class Netdev:
+    """poll-net-<node>.jsonl on Docker fabrics: bytes/s the relay sent to each peer, from its link interfaces."""
+
+    def __init__(self, node, ctx):
+        self.node = node
+        self.by_ip = {}
+        for link in (ctx['meta'].get('addressing') or {}).get('links', []):
+            if node in link['pair'] and node in link:
+                self.by_ip[link[node]] = next(m for m in link['pair'] if m != node)
+        self.ifaces, self.rates = {}, {}
+
+    def feed(self, line):
+        row = json.loads(line)
+        if row.get('name') == 'ifaddr':
+            self.ifaces = {dev: self.by_ip[ip] for dev, ip in row['body'].items() if ip in self.by_ip}
+            return []
+        if row.get('name') != 'netdev':
+            return []
+        out = []
+        for dev, peer in self.ifaces.items():
+            if dev in row['dev']:
+                bps = self.rates.setdefault(peer, Rate()).feed(row['t'], row['dev'][dev][2])
+                if bps is not None:
+                    out.append(dict(k='link', t=row['t'], src=self.node, dst=peer, bps=bps))
+        return out
+
+
+class Monitor:
+    """monitor-<host>.jsonl on VM fabrics: bytes/s to each peer from nft counters, the relay process's CPU and
+    memory (the host's CPU when the process is not sampled) and the peering document it fetched."""
+
+    def __init__(self, host, ctx):
+        self.host, self.names = host, ctx['names']
+        self.hz = 100
+        self.links, self.cpu = {}, Rate()
+        self.seen_process = False
+
+    def feed(self, line):
+        row = json.loads(line)
+        if row.get('type') == 'metadata':
+            self.hz = row.get('clock_ticks', 100)
+            return []
+        t = row.get('t_wall')
+        if t is None:
+            return []
+        out = []
+        for peer, (b, _) in ((row.get('nft') or {}).get('out') or {}).items():
+            bps = self.links.setdefault(peer, Rate()).feed(t, b)
+            if bps is not None:
+                out.append(dict(k='link', t=t, src=self.host, dst=peer, bps=bps))
+        comm = row.get('comm') or {}
+        if comm.get('count'):
+            self.seen_process = True
+            cores = self.cpu.feed(t, comm['ticks'] / self.hz)
+            if cores is not None:
+                out.append(dict(k='cpu', t=t, node=self.host, cores=cores, mem=comm['rss_bytes'], basis='process'))
+        elif self.seen_process:
+            self.cpu.feed(t, None)
+            out.append(dict(k='cpu', t=t, node=self.host, cores=None, mem=None, basis='process'))
+        elif 'cpu' in row:
+            total, idle = telemetry.cpu(row['cpu'])['cpu']
+            cores = self.cpu.feed(t, (total - idle) / self.hz)
+            if cores is not None:
+                out.append(dict(k='cpu', t=t, node=self.host, cores=cores, mem=None, basis='host'))
+        doc = (row.get('json') or {}).get('peering')
+        if doc:
+            try:
+                out.append(peers_row(self.host, t, json.loads(doc), self.names))
+            except ValueError:
+                pass
+        return out
+
+
+class Cgroup:
+    """cgroup.jsonl on Docker fabrics: each container's CPU and anonymous memory; null while it is not running."""
+
+    def __init__(self, _ctx=None):
+        self.cpu = {}
+
+    def feed(self, line):
+        row = json.loads(line)
+        out = []
+        for n, v in (row.get('cg') or {}).items():
+            rate = self.cpu.setdefault(n, Rate())
+            if v is None:
+                rate.feed(row['t'], None)
+                out.append(dict(k='cpu', t=row['t'], node=n, cores=None, mem=None, basis='container'))
+                continue
+            cores = rate.feed(row['t'], v[0] / 1e6)
+            if cores is not None:
+                out.append(dict(k='cpu', t=row['t'], node=n, cores=cores, mem=v[1], basis='container'))
+        return out
+
+
+class Faults:
+    """faults.jsonl: each event the scenario ran, at the host time it started."""
+
+    def __init__(self, _ctx=None):
+        pass
+
+    def feed(self, line):
+        ev = json.loads(line)
+        t = ev.get('t0')
+        if t is None:
+            return []
+        keep = {k: v for k, v in ev.items() if k not in ('response', 'out', 't0') and not isinstance(v, (dict, list))}
+        return [dict(keep, k='event', t=t)]
+
+
+def missing(prev, cur, group_size):
+    """Objects skipped between two arrivals in publish order; 0 when the second is not later."""
+    (g0, o0), (g1, o1) = prev, cur
+    if (g1, o1) <= (g0, o0):
+        return 0
+    if g1 == g0:
+        return o1 - o0 - 1
+    return (group_size - 1 - o0) + o1 + (g1 - g0 - 1) * group_size
+
+
+def between(prev, cur, group_size):
+    """The objects missing() counts."""
+    g, o = prev
+    while True:
+        o += 1
+        if o >= group_size:
+            g, o = g + 1, 0
+        if (g, o) >= cur:
+            return
+        yield g, o
+
+
+class Arrivals:
+    """Objects a client's log shows sent (pub) or received (sub), per second: how many, the longest wait for
+    one, how many are missing, and the latest group and object. A skipped object counts as lost once it is
+    HOLD_S late, and no longer if it still arrives, so a test's total is the report's."""
+
+    def __init__(self, kind, name, node, group_size):
+        self.kind, self.name, self.node, self.group_size = kind, name, node, group_size
+        self.sec = None
+        self.n = self.lost = 0
+        self.gap = 0.0
+        self.prev = self.prev_t = None
+        self.seen, self.low, self.high = set(), None, None
+        self.skipped, self.counted = {}, set()
+
+    def account(self, t, cur):
+        if cur not in self.seen:
+            self.seen.add(cur)
+            if cur in self.counted:
+                self.counted.discard(cur)
+                self.lost -= 1
+            self.skipped.pop(cur, None)
+            if self.high is None:
+                self.low = self.high = cur
+            ends = None
+            if cur > self.high:
+                ends, self.high = (self.high, cur), cur
+            elif cur < self.low:
+                ends, self.low = (cur, self.low), cur
+            # A longer jump is another publisher's numbering, not loss.
+            if ends and missing(*ends, self.group_size) <= MAX_SKIP:
+                self.skipped.update(dict.fromkeys(between(*ends, self.group_size), t))
+        self.settle(t - HOLD_S)
+
+    def settle(self, before):
+        late = [k for k, t in self.skipped.items() if t <= before]
+        for k in late:
+            del self.skipped[k]
+        self.counted.update(late)
+        self.lost += len(late)
+
+    def match(self, text):
+        if self.kind == 'pub':
+            return SEND.search(text)
+        m = RECV.search(text) or DGRAM.search(text)
+        return m if m and m[3] in NORMAL else None
+
+    def feed(self, line):
+        t, text = tsline(line)
+        if t is None:
+            return []
+        if self.kind == 'sub' and SUMMARY['objects'].search(text):
+            # sub_bench prints its summary as it exits.
+            return self.finish() + [dict(k='done', name=self.name, node=self.node, t=t)]
+        m = self.match(text)
+        if not m:
+            return []
+        out = self.flush() if self.sec is not None and int(t) != self.sec else []
+        self.sec = int(t)
+        cur = (int(m[1]), int(m[2]))
+        if self.prev_t is not None:
+            self.gap = max(self.gap, t - self.prev_t)
+        if self.kind == 'sub' and self.group_size:
+            self.account(t, cur)
+        self.prev, self.prev_t = cur, t
+        self.n += 1
+        return out
+
+    def pending(self):
+        return self.n > 0
+
+    def finish(self):
+        """The last rows: what is still missing is lost."""
+        self.settle(math.inf)
+        return self.flush()
+
+    def flush(self):
+        if not self.n and not self.lost:
+            return []
+        row = dict(k=self.kind, name=self.name, node=self.node, t=self.sec + 1, last_t=self.prev_t, n=self.n,
+                   lost=self.lost, gap_ms=round(self.gap * 1000, 1), g=self.prev[0], o=self.prev[1])
+        self.n = self.lost = 0
+        self.gap = 0.0
+        return [row]
+
+
+SUB_LOG = re.compile(r'(sub|back|cold|warm)-(.+)\.log$')
+FILES = (
+    (re.compile(r'poll-net-(.+)\.jsonl$'), lambda m, ctx: Netdev(m[1], ctx)),
+    (re.compile(r'poll-(?!net-|state-)(.+)\.jsonl$'), lambda m, ctx: Poll(m[1], ctx)),
+    (re.compile(r'monitor-(.+)\.jsonl$'), lambda m, ctx: Monitor(m[1], ctx)),
+    (re.compile(r'cgroup\.jsonl$'), lambda m, ctx: Cgroup()),
+    (re.compile(r'faults\.jsonl$'), lambda m, ctx: Faults()),
+    (re.compile(r'pub\.log$'), lambda m, ctx: Arrivals('pub', 'pub', ctx['view']['publisher'],
+                                                       ctx['view']['group_size'])),
+)
+
+
+def parser_for(name, ctx):
+    """The parser for one file of a test's results, or None for a file the page does not use."""
+    for rx, make in FILES:
+        m = rx.fullmatch(name)
+        if m:
+            return make(m, ctx)
+    m = SUB_LOG.fullmatch(name)
+    if m:
+        who = m[2]
+        node = who if who in ctx['view']['order'] else ctx['view']['named'].get(who)
+        if node:
+            return Arrivals('sub', f'{m[1]}-{who}', node, ctx['view']['group_size'])
+    return None
+
+
+def feed(parser, line):
+    try:
+        return parser.feed(line)
+    except (ValueError, KeyError, TypeError, IndexError):
+        return []
+
+
+def context(meta, test_dir):
+    return dict(meta=meta, view=view_of(meta, test_dir), names=names_by_address(meta))
+
+
+class Store:
+    """The current test's rows in arrival order, for the page's history and event stream."""
+
+    def __init__(self, mode):
+        self.cond = threading.Condition()
+        self.rows = deque(maxlen=MAX_ROWS)
+        self.seq = 0
+        self.epoch = 0
+        self.view = None
+        self.mode = mode
+        self.heard = time.monotonic()
+
+    def idle_s(self):
+        """Seconds since the test's last row, or its start."""
+        return round(time.monotonic() - self.heard, 1)
+
+    def start(self, view):
+        with self.cond:
+            self.rows.clear()
+            self.heard = time.monotonic()
+            self.view = view
+            self.epoch += 1
+            self.cond.notify_all()
+
+    def update_view(self, **changes):
+        with self.cond:
+            self.view = dict(self.view or {}, **changes)
+            self.epoch += 1
+            self.cond.notify_all()
+
+    def extend(self, rows):
+        if not rows:
+            return
+        with self.cond:
+            self.heard = time.monotonic()
+            for r in rows:
+                self.seq += 1
+                self.rows.append(dict(r, seq=self.seq))
+            self.cond.notify_all()
+
+    def since(self, seq):
+        out = []
+        with self.cond:
+            for r in reversed(self.rows):
+                if r['seq'] <= seq:
+                    break
+                out.append(r)
+        return out[::-1]
+
+
+def replay(test_dir, store):
+    """Every row of a finished test, in time order."""
+    test_dir = Path(test_dir)
+    meta = json.loads((test_dir / 'meta.json').read_text())
+    ctx = context(meta, test_dir)
+    rows = []
+    for path in sorted(test_dir.iterdir()):
+        p = parser_for(path.name, ctx) if path.is_file() else None
+        if p is None:
+            continue
+        with path.open(errors='replace') as f:
+            for line in f:
+                rows += feed(p, line)
+        if isinstance(p, Arrivals):
+            rows += p.finish()
+    rows.sort(key=lambda r: r['t'])
+    store.start(ctx['view'])
+    store.extend(rows)
+
+
+def harness_home(test_dir):
+    """The harness checkout a test's results folder belongs to (results/fabric/<run>/<test>)."""
+    home = Path(test_dir).resolve().parents[3]
+    return home if (home / 'lib' / 'fabric').is_dir() else ROOT
+
+
+def sources(meta, test_dir):
+    """[(host, folder)] where a running test's clients and pollers write: the Docker host, or each VM."""
+    import config
+    from fabric.docker import DockerFabric
+    home = harness_home(test_dir)
+    dep = config.load_deployment(meta['deployment'], home)
+    links = [tuple(p) for p in meta['links']]
+    if dep.provider == 'docker':
+        fab = DockerFabric(dep, links)
+        stack = home / '.testbed' / 'fabric' / dep.name / 'stack' if fab.host.local else fab.stack
+        return [(fab.host, f'{stack}/results/{meta["label"]}')]
+    from fabric.vm import VMFabric
+    fab = VMFabric(dep, links, inventory=json.loads((home / '.testbed' / 'inventory.json').read_text()))
+    return [(fab.hostfor(t), fab.results_dir(meta['label'])) for t in fab.targets()]
+
+
+class LocalHost:
+    """This machine, as a host to run commands on."""
+
+    def argv(self, script):
+        return ['bash', '-c', script]
+
+
+def running_test(path):
+    """path when it is a test folder; else the newest test under it, if its meta.json has no end time yet."""
+    path = Path(path)
+    if (path / 'meta.json').is_file():
+        return path
+    found = [*path.glob('*/*/meta.json'), *path.glob('*/meta.json')]
+    if not found:
+        return None
+    newest = max(found, key=lambda p: (p.stat().st_mtime_ns, str(p)))
+    try:
+        return None if 'ended' in json.loads(newest.read_text()) else newest.parent
+    except (OSError, ValueError):
+        return None
+
+
+class Follower:
+    """One file followed with tail -F on its host; its rows go to the store. A dropped connection resumes
+    where it left off."""
+
+    def __init__(self, host, path, parser, store, stop):
+        self.host, self.path, self.parser, self.store, self.stop = host, path, parser, store, stop
+        self.lock = threading.Lock()
+        self.heard = time.monotonic()
+        self.offset = 0
+        self.proc = None
+
+    def start(self):
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        while not self.stop.is_set():
+            cmd = f'exec nice -n 19 tail -c +{self.offset + 1} -F {shlex.quote(self.path)} 2>/dev/null'
+            self.proc = subprocess.Popen(self.host.argv(cmd), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            for raw in self.proc.stdout:
+                if self.stop.is_set():
+                    break
+                if not raw.endswith(b'\n'):
+                    break  # a partial line at exit: read it whole next time
+                self.offset += len(raw)
+                with self.lock:
+                    rows = feed(self.parser, raw.decode(errors='replace'))
+                    self.heard = time.monotonic()
+                self.store.extend(rows)
+            self.proc.terminate()
+            self.stop.wait(LIST_S)
+
+    def flush_if_quiet(self):
+        """Send an open second of arrivals once the log has gone quiet, so a stall shows while it lasts."""
+        if not isinstance(self.parser, Arrivals):
+            return
+        with self.lock:
+            rows = self.parser.flush() if self.parser.pending() and time.monotonic() - self.heard > STALE_S else []
+        self.store.extend(rows)
+
+    def close(self):
+        if self.proc:
+            self.proc.terminate()
+
+
+class Live:
+    """Follows the newest running test under a results folder, moving on when a newer one starts."""
+
+    def __init__(self, path, store, stop, find_sources=sources):
+        self.path, self.store, self.stop, self.find_sources = Path(path), store, stop, find_sources
+        self.test = None
+        self.test_stop = None
+        self.followers = {}
+        self.where = []
+        self.ctx = None
+
+    def start(self):
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        last = 0.0
+        while not self.stop.is_set():
+            if time.monotonic() - last >= LIST_S:
+                last = time.monotonic()
+                try:
+                    self.step()
+                except Exception as exc:  # a host or file that is not there yet; try again
+                    print(f'fabric-view: {exc}', file=sys.stderr, flush=True)
+            for f in list(self.followers.values()):
+                f.flush_if_quiet()
+            self.stop.wait(0.25)
+
+    def step(self):
+        test = running_test(self.path)
+        if test and test != self.test:
+            self.switch(test)
+        if not self.test:
+            return
+        if not self.store.view.get('ended'):
+            try:
+                ended = json.loads((self.test / 'meta.json').read_text()).get('ended')
+            except (OSError, ValueError):
+                ended = None
+            if ended:
+                self.store.update_view(ended=ended)
+        for host, folder, results in self.where:
+            self.discover(host, folder, results)
+
+    def switch(self, test):
+        if self.test_stop:
+            self.test_stop.set()
+            for f in self.followers.values():
+                f.close()
+        meta = json.loads((test / 'meta.json').read_text())
+        self.test, self.test_stop, self.followers = test, threading.Event(), {}
+        self.ctx = context(meta, test)
+        self.store.start(self.ctx['view'])
+        self.where = [(LocalHost(), str(test), True)] + [(h, d, False) for h, d in self.find_sources(meta, test)]
+        print(f'fabric-view: following {test}', flush=True)
+
+    def discover(self, host, folder, results):
+        """Follow the new files in folder: faults.jsonl in the test's results folder, the rest on the fabric's hosts."""
+        try:
+            r = subprocess.run(host.argv(f'ls -1 {shlex.quote(folder)} 2>/dev/null'), capture_output=True, text=True,
+                               timeout=20)
+        except (OSError, subprocess.SubprocessError):
+            return
+        for name in r.stdout.split():
+            key = (folder, id(host), name)
+            if key in self.followers or (name == 'faults.jsonl') != results:
+                continue
+            parser = parser_for(name, self.ctx)
+            if parser is None:
+                continue
+            f = Follower(host, f'{folder}/{name}', parser, self.store, self.test_stop)
+            self.followers[key] = f
+            f.start()
+
+
+class Handler(BaseHTTPRequestHandler):
+    store = None
+
+    def log_message(self, *args):
+        pass
+
+    def send_body(self, body, content_type):
+        self.send_response(200)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        url = urlparse(self.path)
+        if url.path == '/':
+            self.send_body(PAGE.read_bytes(), 'text/html; charset=utf-8')
+        elif url.path == '/history':
+            s = self.store
+            with s.cond:
+                body = dict(mode=s.mode, epoch=s.epoch, view=s.view, idle_s=s.idle_s(), rows=list(s.rows))
+            self.send_body(json.dumps(body).encode(), 'application/json')
+        elif url.path == '/events':
+            self.events(int(parse_qs(url.query).get('since', ['0'])[0]))
+        else:
+            self.send_error(404)
+
+    def events(self, seq):
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        try:
+            while True:
+                with self.store.cond:
+                    self.store.cond.wait(5)
+                    epoch = self.store.epoch
+                rows = self.store.since(seq)
+                if rows:
+                    seq = rows[-1]['seq']
+                msg = json.dumps(dict(epoch=epoch, idle_s=self.store.idle_s(), rows=rows))
+                self.wfile.write(f'data: {msg}\n\n'.encode())
+                self.wfile.flush()
+        except OSError:
+            pass
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('path', nargs='?', default=str(RESULTS),
+                   help='a test folder, or a results folder to watch for running tests (default: %(default)s)')
+    p.add_argument('--replay', metavar='TEST_DIR', help='show a finished test instead of following one')
+    p.add_argument('--port', type=int, default=8766, help='local port (default: %(default)s)')
+    args = p.parse_args()
+    store = Store('replay' if args.replay else 'live')
+    stop = threading.Event()
+    if args.replay:
+        replay(args.replay, store)
+    else:
+        store.view = {}
+        Live(args.path, store, stop).start()
+    Handler.store = store
+    server = ThreadingHTTPServer(('127.0.0.1', args.port), Handler)
+    server.daemon_threads = True
+    print(f'http://127.0.0.1:{args.port}/', flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+
+
+if __name__ == '__main__':
+    main()
