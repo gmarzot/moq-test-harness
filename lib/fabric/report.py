@@ -359,7 +359,12 @@ def cpu_series(run_dir):
     """{name: (basis, series)} for usage(): each relay process (or whole host) on VMs, each container on Docker."""
     out = {}
     for path in sorted(Path(run_dir).glob('monitor-*.jsonl')):
-        rows = [json.loads(x) for x in path.read_text().splitlines() if x.strip()]
+        rows = []
+        for raw in path.read_text().splitlines():
+            try:
+                rows.append(json.loads(raw))
+            except ValueError:
+                continue
         hz = next((r['clock_ticks'] for r in rows if r.get('type') == 'metadata'), 100)
         rows = [r for r in rows if 'cpu' in r and 't_wall' in r]
         if any((r.get('comm') or {}).get('count') for r in rows):

@@ -126,6 +126,15 @@ class Costs(unittest.TestCase):
         self.assertIn('    r1          0.25/0.25 cores      45 MiB  (process)', text)
         self.assertIn('    load-1      2.00/2.00 cores       - MiB  (host)', text)
 
+    def test_a_line_cut_short_is_left_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'monitor-r1.jsonl'
+            monitor(path, 'h1', [dict(t_wall=100 + i, cpu=cpu_line(1000, 0),
+                                      comm=dict(ticks=25 * i, rss_bytes=2**20, threads=4, count=1)) for i in range(6)])
+            path.write_text(path.read_text() + '{"t_wall": 106, "cpu": "cp')
+            cost = report.costs(Path(tmp), ['r1'], {(0, i): 100 + i for i in range(6)})
+        self.assertEqual(cost['r1']['cores_mean'], 0.25)
+
 
 class Subs(unittest.TestCase):
     def test_the_test_sets_each_population(self):
