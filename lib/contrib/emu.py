@@ -55,10 +55,13 @@ WAITER_PY = r'''
 import json, select, socket, struct, subprocess, sys, threading, time
 plan = json.loads(sys.argv[1])
 anchor, table, cross = plan['anchor'], plan['table'], plan['cross']
-off = time.time() - time.monotonic()
 errors = []
 SNIFF_MAX_S, SNIFF_PAST_S, CANDIDATES, START_MAX_S = 0.1, 0.01, 8, 1.0
 lock = threading.Lock()
+
+def wall_offset():
+    # Read afresh each time: the wall clock may be stepped or slewed during a run.
+    return time.time() - time.monotonic()
 
 def emit(rec):
     with lock:
@@ -147,7 +150,7 @@ def sniff(s, devs, t0):
                    for _, typ, d in anc if typ == 35), time.time())
         if ts < t0:
             continue
-        got.append([round(ts - off - origin, 6), addr[0], len(data)])
+        got.append([round(ts - wall_offset() - origin, 6), addr[0], len(data)])
         if len(got) >= CANDIDATES or ts >= t0 + SNIFF_PAST_S:
             break
     return got
@@ -185,7 +188,7 @@ except OSError as e:
     start = None
     errors.append(f'start port: {e}')
 probe = sniffer()
-emit(dict(action='anchor_ready', anchor=anchor, anchor_real=anchor + off, lead_s=round(anchor - time.monotonic(), 6),
+emit(dict(action='anchor_ready', anchor=anchor, anchor_real=anchor + wall_offset(), lead_s=round(anchor - time.monotonic(), 6),
           netlink=nl is not None, sniffer=probe is not None))
 if probe:
     probe.close()
@@ -208,9 +211,9 @@ for a in plan['actions']:
         rc, via = elems(a['set']['op'], a['set']['name'], a['set']['devs'])
     if a.get('sh'):
         rc = subprocess.run(['sh', '-c', a['sh']], capture_output=True).returncode or rc
-    t1 = time.time()
+    t1m, t1 = time.monotonic(), time.time()
     rec = dict(action=a['action'], **a['args'], at_s=a['t'], t_s=round(t0m - origin, 6),
-               arm_s=[round(t0 - off - origin, 6), round(t1 - off - origin, 6)], t0=t0, t1=t1, rc=rc)
+               arm_s=[round(t0m - origin, 6), round(t1m - origin, 6)], t0=t0, t1=t1, rc=rc)
     if via:
         rec['via'] = via
     if sock is None:
