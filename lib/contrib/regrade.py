@@ -5,11 +5,12 @@ minimum budget for complete delivery, and the two-way wire ratio. CONTRIB.md, Re
   when it moves its PID forward; a repeat is a duplicate.
 - Scope: from the first random-access picture whose first TS is in the measurement window to the
   window's end; null packets apart.
-- Clocks (arrival outputs): a picture starts at its cadence slot (anchor + PTS offset) or at its first
-  TS's offer time; its TS that arrived by start + B rebuild its PES, and it is exact when the decoded
-  planes hash as the source's do.
+- Clocks (arrival outputs): a budget counts from a picture's cadence slot (anchor + PTS offset), from
+  its first TS's offer time (pes) or from its last TS's (last_ts); its TS that arrived by then + B
+  rebuild its PES, and it is exact when the decoded planes hash as the source's do.
 - Held outputs (SRT, RIST: after the receive buffer) are graded on their own schedule, as report.py
-  grades a playout output; their figures against the source's clock are kept as buffer_included.
+  grades a playout output: from the last TS's offer time, as last_ts. Their figures on the other two
+  clocks are kept as buffer_included.
 """
 from array import array
 import bisect
@@ -34,7 +35,8 @@ NULL_PID = tslib.NULL_PID
 PTS_WRAP = 1 << 33
 RECORD = struct.Struct('<qI')
 CODECS = {'mpeg1v': 'mpeg1video', 'mpeg2v': 'mpeg2video', 'h264': 'h264', 'hevc': 'hevc'}
-CLOCKS = ('cadence', 'pes')
+CLOCKS = ('cadence', 'pes', 'last_ts')
+CLOCK_NAMES = {'last_ts': 'last TS'}
 # Output taps graded first, when captured.
 PRIMARY = ('raw', 'out')
 
@@ -374,7 +376,7 @@ def grade(src, out, w0, w1, budgets, clocks, start=None, held=False):
         p['last_arrival'] = max(arr) if max(arr) >= 0 else None
         offered = t[p['first']]
         p['start'] = dict(cadence=offered if p['pts'] is None else anchor + pts_delta(pts0, p['pts']) * 100_000 // 9,
-                          pes=offered)
+                          pes=offered, last_ts=t[p['last']])
 
     def es(p, keep):
         """The picture's elementary stream from its kept packets, or None when its first packet is not kept."""
@@ -422,6 +424,8 @@ def grade(src, out, w0, w1, budgets, clocks, start=None, held=False):
         whole = sum(1 for p, keep in zip(pics, keeps) if p['tag'] in graded_tags and all(keep))
         return whole, dict(n=len(got), pct=pct(len(got), len(graded))), first_good(got)
 
+    if held:
+        clocks = [c for c in clocks if c != 'last_ts']    # its own schedule counts from there
     full = exact(run([[a >= 0 for a in p['arr']] for p in pics]))
     on_time, exact_at, first_at = {}, {}, {}
     for c in clocks:
@@ -440,7 +444,7 @@ def grade(src, out, w0, w1, budgets, clocks, start=None, held=False):
         edge, limit = own_limit(src, arrival, w1)
         res['playout'] = dict(rule=f'by own live edge + {report.PLAYOUT_SLACK_MS} ms', live_edge_ms=ms(edge),
                               limit_ms=ms(limit))
-        whole, got, first = by(lambda p: t[p['last']] + limit if limit is not None else w1)
+        whole, got, first = by(lambda p: p['start']['last_ts'] + limit if limit is not None else w1)
         on_time, exact_at, first_at, min_budget = {'playout': whole}, {'playout': got}, {'playout': first}, None
     res['pictures'] = dict(in_scope=len(graded), reference_missing=len(pics) - len(graded),
                            no_pts=sum(1 for p in pics if p['pts'] is None),
@@ -522,6 +526,10 @@ def fmt_exact(o, clock):
     return ' '.join(f"{b}: {v['pct']}% ({v['n']}/{n})" for b, v in ex.items()) or '-'
 
 
+def clock_names(clocks):
+    return [CLOCK_NAMES.get(c, c) for c in clocks]
+
+
 def fmt_own(o):
     """A held output's exact pictures on its own schedule, with the delay it allows."""
     v = ((o.get('pictures') or {}).get('exact') or {}).get('playout')
@@ -549,8 +557,8 @@ def line(rec):
     if is_held(rec['primary']):
         text += f'on its own schedule {fmt_own(o)}'
     else:
-        text += (', '.join(f'{c} {fmt_exact(o, c)}' for c in clocks)
-                 + f", min complete {'/'.join(clocks)} {fmt_min(o, 'complete', clocks)} ms, pictures "
+        text += (', '.join(f'{name} {fmt_exact(o, c)}' for c, name in zip(clocks, clock_names(clocks)))
+                 + f", min complete {'/'.join(clock_names(clocks))} {fmt_min(o, 'complete', clocks)} ms, pictures "
                    f"{fmt_min(o, 'pictures', clocks)} ms")
     return (text + (f", wire {w['ratio']}x" if w else ', wire -') + first_good_text(o)
             + (f', {no_pts_text(o)}' if no_pts_text(o) else '') + (f" ({o['error']})" if o.get('error') else ''))
@@ -576,13 +584,16 @@ def markdown(records):
     out = ['# Regrade', '',
            'One output per run, acquired scope. Exact: pictures whose decoded planes match the source.', '',
            '- An arrival output (raw: MoQT) is graded at each budget B (ms) on each clock. Min budgets in ms '
-           '(cadence/pes); null when some TS never arrived (complete) or some picture never decodes exact (pictures).',
+           '(cadence/pes/last TS); null when some TS never arrived (complete) or some picture never decodes exact '
+           '(pictures).',
            f'- A held output (out: SRT, RIST) has been through its receive buffer and is graded on its own schedule, by '
            f'its live-edge delay + {report.PLAYOUT_SLACK_MS} ms. It has no min budget: the buffer sets its delay.',
+           '- Between the two, compare last TS with own schedule: both count from the picture\'s last TS, and are the same '
+           'rule when B is the held output\'s delay.',
            '- Wire: (forward + reverse) / source bytes. Late|lost: the run\'s own late-or-lost % at D (secondary).', '',
-           '| run | tap | TS missing | exact (cadence) | exact (pes) | exact (own schedule) | min complete | min pictures '
-           '| wire | late\\|lost |',
-           '|---|---|---|---|---|---|---|---|---|---|']
+           '| run | tap | TS missing | exact (cadence) | exact (pes) | exact (last TS) | exact (own schedule) | min complete '
+           '| min pictures | wire | late\\|lost |',
+           '|---|---|---|---|---|---|---|---|---|---|---|']
     notes = []
     for r in records:
         o = primary(r)
@@ -593,8 +604,7 @@ def markdown(records):
         def arrival(text):
             return 'held' if held else text
         out.append(f"| {r['label']} | {tap_text(r)} | {a.get('missing')}/{a.get('ts')} | "
-                   f"{arrival(fmt_exact(o, 'cadence') if 'cadence' in clocks else '-')} | "
-                   f"{arrival(fmt_exact(o, 'pes') if 'pes' in clocks else '-')} | {fmt_own(o) if held else '-'} | "
+                   f"{''.join(arrival(fmt_exact(o, c)) + ' | ' for c in CLOCKS)}{fmt_own(o) if held else '-'} | "
                    f"{arrival(fmt_min(o, 'complete', clocks))} | {arrival(fmt_min(o, 'pictures', clocks))} | "
                    f"{(r.get('wire') or {}).get('ratio') or '-'} | "
                    f"{' '.join(f'{k}: {v}%' for k, v in (r.get('late_or_lost_pct') or {}).items()) or '-'} |")
@@ -617,9 +627,10 @@ def markdown(records):
                 metrics.setdefault('exact % own schedule', []).append((ex.get('playout') or {}).get('pct'))
             for c in () if is_held(r['primary']) else r['clocks']:
                 for b, v in (ex.get(c) or {}).items():
-                    metrics.setdefault(f'exact % {c} @{b}', []).append(v['pct'])
+                    metrics.setdefault(f'exact % {CLOCK_NAMES.get(c, c)} @{b}', []).append(v['pct'])
                 for kind in ('complete', 'pictures'):
-                    metrics.setdefault(f'min {kind} ms {c}', []).append(((o.get('min_budget_ms') or {}).get(kind) or {}).get(c))
+                    metrics.setdefault(f'min {kind} ms {CLOCK_NAMES.get(c, c)}', []).append(
+                        ((o.get('min_budget_ms') or {}).get(kind) or {}).get(c))
             metrics.setdefault('TS missing', []).append((o.get('acquired') or {}).get('missing'))
             metrics.setdefault('wire ratio', []).append((r.get('wire') or {}).get('ratio'))
         for name, vals in metrics.items():

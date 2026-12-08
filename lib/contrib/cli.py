@@ -9,7 +9,7 @@
                        [--repeats N] [--seconds S] [--scenario NAME] [--keep]
   moqbench contrib report <run folder> ...
   moqbench contrib explain <results or run folder> ...   why late stretches were late; explain.json, explain.md
-  moqbench contrib regrade <results or run folder> ... [--budget-ms N ...] [--clock cadence|pes|both]
+  moqbench contrib regrade <results or run folder> ... [--budget-ms N ...] [--clock cadence|pes|both|last_ts|all]
                        [--keep-ts | --delete-ts]          pixel-exact pictures from TS captures; regrade.json, .md
   moqbench contrib render-vm <deployment>           the network commands a VM deployment runs per node
 
@@ -174,7 +174,8 @@ def main(argv):
     c.add_argument('runs', nargs='+')
     c.add_argument('--budget-ms', type=int, action='append', default=[], metavar='N',
                    help="a budget to grade besides the run's own D")
-    c.add_argument('--clock', choices=('cadence', 'pes', 'both'), default='both')
+    c.add_argument('--clock', choices=('cadence', 'pes', 'both', 'last_ts', 'all'), default='all',
+                   help='both: cadence and pes')
     g = c.add_mutually_exclusive_group()
     g.add_argument('--keep-ts', dest='delete_ts', action='store_false', help='keep ts-*.ts (default)')
     g.add_argument('--delete-ts', dest='delete_ts', action='store_true',
@@ -191,7 +192,7 @@ def main(argv):
         if a.verb == 'explain':
             return explain.main(a.runs)
         if a.verb == 'regrade':
-            clocks = regrade.CLOCKS if a.clock == 'both' else (a.clock,)
+            clocks = {'all': regrade.CLOCKS, 'both': ('cadence', 'pes')}.get(a.clock, (a.clock,))
             return regrade.main(a.runs, a.budget_ms, clocks, a.delete_ts)
         dep = spec.load_deployment(a.deployment)
         if a.verb == 'render-vm':
