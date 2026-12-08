@@ -71,7 +71,8 @@ class Laps(Adapter):
         try:
             doc = json.loads(r['out'])
             results = doc.get('results') or {}
-            refused = any(isinstance(x, dict) and 'error' in x for x in results.values())
+            # lapsAdmin reports its own timeout as an error too, but without the relay's node_id.
+            refused = 'node_id' in doc and any(isinstance(x, dict) and 'error' in x for x in results.values())
             status = 400 if refused else 200 if r['rc'] == 0 and 'results' in doc else 0
         except ValueError:
             doc, status = None, 0
@@ -109,7 +110,7 @@ class Laps(Adapter):
         return host, PEERING_PORT
 
     def peer_add(self, fab, node, peer, metric=None, host=None):
-        if host and '/' in host:
+        if host and '://' in host:
             raise Unsupported(f'{self.name}: peer.add with a URL host (lapsAdmin refuses it before the relay is asked)')
         target = f'{host or fab.link_address(node, peer)}:{PEERING_PORT}' + (f':{metric}' if metric is not None else '')
         return self.call(fab, node, 'add-peer', target)

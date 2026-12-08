@@ -553,11 +553,12 @@ class PeerVerbs(unittest.TestCase):
     def test_laps_tells_a_refusal_from_no_answer(self):
         fab = mock.Mock()
         answers = {200: (0, {'results': {'add-peer': {'action': 'added'}}}),
-                   400: (1, {'results': {'add-peer': {'error': {'message': 'duplicate peer 10.0.0.2:33434'}}}})}
+                   400: (1, {'node_id': '1.2:3.4', 'results': {'add-peer': {'error': {'message': 'duplicate peer'}}}})}
         for status, (rc, doc) in answers.items():
             fab.sidecar_exec.return_value = dict(t0=1, t1=2, rc=rc, out=json.dumps(doc))
             self.assertEqual(laps.Laps().call(fab, 'r1', 'add-peer', '10.0.0.2:33434')['status'], status)
-        for rc, out in ((1, ''), (1, '{}'), (124, '')):
+        timeout = {'results': {'add-peer': {'error': {'message': 'timed out waiting for the admin response'}}}}
+        for rc, out in ((1, ''), (1, '{}'), (124, ''), (1, json.dumps(timeout))):
             fab.sidecar_exec.return_value = dict(t0=1, t1=2, rc=rc, out=out)
             self.assertEqual(laps.Laps().call(fab, 'r1', 'peers')['status'], 0)
         with self.assertRaises(Unsupported):
