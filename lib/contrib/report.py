@@ -89,14 +89,22 @@ def frames(run, name, by):
     return out
 
 
-def window(run, meta):
-    """[first source datagram + join_s, + seconds), on the wall clock of the source tap."""
-    s = json.loads((run / 'in-summary.json').read_text()) if (run / 'in-summary.json').is_file() else {}
-    first = s.get('first_ns')
-    if first is None:
-        return None, None, s
+def window_ns(meta, first, last=None):
+    """[first source datagram + join_s, + seconds), on the source tap's clock; a file source's window reaches
+    its last datagram, however the file was paced."""
     w0 = first + int(meta['join_s'] * NS)
-    return w0, w0 + int(meta['seconds'] * NS), s
+    w1 = w0 + int(meta['seconds'] * NS)
+    if last is not None and (meta.get('source') or {}).get('kind') == 'file':
+        w1 = max(w1, last + 1)
+    return w0, w1
+
+
+def window(run, meta):
+    """The measurement window and the source tap's summary."""
+    s = json.loads((run / 'in-summary.json').read_text()) if (run / 'in-summary.json').is_file() else {}
+    if s.get('first_ns') is None:
+        return None, None, s
+    return *window_ns(meta, s['first_ns'], s.get('last_ns')), s
 
 
 def match_units(ins, outs, w0, w1):
