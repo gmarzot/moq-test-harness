@@ -409,7 +409,7 @@ host beside the first.
 
 ```bash
 ./bin/moqbench up oci-regions                              # every region's hosts, then one host list
-RELAYS=none TOOLS=aiomoqt AIOMOQT_VERSION=0.15.0rc1 ./bin/testbed-provision.sh
+RELAYS=none TOOLS=aiomoqt AIOMOQT_VERSION=0.15.0rc4 ./bin/testbed-provision.sh
 ./bin/testbed-chrony.sh                                    # each host on its own region's time service
 ./bin/aiomoqt-relay-build.sh oci-regions                   # on the first relay host
 ./bin/moqbench fabric deploy oci-regions                   # the image to the other relays
@@ -420,7 +420,9 @@ RELAYS=none TOOLS=aiomoqt AIOMOQT_VERSION=0.15.0rc1 ./bin/testbed-provision.sh
 `up` makes each region a testbed of its own, `<deployment>-<region>`, with the
 region's newest Ubuntu 24.04 image. It then goes round again to open each region to
 the other regions' hosts, for MoQT (UDP 4433), peering (UDP 33434) and ping only. A
-run that fails part way leaves hosts up: `down` removes them too.
+run that fails part way leaves hosts up: `down` removes them too. `down` goes by what `up` created, not by the regions
+the file names now, so it must run in the same checkout. It succeeds only when every region has answered that nothing
+is left. After a change of regions, `up` asks for a `down` first.
 
 Relays peer over their public addresses, since the regions share no private network
 and their private ranges overlap. A relay node that also has the `subscriber` role

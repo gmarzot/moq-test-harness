@@ -317,6 +317,8 @@ class Deployment:
     OS = ('ubuntu', 'oraclelinux')
     # The deployment this one is a region's part of.
     part_of = None
+    # The settings file of an earlier up, in a deployment read back from one.
+    record = None
 
     def __init__(self, name, data, account=None, where=None):
         self.name, self.account = name, account or {}
@@ -535,8 +537,12 @@ def load_deployment(name, root=ROOT):
     return Deployment(name, data, account, where=shown(path, root))
 
 
+def tfvars_header(name):
+    return f'{GENERATED}{name}.toml; edit that instead.'
+
+
 def render_tfvars(deployment):
-    lines = [f'{GENERATED}{deployment.part_of or deployment.name}.toml; edit that instead.']
+    lines = [tfvars_header(deployment.part_of or deployment.name)]
     for key, value in deployment.tfvars().items():
         lines.append(f'{key} = {json.dumps(value)}')
     return '\n'.join(lines) + '\n'
@@ -549,6 +555,16 @@ def write_tfvars(deployment, root=ROOT):
         raise ConfigError(f'{path} was not written by moqbench; move it away or rename the deployment')
     path.write_text(render_tfvars(deployment))
     return path
+
+
+def read_tfvars(name, root=ROOT, provider='oci'):
+    """{file: its settings} for the environment files write_tfvars made from deployments/<name>.toml."""
+    out = {}
+    for path in sorted((Path(root) / provider / 'envs').glob('*.local.tfvars')):
+        head, *lines = path.read_text().splitlines() or ['']
+        if head == tfvars_header(name):
+            out[path] = {key: json.loads(value) for key, _, value in (line.partition(' = ') for line in lines)}
+    return out
 
 
 class Suite:

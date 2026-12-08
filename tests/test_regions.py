@@ -5,6 +5,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -85,34 +86,64 @@ class Parts(unittest.TestCase):
             deployment(name='a-rather-long-deployment')
 
 
+OCI = """#!/bin/sh
+# A stand-in oci: the hosts of the deployment its query names in its --region, or an expired login.
+[ -e "$CLOUD/expired" ] && exit 1
+while [ $# -gt 0 ]; do case $1 in --region) region=$2 ;; --query) query=$2 ;; esac; shift; done
+name=${query#*"=='"}; name=${name%%"'"*}
+[ -e "$CLOUD/$region/$name" ] && echo "[[\\"$name-relay-01\\", \\"RUNNING\\"]]" || echo "[]"
+"""
+
+
 class UpAndDown(unittest.TestCase):
+    """The cloud is a folder: CLOUD/<region>/<name> exists while that deployment has hosts there."""
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root, self.calls, self.peers, self.fail = Path(tmp.name), [], [], None
-        (self.root / '.testbed').mkdir()
-        (self.root / 'oci/envs').mkdir(parents=True)
-        for target, name, value in ((moqbench, 'ROOT', self.root), (moqbench, 'call', self.call),
-                                    (moqbench, 'wait_for_ssh', lambda dep: None),
-                                    (moqbench.config, 'write_tfvars', self.write_tfvars)):
-            patch = mock.patch.object(target, name, value)
+        self.cloud, self.calls, self.peers, self.fail = Path(tmp.name) / 'cloud', [], [], None
+        (self.cloud / 'bin').mkdir(parents=True)
+        (self.cloud / 'bin/oci').write_text(OCI)
+        (self.cloud / 'bin/oci').chmod(0o755)
+        self.root = self.worktree(Path(tmp.name) / 'one')
+        self.real_write = config.write_tfvars
+        env = dict(os.environ, CLOUD=str(self.cloud), PATH=f'{self.cloud}/bin:{os.environ["PATH"]}')
+        for patch in (mock.patch.object(moqbench, 'ROOT', self.root), mock.patch.object(moqbench, 'call', self.call),
+                      mock.patch.object(moqbench, 'wait_for_ssh', lambda dep: None),
+                      mock.patch.object(moqbench.config, 'write_tfvars', self.write_tfvars), mock.patch.dict(os.environ, env)):
             patch.start()
             self.addCleanup(patch.stop)
         self.dep = deployment()
 
+    @staticmethod
+    def worktree(root):
+        (root / '.testbed').mkdir(parents=True)
+        (root / 'oci/envs').mkdir(parents=True)
+        return root
+
     def write_tfvars(self, dep):
-        self.peers.append((dep.region, dep.tfvars()['fabric_peers']))
-        (self.root / 'oci/envs' / f'{dep.name}.local.tfvars').write_text('')
+        self.peers.append((dep.region, dep.tfvars().get('fabric_peers')))
+        self.real_write(dep, self.root)
 
     def call(self, cmd, env=None, dry=False, stdout=None):
         name, verb = cmd[1], cmd[2]
         self.calls.append((name, verb))
-        if name == self.fail:
-            return 1
+        if dry:
+            return 0
+        settings = (self.root / 'oci/envs' / f'{name}.local.tfvars').read_text()
+        region = json.loads(settings.partition('\nregion = ')[2].partition('\n')[0])
+        hosted = self.cloud / region / name
         if verb == 'up':
-            region = name.removeprefix('fab-')
-            (self.root / '.testbed/inventory.json').write_text(json.dumps(hosts(region, probes=region == REGIONS[0])))
-        return 0
+            hosted.parent.mkdir(exist_ok=True)
+            hosted.touch()
+            known = region if region in REGIONS else REGIONS[2]
+            (self.root / '.testbed/inventory.json').write_text(json.dumps(hosts(known, probes=region == REGIONS[0])))
+        elif name != self.fail:
+            hosted.unlink(missing_ok=True)
+        return int(name == self.fail)
+
+    def running(self):
+        return sorted(f'{p.parent.name}/{p.name}' for p in self.cloud.glob('*/fab*'))
 
     def quiet(self, fn, *args):
         self.out = io.StringIO()
@@ -133,21 +164,83 @@ class UpAndDown(unittest.TestCase):
         self.fail = 'fab-us-chicago-1'
         self.assertEqual(self.quiet(moqbench.do_up, self.dep, False), 1)
         self.assertIn('moqbench down fab', self.out.getvalue())
+        self.assertEqual(len(self.running()), 2)
         self.fail, self.calls = None, []
-        with mock.patch.object(moqbench, 'oci_instances', lambda dep: []):
-            self.assertEqual(self.quiet(moqbench.do_down, self.dep, False), 0)
+        self.assertEqual(self.quiet(moqbench.do_down, self.dep, False), 0)
         self.assertEqual(self.calls, [('fab-us-ashburn-1', 'destroy'), ('fab-us-chicago-1', 'destroy')])
+        self.assertEqual(self.running(), [])
 
     def test_down_asks_every_region_what_is_left(self):
         self.quiet(moqbench.do_up, self.dep, False)
-        left = {'fab-us-phoenix-1': [['fab-us-phoenix-1-relay-01', 'RUNNING']]}
-        with mock.patch.object(moqbench, 'oci_instances', lambda dep: left.get(dep.name, [])):
-            self.assertEqual(self.quiet(moqbench.do_down, self.dep, False), 1)
-            self.assertIn('us-phoenix-1: LEFT', self.out.getvalue())
-            self.assertTrue((self.root / '.testbed/inventory.json').exists())
-            left.clear()
-            self.assertEqual(self.quiet(moqbench.do_down, self.dep, False), 0)
+        self.fail = 'fab-us-phoenix-1'
+        self.assertEqual(self.quiet(moqbench.do_down, self.dep, False), 1)
+        self.assertIn('us-phoenix-1: LEFT', self.out.getvalue())
+        self.assertTrue((self.root / '.testbed/inventory.json').exists())
+        self.fail = None
+        self.assertEqual(self.quiet(moqbench.do_down, self.dep, False), 0)
+        self.assertEqual(self.running(), [])
         self.assertFalse((self.root / '.testbed/inventory.json').exists())
+
+    def test_down_removes_a_region_the_file_no_longer_names(self):
+        self.quiet(moqbench.do_up, self.dep, False)
+        edited = deployment(lambda d: d['nodes'][2].update(region='uk-london-1'))
+        self.assertEqual(self.quiet(moqbench.do_down, edited, False), 0)
+        self.assertEqual(self.running(), [])
+        self.assertIn('us-phoenix-1: nothing left', self.out.getvalue())
+
+    def test_down_removes_one_region_after_the_file_names_three(self):
+        def one(d):
+            for n in d['nodes']:
+                n['region'] = 'us-ashburn-1'
+        self.quiet(moqbench.do_up, deployment(one), False)
+        self.assertEqual(self.running(), ['us-ashburn-1/fab'])
+        self.assertEqual(self.quiet(moqbench.do_down, self.dep, False), 0)
+        self.assertEqual(self.running(), [])
+
+    def test_up_waits_for_the_old_regions_to_be_removed(self):
+        self.quiet(moqbench.do_up, self.dep, False)
+        edited, before = deployment(lambda d: d['nodes'][2].update(region='uk-london-1')), self.running()
+        self.assertEqual(self.quiet(moqbench.do_up, edited, False), 1)
+        self.assertIn('us-phoenix-1 from an earlier up: run ./bin/moqbench down fab first', self.out.getvalue())
+        self.assertEqual(self.running(), before)
+        self.assertEqual(self.quiet(moqbench.do_down, edited, False), 0)
+        self.assertEqual(self.quiet(moqbench.do_up, edited, False), 0)
+        self.assertIn('uk-london-1/fab-uk-london-1', self.running())
+
+    def test_hosts_removed_by_hand_do_not_block_up(self):
+        self.quiet(moqbench.do_up, self.dep, False)
+        for host in self.cloud.glob('*/fab*'):
+            host.unlink()
+        edited = deployment(lambda d: d['nodes'][2].update(region='uk-london-1'))
+        self.assertEqual(self.quiet(moqbench.do_up, edited, False), 1)
+        self.assertEqual(self.quiet(moqbench.do_down, edited, False), 0)
+        self.assertEqual(self.quiet(moqbench.do_up, edited, False), 0)
+
+    def test_a_region_that_cannot_be_asked_names_its_record(self):
+        self.quiet(moqbench.do_up, self.dep, False)
+        (self.cloud / 'expired').touch()
+        edited = deployment(lambda d: d['nodes'][2].update(region='uk-london-1'))
+        self.quiet(moqbench.do_down, edited, False)
+        record = 'oci/envs/fab-us-phoenix-1.local.tfvars'
+        self.assertIn(f'fab-us-phoenix-1 is gone, delete {record}', self.out.getvalue())
+        (self.root / record).unlink()
+        self.assertEqual(self.quiet(moqbench.do_up, edited, False), 0)
+
+    def test_down_fails_where_nothing_was_created(self):
+        self.quiet(moqbench.do_up, self.dep, False)
+        before, elsewhere = self.running(), self.worktree(self.root.parent / 'two')
+        with mock.patch.object(moqbench, 'ROOT', elsewhere):
+            self.assertEqual(self.quiet(moqbench.do_down, self.dep, False), 1)
+            self.assertIn('run down where up ran', self.out.getvalue())
+        self.assertEqual(self.running(), before)
+
+    def test_down_fails_when_it_cannot_check(self):
+        self.quiet(moqbench.do_up, self.dep, False)
+        (self.cloud / 'expired').touch()
+        self.assertEqual(self.quiet(moqbench.do_down, self.dep, False), 1)
+        self.assertIn('us-phoenix-1: could not check', self.out.getvalue())
+        (self.cloud / 'expired').unlink()
+        self.assertEqual(self.quiet(moqbench.do_down, self.dep, False), 0)
 
 
 class Addresses(unittest.TestCase):

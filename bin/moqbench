@@ -18,6 +18,7 @@ before the repo. run, test, up and down take --dry-run, which prints what they
 would do and changes nothing.
 """
 import argparse
+import copy
 import datetime
 import json
 import os
@@ -88,7 +89,21 @@ def do_up(deployment, dry):
     if deployment.provider == 'static':
         print(f'{deployment.name}: static, nothing to create')
         return 0
+    if moved(deployment):
+        return 1
     return up_one(deployment, dry) if len(deployment.regions) == 1 else up_regions(deployment, dry)
+
+
+def moved(deployment):
+    """Whether an earlier up may have left hosts in a region the deployment's file no longer names; says so."""
+    if deployment.provider != 'oci':
+        return False
+    now = {(p.name, p.tfvars().get('region')) for p in deployment.parts().values()}
+    old = sorted(p.region for p in oci_records(deployment).values() if (p.name, p.region) not in now)
+    if old:
+        print(f'{deployment.name} may still have hosts in {", ".join(old)} from an earlier up: '
+              f'run ./bin/moqbench down {deployment.name} first', file=sys.stderr)
+    return bool(old)
 
 
 def up_regions(deployment, dry):
@@ -138,6 +153,18 @@ def aws_instances(deployment):
     return json.loads(run.stdout) if run.returncode == 0 else None
 
 
+def oci_records(deployment):
+    """{name: it as a deployment} for each region this one may have hosts in, whatever its file says now: up writes a
+    region's settings before it creates anything, and down removes them once it has seen the region empty."""
+    out = {}
+    for path, was in config.read_tfvars(deployment.name, ROOT).items():
+        part = copy.copy(deployment)
+        part.name, part.region, part.record = path.name.removesuffix('.local.tfvars'), was.get('region'), path
+        part.account = {**deployment.account, **{k: was[k] for k in ('compartment_ocid', 'config_file_profile', 'auth') if k in was}}
+        out[part.name] = part
+    return out
+
+
 def oci_instances(deployment):
     """[name, state] of the instances an OCI deployment still has in its region; None when the query failed."""
     account = deployment.account
@@ -159,23 +186,31 @@ def oci_instances(deployment):
 
 
 def down_oci(deployment, dry):
-    """Destroy the deployment in each of its regions, then ask each region what is left of it."""
-    status, parts = 0, deployment.parts()
-    for part in parts.values():
-        # A region whose creation failed part way has its settings but no record, and may have hosts.
-        if dry or part is deployment or (ROOT / 'oci/envs' / f'{part.name}.local.tfvars').exists():
-            status |= call(['./bin/testbed.sh', part.name, 'destroy', '-y'], dry=dry)
+    """Destroy the deployment in every region it was created in, then ask those regions and the ones its file names
+    what is left. Success means that each of them answered and has nothing."""
+    made, parts = oci_records(deployment), {p.name: p for p in deployment.parts().values()}
+    # bin/testbed.sh's own record, for one not created through moqbench.
+    made.update({n: p for n, p in parts.items() if n not in made and (ROOT / '.testbed/deployments' / n).exists()})
     if dry:
-        return status
-    for region, part in parts.items():
+        return max(call(['./bin/testbed.sh', name, 'destroy', '-y'], dry=True) for name in {**made, **parts})
+    failed = {name for name in made if call(['./bin/testbed.sh', name, 'destroy', '-y'])}
+    status = 1 if failed or not made else 0
+    if not made:
+        print(f'{deployment.name}: nothing here was created from it; run down where up ran', file=sys.stderr)
+    for name, part in {**parts, **made}.items():
         left = oci_instances(part)
         if left is None:
-            print(f'{region}: could not check for leftovers', file=sys.stderr)
+            print(f'{part.region}: could not check for leftovers; hosts may still be running', file=sys.stderr)
+            if part.record:
+                print(f'  if you have seen in the console that {name} is gone, delete {part.record.relative_to(ROOT)}', file=sys.stderr)
+            status = 1
         elif left:
-            print(f'{region}: LEFT: {left}', file=sys.stderr)
+            print(f'{part.region}: LEFT: {left}', file=sys.stderr)
             status = 1
         else:
-            print(f'{region}: nothing left of {part.name}')
+            print(f'{part.region}: nothing left of {name}')
+            if name in made and name not in failed and part.record:
+                part.record.unlink()
     if not status and (inventory() or {}).get('deployment') == deployment.name:
         (ROOT / '.testbed/inventory.json').unlink()
     return status
@@ -307,6 +342,9 @@ def do_run(args):
         folder.mkdir(parents=True, exist_ok=True)
         (folder / 'plan.toml').write_text(plan.path.read_text())
     keep = args.keep or not plan.teardown
+    if not args.no_setup and moved(dep):
+        return 1
+    left = 0
     try:
         if not args.no_setup:
             if do_up(dep, dry):
@@ -339,10 +377,10 @@ def do_run(args):
         if keep:
             print(f'hosts left up: ./bin/moqbench down {dep.name}')
         elif not args.no_setup:
-            do_down(dep, dry)
+            left = do_down(dep, dry)
     if failed:
         print(f'suites that did not finish: {", ".join(failed)}', file=sys.stderr)
-    return int(bool(failed))
+    return int(bool(failed or left))
 
 
 def do_test(args):
