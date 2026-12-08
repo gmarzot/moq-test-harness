@@ -394,18 +394,20 @@ class Analysis(unittest.TestCase):
 
     def test_start_times_count_from_the_source_and_need_a_whole_keyframe(self):
         """Keyframes every 25 pictures, 40 ms apart, each sent as one datagram with a 100 ms delay."""
-        def start(lost=(), variant=None, lane='srt', taps=('out',)):
+        def start(lost=(), variant=None, lane='srt', taps=('out',), key=None):
             with tempfile.TemporaryDirectory() as d:
                 run = write_run(d, [100.0] * 100, lost=lost, lane=lane, taps=taps)
                 meta = json.loads((run / 'meta.json').read_text())
                 (run / 'meta.json').write_text(json.dumps(dict(meta, variant=variant or {})))
                 s = report.analyze(run)
-            return s['outputs'][taps[0]].get('start'), report.line(s)
+            return s['outputs'][key or taps[0]].get('start'), report.line(s)
         st, text = start()
         self.assertEqual((st['ttfb_ms'], st['skipped_pictures']), (100.0, 0))
         # A picture can end in the next datagram.
         self.assertIn(st['ttff_ms'], (100.0, 140.0))
-        self.assertIn(f"first byte/picture 100.0/{st['ttff_ms']} ms", text)
+        self.assertEqual(st['output'], 'held')
+        self.assertIn(f"first byte/picture out (after the receive buffer) 100.0/{st['ttff_ms']} ms", text)
+        self.assertNotIn('on arrival', text)
         self.assertNotIn('skipped', text)
         # The end of the first keyframe is lost: bytes come on time, a whole picture only with the next keyframe.
         late, text = start(lost={1})
@@ -413,10 +415,14 @@ class Analysis(unittest.TestCase):
         self.assertIn(late['ttff_ms'], (1100.0, 1140.0))
         self.assertIn('after 25 skipped', text)
         none, _ = start(lost=set(range(100)))
-        self.assertEqual(none, dict(ttfb_ms=None, ttff_ms=None, skipped_pictures=None))
+        self.assertEqual(none, dict(output='held', ttfb_ms=None, ttff_ms=None, skipped_pictures=None))
         # Through a relay the receiver joins after the source has started.
         moqt = dict(lane='moqt-aiomoqt-msfts', taps=('raw', 'po300'))
-        self.assertEqual(start(variant={'relay': 'none'}, **moqt)[0], st)
+        raw, text = start(variant={'relay': 'none'}, **moqt)
+        self.assertEqual(raw, dict(st, output='arrival'))
+        self.assertEqual(start(variant={'relay': 'none'}, key='po300', **moqt)[0], st)
+        times = f"100.0/{st['ttff_ms']} ms"
+        self.assertIn(f'first byte/picture raw (on arrival) {times}, po300 (after the receive buffer) {times}', text)
         self.assertIsNone(start(variant={'relay': 'aiomoqt'}, **moqt)[0])
         self.assertIsNone(start(**moqt)[0])
 

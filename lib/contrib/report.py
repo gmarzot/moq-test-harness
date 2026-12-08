@@ -240,7 +240,7 @@ def output_metrics(run, meta, name, ins, in_counts, in_frames, w0, w1, budgets):
         out_frames = frames(run, name, 'pts')
         res['frames'] = frame_metrics(in_frames, out_frames, w0, w1)
         if ready_at_start(meta):
-            res['start'] = start_times(in_frames, out_frames)
+            res['start'] = dict(output='arrival' if arrival else 'held', **start_times(in_frames, out_frames))
         if arrival:
             res['pictures'] = pictures(in_frames, out_frames, w0, w1, owd, budgets)
         else:
@@ -292,7 +292,8 @@ def is_whole(f, o):
 
 
 def ready_at_start(meta):
-    """The receiver was up before the source started: every lane but MoQT through a relay, which joins later."""
+    """The receiver was up before the source started: every lane but MoQT through a relay, which joins later.
+    A MoQT publisher may still connect and announce its track after the source starts."""
     return not meta['lane'].startswith('moqt') or (meta.get('variant') or {}).get('relay') == 'none'
 
 
@@ -821,11 +822,16 @@ def lossless(p):
                                    f"{p[k]['longest_damaged_s']} s)" for k in keys)
 
 
-def started(st):
-    if not st:
-        return ''
-    skipped = f" after {st['skipped_pictures']} skipped" if st['skipped_pictures'] else ''
-    return f", first byte/picture {st['ttfb_ms']}/{st['ttff_ms']} ms{skipped}"
+def started(outputs):
+    """Every output's first byte and picture, marked as taken on arrival or after the receive buffer."""
+    parts = []
+    for name, o in outputs.items():
+        st = o.get('start')
+        if st:
+            where = 'on arrival' if name in ARRIVAL_TAPS else 'after the receive buffer'
+            skipped = f" after {st['skipped_pictures']} skipped" if st['skipped_pictures'] else ''
+            parts.append(f"{name} ({where}) {st['ttfb_ms']}/{st['ttff_ms']} ms{skipped}")
+    return ', first byte/picture ' + ', '.join(parts) if parts else ''
 
 
 def line(s):
@@ -859,7 +865,7 @@ def line(s):
         if sp.get('pcr_units'):
             text += f", pcap owd+D {scored(sp['pcr_units'])}"
         text += lossless(sc.get('pictures') or main.get('pictures'))
-        text += started(sc.get('start'))
+        text += started(s['outputs'])
         return f'{text}{wire_txt}  {s["verdict"]}{flags}'
     f = s.get('frames') or {}
     missing_n = f" ({f.get('missing', 0) + f.get('broken', 0)}/{f.get('frames')})" if f.get('frames') else ''
