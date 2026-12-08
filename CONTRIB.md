@@ -390,7 +390,7 @@ The input tap sits on the source group in `src`; output taps sit on the output g
 | clock | 1 ms timer probe in `src` and `dst`: pauses, and wall-clock steps |
 
 - **Window.** The measurement window opens `join_s` after the first source datagram, for `seconds`
-  (for a file source, to the end of the file).
+  (for a file source, to the file's last datagram).
 - **Two scores.** The anchor-relative score measures each unit against the least-delayed unit 3 to 5 s
   into the run, as a playout locked at the live edge would; a sender that carries a standing backlog
   moves that edge, and the score hides the backlog. The absolute score measures against the one-way
@@ -478,7 +478,8 @@ datagram that completes it. The source tap (`in`; its times are the source offer
 arrival outputs are kept: `out` for SRT and RIST (after TSBPD or the RIST buffer), `raw` for MoQT
 lanes (what `sub_media --ts-out` or the moq2ts receiver writes, on arrival). Playout outputs are not
 kept. At 20 Mb/s each tap writes about 300 MB per 120 s; the files are collected with the rest of
-the run and are not compressed.
+the run and are not compressed. On a remote Docker host or a VM the collected originals stay in
+`<work>/runs/<run>`, captures included, until you delete them; `--delete-ts` removes only the local copy.
 
 **Command.**
 
@@ -488,19 +489,34 @@ the run and are not compressed.
 ```
 
 Budgets are the run's own D (its variant's `D`, else the test's budgets), D plus the profile's one-way
-delay (the scoring's absolute deadline, owd + D), and each `--budget-ms`. An output held for D, such as
-SRT's at latency = D, is released at or just after owd + D and can grade 0 at both: give it larger
-`--budget-ms` values, or compare minimum budgets.
-`--delete-ts` removes `ts-*.ts` from each run graded without error (the `.times` files stay; a later
+delay (the scoring's absolute deadline, owd + D; on VMs with half the measured base RTT), and each
+`--budget-ms`. `--delete-ts` removes `ts-*.ts` from each run graded without error (the `.times` files stay; a later
 regrade then reuses the run's `regrade.json`). Needs PyAV (`pip install av`).
+
+**Arrival and held outputs.** `raw` is graded on arrival, at each budget. `out` has been through the
+transport's receive buffer, which sets its delay whatever the path did, so a budget counted from the
+source measures the configured latency. It is marked *held* and graded on its own schedule, as
+*Lossless pictures* above grades a playout output: a picture's TS are on time up to the output's
+live-edge delay + 50 ms after the source sent the picture's last coded TS. That delay is `limit_ms`.
+
+- A held output has no minimum budget. SRT's minimum is the lowest latency in an `srt_latency_ms` sweep
+  that still delivers everything: no TS missing and every picture exact on its own schedule.
+- To set MoQT beside an SRT run at the same delay, regrade MoQT with `--budget-ms` at that run's
+  `limit_ms`. A budget counts from the start of a picture and the held rule from its last TS, so MoQT
+  still has the picture's own sending time less.
+- A held output's figures against the source's clock, as regrade gave them before it graded held outputs
+  apart, are in `regrade.json` as `buffer_included`.
 
 **Rules.**
 
-- **Alignment.** Each output TS packet maps to the next source packet on its PID, at or after that
-  PID's cursor, with identical 188 bytes, and the cursor moves past it. A repeat of the packet just
-  matched on its PID counts as a duplicate. Other unmatched output packets (PSI a receiver adds,
-  corrupt packets) are counted and not graded. A source packet passed over is missing, so delivery
-  must be in order per PID. Null packets are counted apart and left out of every scope.
+- **Alignment.** An output TS packet is the source packet after the last one placed when the 188 bytes
+  agree and the source had sent it. Otherwise a packet of an elementary stream whose bytes occur once in
+  the source is placed there. Any other (PSI, stuffing, whose bytes recur) never moves the position: it
+  waits for the next packet that does, and takes a place leading up to it. A placed packet counts when it
+  is ahead of its PID's last one; behind it, it is a duplicate, or out of order when the source packet had
+  not arrived. A source packet passed over is missing, so delivery must be in order per PID. Packets the
+  source does not have (PSI a receiver makes, corrupt packets) are unmatched: counted and not graded.
+  Null packets are counted apart and left out of every scope.
 - **Scope.** The window is the measurement window (first source datagram + `join_s`, for `seconds`).
   The **acquired** scope, the primary one, starts at the first coded TS of the first random-access
   picture (MPEG-2 I, H.264 IDR, HEVC IRAP) whose first TS falls in the window, and holds every
@@ -512,14 +528,17 @@ regrade then reuses the run's `regrade.json`). Needs PyAV (`pip install av`).
   90 kHz, where the anchor is the offer time of the first coded TS of the scope's first picture and
   PTS₀ its PTS (PTS wrap handled); on **pes**, at the offer time of its own first coded TS. Its
   deadline at B is start + B, and its bytes are on time when every coded TS arrived by then.
+- **Pictures without a PTS** are decoded and graded like the others. They have no presentation slot, so
+  on cadence they start at their offer time; `no_pts` counts them, and the printed line and `regrade.md`
+  name the count. A PES that starts no picture belongs to the picture before it.
 - **Pixel-exact.** At each B and clock, each scope picture's video PES is rebuilt from its output TS
   that arrived by the picture's deadline (a picture whose first TS is missing or late is not fed)
   and the pictures go, in decode order, to one decoder. The reference is the source's scope decoded
-  the same way. A picture is exact when the sha1 of its decoded planes (visible bytes of each row),
-  matched on PTS, equals the reference's; a picture the decoder never emits is not exact. Pictures
+  the same way. A picture is exact when the sha1 of its decoded planes (visible bytes of each row)
+  equals the reference's; a picture the decoder never emits is not exact. Pictures
   the reference decoder does not emit (leading pictures of an open GOP) are left out of the
   denominator and counted in `reference_missing`.
-- **Minimum budgets.** `complete`: when every non-null scope TS was delivered, max(largest TS lag,
+- **Minimum budgets** (arrival outputs). `complete`: when every non-null scope TS was delivered, max(largest TS lag,
   largest last-coded-TS arrival − picture start), per clock; otherwise null, with `missing` and the
   first missing packet. `pictures`: the same over pictures alone, null unless every picture decodes
   exact from all delivered bytes.
@@ -538,15 +557,19 @@ regrade then reuses the run's `regrade.json`). Needs PyAV (`pip install av`).
 
 | key | holds |
 |---|---|
-| `alignment` | output packets, matched, duplicates, unmatched (and by PID), output nulls, sync losses |
+| `output` | `arrival` or `held` |
+| `alignment` | output packets, matched, duplicates, out of order, unmatched (and by PID), output nulls, sync losses |
 | `window`, `acquired` | `ts` (non-null in scope), `delivered`, `missing`, `first_missing` (source packet index, and ms after the scope start), `late` and `on_time` per B, `max_lag_ms`, `nulls`; `acquired` adds `start_index` and `start_after_window_ms` |
-| `pictures` | `in_scope`, `reference_missing`, `complete`, `exact_all_delivered`, `on_time` per clock and B, `exact` per clock and B (`n`, `pct`) |
-| `min_budget_ms` | `complete` and `pictures`, per clock (null as above) |
+| `pictures` | `in_scope`, `reference_missing`, `no_pts`, `complete`, `exact_all_delivered`, `on_time` per clock and B, `exact` per clock and B (`n`, `pct`); for a held output, `playout` in place of the clocks |
+| `min_budget_ms` | `complete` and `pictures`, per clock (null as above); null for a held output |
+| `playout` (held) | `rule`, `live_edge_ms`, `limit_ms` |
+| `buffer_included` (held) | `on_time`, `exact`, `first_good_at` and `min_budget_ms` per clock and B, the buffer's delay included |
 | `decode` | seconds, decodes run, reference decode errors |
 
-Each folder argument gets `regrade.md`: a row per run (TS missing / in scope, exact pictures per B on
-each clock with counts, minimum budgets cadence/pes, wire ratio, late-or-lost) and, per profile,
-lane and variant, the median and min–max of each metric across repeats with the repeat count.
+Each folder argument gets `regrade.md`: a row per run (TS missing / in scope; for an arrival output,
+exact pictures per B on each clock with counts and minimum budgets cadence/pes; for a held one, exact
+pictures on its own schedule; wire ratio, late-or-lost) and, per profile, lane and variant, the median
+and min–max of each metric across repeats with the repeat count.
 
 **Cost.** One reference decode plus one per budget and clock; identical inputs share a decode, and a
 clean run needs only the reference. Run it on the lab host after a suite; on VM deployments the taps
