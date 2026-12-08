@@ -541,6 +541,15 @@ def tfvars_header(name):
     return f'{GENERATED}{name}.toml; edit that instead.'
 
 
+def tfvars_owner(path):
+    """The deployment an environment file was written for, '' if written by hand, None if there is none."""
+    if not path.exists():
+        return None
+    head = path.read_text().partition('\n')[0]
+    name = head.removeprefix(GENERATED).partition('.toml;')[0]
+    return name if head == tfvars_header(name) else ''
+
+
 def render_tfvars(deployment):
     lines = [tfvars_header(deployment.part_of or deployment.name)]
     for key, value in deployment.tfvars().items():
@@ -551,8 +560,11 @@ def render_tfvars(deployment):
 def write_tfvars(deployment, root=ROOT):
     """Write the environment file bin/testbed.sh reads, refusing to replace one written by hand."""
     path = Path(root) / deployment.provider / 'envs' / f'{deployment.name}.local.tfvars'
-    if path.exists() and not path.read_text().startswith(GENERATED):
+    owner, own = tfvars_owner(path), deployment.part_of or deployment.name
+    if owner == '':
         raise ConfigError(f'{path} was not written by moqbench; move it away or rename the deployment')
+    if owner not in (None, own):
+        raise ConfigError(f'{path} belongs to deployments/{owner}.toml; rename deployments/{own}.toml')
     path.write_text(render_tfvars(deployment))
     return path
 
@@ -561,8 +573,8 @@ def read_tfvars(name, root=ROOT, provider='oci'):
     """{file: its settings} for the environment files write_tfvars made from deployments/<name>.toml."""
     out = {}
     for path in sorted((Path(root) / provider / 'envs').glob('*.local.tfvars')):
-        head, *lines = path.read_text().splitlines() or ['']
-        if head == tfvars_header(name):
+        if tfvars_owner(path) == name:
+            lines = path.read_text().splitlines()[1:]
             try:
                 out[path] = {key: json.loads(value) for key, _, value in (line.partition(' = ') for line in lines if line.strip())}
             except ValueError as exc:

@@ -88,16 +88,18 @@ class Parts(unittest.TestCase):
 
 
 OCI = """#!/bin/sh
-# A stand-in oci: the hosts of the deployment its query names in its --region, or an expired login.
+# A stand-in oci: the hosts of the deployment its query names in its --region and compartment, or an expired login.
 [ -e "$CLOUD/expired" ] && exit 1
-while [ $# -gt 0 ]; do case $1 in --region) region=$2 ;; --query) query=$2 ;; esac; shift; done
+while [ $# -gt 0 ]; do case $1 in --region) region=$2 ;; --query) query=$2 ;; --compartment-id) comp=$2 ;; esac; shift; done
+[ "$comp" = c ] || region=$region@$comp
 name=${query#*"=='"}; name=${name%%"'"*}
 [ -e "$CLOUD/$region/$name" ] && echo "[[\\"$name-relay-01\\", \\"RUNNING\\"]]" || echo "[]"
 """
 
 
 class UpAndDown(unittest.TestCase):
-    """The cloud is a folder: CLOUD/<region>/<name> exists while that deployment has hosts there."""
+    """The cloud is a folder: CLOUD/<region>/<name> exists while that deployment has hosts there, and <region>@<compartment>
+    outside compartment c. As with the real provider, destroying hosts that its account cannot see succeeds."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -132,8 +134,8 @@ class UpAndDown(unittest.TestCase):
         if dry:
             return 0
         settings = (self.root / 'oci/envs' / f'{name}.local.tfvars').read_text()
-        region = json.loads(settings.partition('\nregion = ')[2].partition('\n')[0])
-        hosted, record = self.cloud / region / name, self.root / '.testbed/deployments' / name
+        region, comp = (json.loads(settings.partition(f'\n{k} = ')[2].partition('\n')[0]) for k in ('region', 'compartment_ocid'))
+        hosted, record = self.cloud / (region if comp == 'c' else f'{region}@{comp}') / name, self.root / '.testbed/deployments' / name
         state = self.root / 'oci/terraform.tfstate.d' / name / 'terraform.tfstate'
         if verb == 'up':
             hosted.parent.mkdir(exist_ok=True)
@@ -268,11 +270,80 @@ class UpAndDown(unittest.TestCase):
                 self.assertIn('fab was created here', self.out.getvalue())
         self.assertEqual(self.running(), ['us-ashburn-1/fab'])
 
-    def test_down_writes_the_settings_of_a_region_still_named(self):
+    def in_compartment(self, name, edit=None):
+        dep = deployment(edit)
+        dep.account['compartment_ocid'] = name
+        return dep
+
+    def test_a_region_still_named_is_lost_too(self):
         self.quiet(moqbench.do_up, self.dep, False)
         self.lose('fab-us-phoenix-1')
-        self.assertEqual(self.quiet(moqbench.do_down, self.dep, False), 0)
+        for dep in (self.dep, self.in_compartment('other')):  # the account settings may have changed since up
+            for verb in (moqbench.do_up, moqbench.do_down):
+                self.assertEqual(self.quiet(verb, dep, False), 1)
+                self.assertIn('Put oci/envs/fab-us-phoenix-1.local.tfvars back', self.out.getvalue())
+                self.assertNotIn('us-phoenix-1: nothing left', self.out.getvalue())
+                self.assertIn('us-phoenix-1/fab-us-phoenix-1', self.running())
+                self.assertTrue((self.root / '.testbed/deployments/fab-us-phoenix-1').exists())
+
+    def test_another_compartment_needs_a_down_first(self):
+        self.quiet(moqbench.do_up, self.dep, False)
+        before, other = self.running(), self.in_compartment('other')
+        self.assertEqual(self.quiet(moqbench.do_up, other, False), 1)
+        self.assertIn('created in another compartment than the account settings name now: run ./bin/moqbench down fab first',
+                      self.out.getvalue())
+        self.assertEqual(self.running(), before)
+        self.assertEqual(self.quiet(moqbench.do_down, other, False), 0)  # by the settings it was created with
         self.assertEqual(self.running(), [])
+        self.assertEqual(self.quiet(moqbench.do_up, other, False), 0)
+        self.assertEqual(len(self.running()), 3)
+
+    def test_another_deployments_hosts_are_left_alone(self):
+        def one(d):
+            for n in d['nodes']:
+                n['region'] = 'us-ashburn-1'
+        own = deployment(one, name='fab-us-ashburn-1')
+        self.quiet(moqbench.do_up, own, False)
+        settings = self.root / 'oci/envs/fab-us-ashburn-1.local.tfvars'
+        before = settings.read_text()
+        for verb in (moqbench.do_up, moqbench.do_down):
+            self.assertEqual(self.quiet(verb, self.dep, False), 1)
+            self.assertIn('fab-us-ashburn-1 belongs to deployments/fab-us-ashburn-1.toml', self.out.getvalue())
+        self.assertEqual((self.running(), settings.read_text()), (['us-ashburn-1/fab-us-ashburn-1'], before))
+        with self.assertRaisesRegex(config.ConfigError, 'belongs to deployments/fab-us-ashburn-1.toml'):
+            self.real_write(self.dep.parts()['us-ashburn-1'], self.root)
+        self.assertEqual(self.quiet(moqbench.do_down, own, False), 0)
+
+    def test_hosts_made_with_testbed_sh_are_left_alone(self):
+        name = 'fab-us-phoenix-1'
+        state = self.root / 'oci/terraform.tfstate.d' / name / 'terraform.tfstate'
+        state.parent.mkdir(parents=True)
+        state.write_text('{"resources": [{}]}')  # from another environment, failed before its record was written
+        self.assertEqual(self.quiet(moqbench.do_down, self.dep, False), 1)
+        self.assertEqual(self.calls, [])
+        (self.root / '.testbed/deployments' / name).write_text('oci my-tenancy\n')
+        self.assertEqual(self.quiet(moqbench.do_down, self.dep, False), 1)
+        self.assertIn(f'made with bin/testbed.sh: remove it with ./bin/testbed.sh {name} destroy', self.out.getvalue())
+        self.assertEqual(self.calls, [])
+
+    def test_an_environment_of_its_own_name(self):
+        (self.root / '.testbed/deployments/fab').write_text('oci fab\n')
+        (self.root / 'oci/envs/fab.local.tfvars').write_text('region = "us-ashburn-1"\n')
+        self.assertEqual(self.quiet(moqbench.do_down, self.dep, False), 1)
+        self.assertEqual(self.out.getvalue().count('fab was made with bin/testbed.sh: remove it with ./bin/testbed.sh fab destroy'), 1)
+        self.assertNotIn('nothing here was created', self.out.getvalue())
+
+    def test_a_damaged_state(self):
+        for name, stops in (('other', False), ('fab-us-phoenix-1', True)):
+            state = self.root / 'oci/terraform.tfstate.d' / name / 'terraform.tfstate'
+            state.parent.mkdir(parents=True, exist_ok=True)
+            state.write_text('{"resources": [')
+            for verb in (moqbench.do_up, moqbench.do_down):
+                if stops:
+                    with self.assertRaisesRegex(config.ConfigError, f'{name}/terraform.tfstate: cannot read'):
+                        self.quiet(verb, self.dep, False)
+                else:
+                    self.assertEqual(self.quiet(verb, self.dep, False), 0)
 
     def test_a_failed_destroy_never_suggests_deleting_its_settings(self):
         self.quiet(moqbench.do_up, self.dep, False)

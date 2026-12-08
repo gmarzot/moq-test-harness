@@ -90,21 +90,26 @@ def do_up(deployment, dry):
     if deployment.provider == 'static':
         print(f'{deployment.name}: static, nothing to create')
         return 0
-    if moved(deployment):
+    if blocked(deployment):
         return 1
     return up_one(deployment, dry) if len(deployment.regions) == 1 else up_regions(deployment, dry)
 
 
-def moved(deployment):
-    """Whether an earlier up may have left hosts in a region the deployment's file no longer names; says so."""
+def blocked(deployment):
+    """Whether up would forget hosts an earlier one left, or take a name something else uses; says why."""
     if deployment.provider != 'oci':
         return False
-    now = {(p.name, p.tfvars().get('region')) for p in deployment.parts().values()}
-    old = sorted(p.region for p in oci_records(deployment).values() if (p.name, p.region) not in now)
-    if old:
-        print(f'{deployment.name} may still have hosts in {", ".join(old)} from an earlier up: '
-              f'run ./bin/moqbench down {deployment.name} first', file=sys.stderr)
-    return bool(oci_lost(deployment) or old)
+    made, trouble, others = oci_known(deployment)
+    now = {p.name: p.tfvars() for p in deployment.parts().values()}
+    down = f'run ./bin/moqbench down {deployment.name} first'
+    for name, part in made.items():
+        if part.region != now.get(name, {}).get('region'):
+            trouble[name] = f'{deployment.name} may still have hosts in {part.region} from an earlier up: {down}'
+        elif part.account.get('compartment_ocid') != now[name].get('compartment_ocid'):
+            trouble[name] = f'{name} was created in another compartment than the account settings name now: {down}'
+    for text in {**trouble, **others}.values():
+        print(text, file=sys.stderr)
+    return bool(trouble or others)
 
 
 def up_regions(deployment, dry):
@@ -166,35 +171,49 @@ def oci_records(deployment):
     return out
 
 
-def oci_created():
-    """{name: its record} for what moqbench created in this checkout and has not seen destroyed: bin/testbed.sh's record,
-    or a Terraform state with resources where creation failed before that was written."""
-    out = {}
-    for path in sorted((ROOT / 'oci/terraform.tfstate.d').glob('*/terraform.tfstate')):
-        if json.loads(path.read_text() or '{}').get('resources'):
-            out[path.parent.name] = path.parent
-    for path in (ROOT / '.testbed/deployments').glob('*'):
-        if path.read_text().split() == ['oci', path.name]:
-            out[path.name] = path
-        else:
-            out.pop(path.name, None)
-    return out
-
-
-def oci_lost(deployment):
-    """What was created for this deployment and has no settings file left to remove it by; says so. A region the
-    deployment's file still names is not lost: its settings can be written again."""
-    region, lost = re.compile(re.escape(deployment.name) + r'-([a-z]+(?:-[a-z]+)+-\d+)'), []
-    again = {p.name for p in deployment.parts().values()} - {deployment.name}
-    for name, record in oci_created().items():
-        where, settings = region.fullmatch(name), ROOT / 'oci/envs' / f'{name}.local.tfvars'
-        if not (where or name == deployment.name) or name in again or settings.exists():
+def oci_known(deployment):
+    """What this checkout knows of the names the deployment uses or has used: {name: part} to remove by the settings file
+    up wrote for it; {name: text} for hosts that may exist and have none; and {name: text} for a name of its own that
+    something else uses. Only the first are ever destroyed."""
+    made, trouble, others = oci_records(deployment), {}, {}
+    now = {p.name for p in deployment.parts().values()}
+    region = re.compile(re.escape(deployment.name) + r'-([a-z]+(?:-[a-z]+)+-\d+)')
+    records = {p.name: p for p in (ROOT / '.testbed/deployments').glob('*')}
+    states = {p.parent.name: p for p in (ROOT / 'oci/terraform.tfstate.d').glob('*/terraform.tfstate')}
+    for name in sorted({*records, *states, *now}):
+        where, own = region.fullmatch(name), name in now or name == deployment.name
+        if name in made or not (own or where):
             continue
-        lost.append(name)
-        print(f'{name} was created here{f" in {where[1]}" if where else ""} and its settings file is gone, so it cannot be '
-              f'removed from here; its hosts may still be running.\n  Put {settings.relative_to(ROOT)} back, or remove its '
-              f'hosts in the console and then delete {record.relative_to(ROOT)}', file=sys.stderr)
-    return lost
+        settings = ROOT / 'oci/envs' / f'{name}.local.tfvars'
+        owner, env = config.tfvars_owner(settings), records[name].read_text().split() if name in records else None
+        if owner is None and (ROOT / 'oci/envs' / f'{name}.tfvars').exists():
+            owner = ''
+        if owner:
+            if own:
+                others[name] = f'{name} belongs to deployments/{owner}.toml; rename deployments/{deployment.name}.toml'
+        elif env and (owner == '' or env != ['oci', name]):
+            if own:
+                others[name] = f'{name} was made with bin/testbed.sh: remove it with ./bin/testbed.sh {name} destroy'
+        elif owner == '':
+            if own:
+                others[name] = f'oci/envs/ has an environment {name} that moqbench did not write; move it away'
+        elif env or has_resources(states.get(name)):
+            kept = records.get(name) or states[name].parent
+            trouble[name] = (
+                f'{name} was created here{f" in {where[1]}" if where else ""} and its settings file is gone, so it cannot be removed '
+                f'from here; its hosts may still be running.\n  Put {settings.relative_to(ROOT)} back, or remove its hosts in '
+                f'the console and then delete {kept.relative_to(ROOT)}')
+    return made, trouble, others
+
+
+def has_resources(state):
+    """Whether a Terraform state holds anything: creation can fail before bin/testbed.sh writes its record."""
+    if state is None:
+        return False
+    try:
+        return bool(json.loads(state.read_text() or '{}').get('resources'))
+    except (ValueError, AttributeError) as exc:
+        raise config.ConfigError(f'{state}: cannot read this Terraform state: {exc}') from exc
 
 
 def oci_instances(deployment):
@@ -218,24 +237,17 @@ def oci_instances(deployment):
 
 
 def down_oci(deployment, dry):
-    """Destroy the deployment in every region it was created in, then ask those regions and the ones its file names
+    """Destroy the deployment in every region up created it in, then ask those regions and the ones its file names
     what is left. Success means that each of them answered and has nothing."""
-    made, parts = oci_records(deployment), {p.name: p for p in deployment.parts().values()}
-    lost, created = oci_lost(deployment), oci_created()
-    for name, part in parts.items():
-        if name in made or name in lost:
-            continue
-        if name in created:
-            made[name] = part
-            if not dry:
-                part.record = config.write_tfvars(part)
-        elif (ROOT / '.testbed/deployments' / name).exists():
-            made[name] = part  # created with bin/testbed.sh from an environment of its own
+    made, trouble, others = oci_known(deployment)
+    parts = {p.name: p for p in deployment.parts().values() if p.name not in trouble and p.name not in others}
+    for text in {**trouble, **others}.values():
+        print(text, file=sys.stderr)
     if dry:
-        return max(call(['./bin/testbed.sh', name, 'destroy', '-y'], dry=True) for name in {**made, **parts})
+        return max([call(['./bin/testbed.sh', name, 'destroy', '-y'], dry=True) for name in {**made, **parts}], default=0)
     failed = {name for name in made if call(['./bin/testbed.sh', name, 'destroy', '-y'])}
-    status = 1 if failed or lost or not made else 0
-    if not made and not lost:
+    status = 1 if failed or trouble or others or not made else 0
+    if not (made or trouble or others):
         print(f'{deployment.name}: nothing here was created from it; run down where up ran', file=sys.stderr)
     for name, part in {**parts, **made}.items():
         left = oci_instances(part)
@@ -382,7 +394,7 @@ def do_run(args):
         folder.mkdir(parents=True, exist_ok=True)
         (folder / 'plan.toml').write_text(plan.path.read_text())
     keep = args.keep or not plan.teardown
-    if not args.no_setup and moved(dep):
+    if not args.no_setup and blocked(dep):
         return 1
     left = 0
     try:
