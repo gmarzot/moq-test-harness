@@ -442,6 +442,22 @@ class Wan:
 
 
 class Anchored(unittest.TestCase):
+    def test_the_waiters_times_do_not_follow_the_wall_clock(self):
+        """A waiter whose wall clock jumps 5 s once it has started."""
+        import time
+        jump = ("import time\nreal, t0 = time.time, time.monotonic()\n"
+                "time.time = lambda: real() + (5 if time.monotonic() > t0 + 0.2 else 0)\n")
+        anchor = time.monotonic() + 0.5
+        plan = dict(anchor=anchor, table='none', start_port=0, cross=[5201, 5208],
+                    actions=[dict(t=0.1, action='rate', args={}, sh='true')])
+        # No tap reports a first datagram here: wait 0.05 s for one, not 1 s.
+        waiter = emu.WAITER_PY.replace('START_MAX_S = 0.1, 0.01, 8, 1.0', 'START_MAX_S = 0.1, 0.01, 8, 0.05')
+        self.assertNotEqual(waiter, emu.WAITER_PY)
+        r = subprocess.run([sys.executable, '-c', jump + waiter, json.dumps(plan)], capture_output=True, text=True, timeout=20)
+        rec = next(x for x in map(json.loads, r.stdout.splitlines()) if x['action'] == 'rate')
+        self.assertLess(abs(rec['arm_s'][0] - 0.1), 0.1)
+        self.assertLess(rec['arm_s'][1] - rec['arm_s'][0], 0.5)
+
     def test_nft_script_arms_one_shot_drops_after_the_outage_rule(self):
         script = emu.nft_script(topology.Paths('10.79.0.0/16'), drops=2)
         self.assertIn('set arm1 { type ifname; }', script)
@@ -614,7 +630,8 @@ class NetnsDrop(unittest.TestCase):
                         dict(kind='drop', at_ms=[650], direction='rev'), rev=0.2)
         timed = [r for r in out['recs'] if 'at_s' in r]
         self.assertEqual([round(r['at_s'], 6) for r in timed], [0.3, 0.32, 0.34, 0.36, 0.6, 0.65, 0.66])
-        self.assertLess(max(r['t_s'] - r['at_s'] for r in timed), 0.02)
+        # Listening for a datagram that does not come takes 100 ms.
+        self.assertLess(max(r['t_s'] - r['at_s'] for r in timed), 0.05)
 
     def test_drops_never_take_cross_traffic(self):
         points = [200, 300, 400, 500, 600, 700]
