@@ -123,7 +123,8 @@ class Fabric:
     """
     KEYS = {'adapter', 'image', 'topology', 'order', 'hub', 'links', 'wire', 'subnet', 'threads',
             'check_interval_ms', 'draft', 'aiomoqt', 'aiopquic', 'lab_image', 'stack_dir', 'client_python',
-            'dial', 'metrics', 'peer_pip', 'peer_command', 'peer_image', 'link_delay_ms', 'link_delays'}
+            'dial', 'metrics', 'peer_pip', 'peer_command', 'peer_image', 'link_delay_ms', 'link_delays', 'clip',
+            'player', 'viewer_address'}
     ADAPTERS = {'moqx-peering', 'laps', 'aiomoqt-relay'}
     DEFAULT_IMAGES = {'moqx-peering': 'moqx-peering:latest'}
     # Adapters whose relays take a session metric at startup.
@@ -132,6 +133,8 @@ class Fabric:
     RUNTIME_METRICS = {'aiomoqt-relay'}
     # Adapters whose relays take a node metric (node_metric) at startup.
     NODE_METRICS = {'moqx-peering', 'aiomoqt-relay'}
+    # Adapters whose relays take extra arguments (relay_args).
+    RELAY_ARGS = {'aiomoqt-relay'}
     DEFAULT_NODE_METRIC = 100
     PEER_COMMAND = 'moq-fabric-probe {peers} -p 0 --node-id {node} -t {seconds} -i 5 -o {output}'
     PEER_FIELDS = {'peers', 'node', 'seconds', 'output', 'namespace', 'track'}
@@ -164,6 +167,12 @@ class Fabric:
         self.client_python = data.get('client_python', 'Projects/aiomoqt/.venv/bin/python')
         self.peer_pip = data.get('peer_pip', 'git+https://github.com/gmarzot/aiomoqt@gmarzot-0.15.0')
         self.peer_command = data.get('peer_command', self.PEER_COMMAND)
+        # An mp4 a video test publishes, the player page its links open, and where viewer_ports are published.
+        self.clip = Path(data['clip']).expanduser() if data.get('clip') else None
+        if self.clip is not None and not self.clip.is_absolute():
+            self.clip = ROOT / self.clip
+        self.player = data.get('player')
+        self.viewer_address = data.get('viewer_address', '127.0.0.1')
         spec_id = hashlib.sha256(self.peer_pip.encode()).hexdigest()[:8]
         self.peer_image = data.get('peer_image') or f'moqbench-peer:{self.aiomoqt}-{self.aiopquic}-{spec_id}'
         for n in self.order:
@@ -178,6 +187,12 @@ class Fabric:
                     raise ConfigError(f'{where}: node {n}: a {adapter} relay takes no node_metric')
                 if not isinstance(metric, int) or isinstance(metric, bool) or metric < 0:
                     raise ConfigError(f'{where}: node {n}: node_metric must be an integer of 0 or more')
+            args = self.nodes.get(n, {}).get('relay_args')
+            if args is not None:
+                if adapter not in self.RELAY_ARGS:
+                    raise ConfigError(f'{where}: node {n}: a {adapter} relay takes no relay_args')
+                if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+                    raise ConfigError(f'{where}: node {n}: relay_args must be a list of strings')
         self.peers = [name for name, node in self.nodes.items() if 'peer' in node.get('roles', [])]
         for name in self.peers:
             node = self.nodes[name]
@@ -293,8 +308,8 @@ class Fabric:
 
 class Deployment:
     NODE_KEYS = {'name', 'instance', 'roles', 'vcpus', 'ocpus', 'memory_gb', 'address', 'cpus', 'fabric_role',
-                 'adapter', 'image', 'admin_image', 'dials', 'command', 'node_metric'}
-    RELAY_ONLY = {'adapter', 'admin_image', 'node_metric'}
+                 'adapter', 'image', 'admin_image', 'dials', 'command', 'node_metric', 'relay_args', 'viewer_port'}
+    RELAY_ONLY = {'adapter', 'admin_image', 'node_metric', 'relay_args', 'viewer_port'}
     PEER_ONLY = {'dials', 'command'}
     KEYS = {'provider', 'region', 'zone', 'arch', 'tag', 'network_type', 'os', 'nodes', 'host', 'fabric'}
     OS = ('ubuntu', 'oraclelinux')
@@ -354,6 +369,9 @@ class Deployment:
                        if 'fabric' in data else None)
         if self.fabric is None and any('peer' in n['roles'] for n in self.nodes):
             raise ConfigError(f'{where}: peer nodes need a [fabric] table')
+        if self.fabric is None and any('relay_args' in n for n in self.nodes):
+            raise ConfigError(f'{where}: relay_args need a [fabric] table')
+        self.check_viewer_ports(where)
         if self.fabric is None and len(relays) != 1:
             raise ConfigError(f'{where}: exactly one node has the relay role (several need a [fabric] table)')
         if not self.with_role('subscriber'):
@@ -363,6 +381,21 @@ class Deployment:
         if self.provider in ('aws', 'oci') and len({(n['instance'], n.get('ocpus'), n.get('memory_gb'))
                                                     for n in self.with_role('relay')}) > 1:
             raise ConfigError(f'{where}: relay nodes must share one shape on {self.provider}')
+
+    def check_viewer_ports(self, where):
+        ports = {}
+        for node in self.nodes:
+            port = node.get('viewer_port')
+            if port is None:
+                continue
+            name = node['name']
+            if self.provider != 'docker' or self.fabric is None:
+                raise ConfigError(f'{where}: node {name}: viewer_port applies only to Docker fabrics')
+            if not isinstance(port, int) or isinstance(port, bool) or not 0 < port < 65536:
+                raise ConfigError(f'{where}: node {name}: viewer_port must be a UDP port number')
+            if port in ports:
+                raise ConfigError(f'{where}: nodes {ports[port]} and {name} share viewer_port {port}')
+            ports[port] = name
 
     def with_role(self, role):
         return [n for n in self.nodes if role in n['roles']]

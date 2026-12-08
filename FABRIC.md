@@ -45,25 +45,31 @@ how the relays peer:
 | `link_delays` | none | `[relay, relay, ms]` entries: that link's delay instead (0 for none) |
 | `peer_pip`, `peer_command`, `peer_image` | see [Mixed fabrics](#mixed-fabrics) | peer nodes |
 | `aiomoqt`, `aiopquic` | releases | client versions in the lab image (`build/lab-node.Dockerfile`) |
+| `clip`, `player`, `viewer_address` | none, none, `127.0.0.1` | see [Video](#video) |
 
 Each link is dialed from one side only: the node earlier in `order` dials,
 unless a `dial` entry says otherwise. Nodes take an optional `fabric_role`
 (`edge`, `via`, `stub`) and `cpus` (a cpuset); relay nodes also take `adapter`,
-`image`, `admin_image` and `node_metric` (the node metric a moqx or aiomoqt-relay
-node advertises, default 100).
+`image`, `admin_image`, `node_metric` (the node metric a moqx or aiomoqt-relay
+node advertises, default 100), `relay_args` (extra arguments for an aiomoqt-relay,
+such as `["--dual"]`, which serves WebTransport beside raw QUIC) and `viewer_port`
+(see [Video](#video)).
 
 On the Docker host each relay is two containers, as a pod is. The holder owns
 the relay's addresses: one on the access network, one per link network. The
 relay runs in the holder's network namespace, so its addresses, qdiscs and peer
 links survive killing and restarting the relay. Every link is its own bridge
 network, so an impairment on a link interface affects exactly that link and no
-client traffic. All networks are internal. The relay's control API listens on
+client traffic. All networks are internal, except a `viewer` network that joins
+the relays with a `viewer_port`. The relay's control API listens on
 the namespace's loopback; the harness reaches it with `docker exec` through the
 holder. Clients reach relays on the access network only.
 
 A per-testbed CA and one EC P-256 leaf per relay are made with openssl under the
-ignored `.testbed/fabric/<deployment>/certs/`. Each relay's certificate directory
-is writable by the relay.
+ignored `.testbed/fabric/<deployment>/certs/`. Leaves are valid for 13 days, so a
+browser can accept a relay's WebTransport by its certificate's hash, and are
+reissued as they near expiry. Each relay's certificate directory is writable by
+the relay.
 
 For moqx, every listener offers drafts 16, 18 and 22, the cache is on, the admin
 server binds 127.0.0.1:8000, `peering.method` is `fabric` with the node in a
@@ -101,6 +107,7 @@ is reported as SKIP, and the suite goes on.
 | `egress-fanout` | a load_sim audience on the egress relay beside the reference subscribers; each link's send rate | the audience holds the gate; each link carrying the track carries it once (0.5–1.6 times its payload rate) |
 | `edge-scale` | one load_sim audience per relay | every audience holds the gate on its own |
 | `late-join` | an MSF publisher (pub_media: catalog and audio), then one late `sub_media --analyze` per relay: time to catalog and to each track's first frame | catalog received, every track delivered without duplicates; a refused catalog joining FETCH across peering is XFAIL (`expect_across`) |
+| `video-metric` | a looped video for browsers beside the reference stream, while the ingest relay moves the egress relay's traffic between the direct link and the transit relay every 30 s, at a group's end (see [Video](#video)) | per event: `hitless` for the reference subscribers; the video is for watching |
 | `metric-flip` | path changes through each relay's own control API: onto the direct link at a group's end and mid-group, then by the transit relay, each followed by a change back | per event: `hitless`; each event is labelled with where in its group the publisher was |
 | `datagram-transit-origin` | datagrams published on the transit relay, a subscriber on every relay | every subscriber gets every datagram once |
 | `datagram-through-transit` | datagrams from the ingest relay while the transit relay has a local subscriber | every subscriber, the egress relay's included, gets every datagram once |
@@ -153,7 +160,8 @@ Stream scenarios may also start the publisher at `pub_start_s` (default 0)
 and end the reference subscribers at `sub_stop_s` (default two seconds before
 the end), run a second publisher on `back_publisher` (a node or role) whose
 track (namespace `<ns>-back`) every subscriber relay also receives as
-`back-<node>`, and name subscribers and path expectations.
+`back-<node>`, publish the deployment's `clip` beside it (`video = true`, see
+[Video](#video)), and name subscribers and path expectations.
 
 - `[[subscriber]]`: `name`, `on` (a node or role) and `expect` (`complete`,
   the default, or `none`). `sub.*` events start and end it; it runs as
@@ -302,6 +310,40 @@ it moves to the next test when one starts. Replay has a scrubber, 1×–10× spe
 5 s and T to switch light and dark.
 
 The path is inferred from link rates, so it assumes one track per test.
+
+## Video
+
+A stream scenario with `video = true` also runs `pub_media` on the publisher's
+relay for the length of the test: the deployment's `clip` (an H.264 mp4, path
+from the repo root), looped, in the namespace `<ns>-video`. The reference stream
+runs beside it, so the report and the live view work as usual.
+
+A relay with a `viewer_port` serves browsers on this machine: it joins a
+`viewer` network that is not internal, and its client port is published on
+`viewer_address`:`viewer_port` (UDP). An aiomoqt-relay also needs
+`relay_args = ["--dual"]`; moqx serves WebTransport at `/moq-relay`. When the fabric is
+up, a run prints one link per such relay, with its certificate's hash so that no
+certificate needs installing, and records them in `meta.json`. `player` is the
+player page the links open; without it they are the query alone.
+
+```bash
+# A 30 s test pattern with a running clock and a tone, one key frame a second.
+mkdir -p .testbed && ffmpeg -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi -i sine=frequency=440:sample_rate=48000 \
+  -t 30 -c:v libx264 -profile:v main -bf 0 -g 30 -sc_threshold 0 -b:v 2M -pix_fmt yuv420p -c:a aac .testbed/clip.mp4
+(cd <moq-playa>/examples && npx vite --host 127.0.0.1 --port 5173)          # the player page
+./bin/aiomoqt-relay-build.sh docker-video-aio-example
+./bin/fabric-view                                                           # the live view, in another terminal
+./bin/moqbench fabric run docker-video-aio-example example-video-fabric
+```
+
+`docker-video-aio-example` is a triangle of aiomoqt-relay nodes with viewers on
+the ingest and egress relays; its metric changes move the egress viewer's path
+while the ingest viewer's stays put. The links ask the player for a 500 ms buffer.
+
+On WSL2 with NAT networking, a browser on Windows does not reach UDP ports on
+WSL's loopback. Copy the deployment to `deployments/<name>.local.toml`, set its
+`viewer_address` to WSL's own address (the first one `hostname -I` prints, which
+can change on restart), and run `<name>`. Video tests run on Docker fabrics only.
 
 ## VM fabrics
 

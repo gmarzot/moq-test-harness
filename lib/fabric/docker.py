@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 REMOTE_BIN = ROOT / 'remote' / 'fabric'
 LAB_DOCKERFILE = ROOT / 'build' / 'lab-node.Dockerfile'
 PEER_DOCKERFILE = ROOT / 'build' / 'fabric-peer.Dockerfile'
+CLIP = 'clip.mp4'
 
 
 def timed_out(script):
@@ -181,18 +182,31 @@ class DockerFabric:
         a = self.adapter_for(node)
         return f'moqt://{self.access(node)}:{a.client_port}{a.client_path}'
 
+    def viewers(self):
+        """{relay: its WebTransport URL from the Docker host} for the relays with a viewer_port."""
+        return {n: f'https://{self.spec.viewer_address}:{self.nodes[n]["viewer_port"]}'
+                   f'{self.adapter_for(n).client_path or "/"}'
+                for n in self.order if 'viewer_port' in self.nodes[n]}
+
+    def certificate(self, node):
+        return self.local_dir / 'certs' / f'{node}.pem'
+
     def ctx(self):
         roles = {n: self.nodes[n].get('fabric_role', 'edge') for n in self.order}
         return dict(fabric=self.spec, addressing=self.addr, links=self.links, roles=roles,
                     dialers=self.spec.dialers, metrics=self.spec.metrics,
                     images={n: self.spec.node_image(n) for n in self.order},
-                    admin_images={n: self.spec.node_admin_image(n) for n in self.order})
+                    admin_images={n: self.spec.node_admin_image(n) for n in self.order},
+                    relay_args={n: self.nodes[n].get('relay_args', []) for n in self.order})
 
     def compose(self, uid, gid):
         a = self.addr
         nets = {'access': {'internal': True, 'ipam': {'config': [{'subnet': a['access']['subnet']}]}}}
         for link in a['links'].values():
             nets[link['name']] = {'internal': True, 'ipam': {'config': [{'subnet': link['subnet']}]}}
+        # Docker gives the host no route into internal networks; a browser on it reaches a relay through this one.
+        if self.viewers():
+            nets['viewer'] = {}
         common = {'image': self.spec.lab_image, 'command': ['sleep', 'infinity'], 'init': True,
                   'volumes': ['./bin:/fabric/bin:ro', './results:/fabric/results']}
         services = {}
@@ -206,6 +220,10 @@ class DockerFabric:
             shared = [f'./nodes/{n}/{sub}:{path}' for sub, path in adapter.shared_dirs(n).items()]
             services[n] = {**common, 'container_name': self.holder(n), 'hostname': n, 'cap_add': ['NET_ADMIN'],
                            'networks': attach, 'volumes': common['volumes'] + shared}
+            if 'viewer_port' in self.nodes[n]:
+                attach['viewer'] = {}
+                services[n]['ports'] = [f'{self.spec.viewer_address}:{self.nodes[n]["viewer_port"]}:'
+                                        f'{adapter.client_port}/udp']
             relay = adapter.service(n, ctx)
             relay['volumes'] = relay.get('volumes', []) + shared
             relay.update({'container_name': self.relay(n), 'network_mode': f'service:{n}', 'depends_on': [n],
@@ -255,6 +273,8 @@ class DockerFabric:
             (folder / 'certs' / 'relay.key').chmod(0o600)
         for script in REMOTE_BIN.glob('*.py'):
             (stack / 'bin' / script.name).write_bytes(script.read_bytes())
+        if self.spec.clip and self.spec.clip.is_file():
+            shutil.copyfile(self.spec.clip, stack / 'bin' / CLIP)
         for dockerfile in (LAB_DOCKERFILE, PEER_DOCKERFILE):
             (stack / 'build' / dockerfile.name).write_bytes(dockerfile.read_bytes())
         return stack
