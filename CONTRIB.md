@@ -22,6 +22,7 @@ docker pull ghcr.io/openmoq/moqx:v0.3.7-amd64
     --lane srt --lane moqt-moq2ts --profile random-loss --variant D=4xRTT --variant relay_cc=bbr2 --repeats 1
 ./bin/moqbench contrib report results/contrib/<run>       # re-analyze run folders
 ./bin/moqbench contrib explain results/contrib/<run>      # why each late stretch was late
+./bin/moqbench contrib regrade results/contrib/<run>      # pixel-exact pictures (capture_ts = true)
 ```
 
 Results land in `results/contrib/<deployment>-<stamp>/<NNN>-<lane>-<profile>-<variant>-r<repeat>/`,
@@ -81,7 +82,7 @@ root 1:  netem limit 100000 delay D [slot MIN MAX] rate 1gbit [loss gemodel p r 
   add the direction's ingress interface to an nft set that one counted drop rule matches. Outages run
   on their own timeline thread, so qdisc changes planned at the same moment do not delay their end;
   an outage of up to 1 s runs as one command that adds the block, sleeps and removes it, so it lasts
-  its planned length plus one nft call.
+  its planned length plus one nft call. With a file source, events are anchored instead (see below).
 - **Bottleneck buffer.** `cap_latency_ms` sizes the tbf FIFO as queueing delay at the cap rate (60 ms
   by default). The bloat profiles deepen it to bloated sizes; with `cap_aqm = "fq_codel"` FQ-CoDel at its
   defaults manages that queue instead.
@@ -96,7 +97,9 @@ root 1:  netem limit 100000 delay D [slot MIN MAX] rate 1gbit [loss gemodel p r 
   pattern. netem restarts its PRNG at the seed a `change` restates, so every event change restates a
   fresh one: the pattern never replays from an event.
 
-Profiles are `profiles/contrib/<id>.toml`:
+Profiles are `profiles/contrib/<id>.toml`, found over the MOQBENCH_CONFIG folders first and then this
+repository, so a config folder's `profiles/contrib/` adds profiles and, on a name clash, replaces the
+repository's. Scenario-specific event schedules belong there, as profiles that `base` one of these:
 
 | id | name | RTT | jitter (slot) | forward loss | cap | events |
 |---|---|---|---|---|---|---|
@@ -125,6 +128,7 @@ Profiles are `profiles/contrib/<id>.toml`:
 | `starlink-business` | LEO business uplink | 40 ms, redrawn | — | GE 0.4 % each way | 30 Mb/s, 150 ms FIFO | capacity, delay and a 60 ms loss burst every 15 s (assumed sizes) |
 | `transit-outage-ladder` | outage ladder on `isp-transit` | 100 ms | | | 2.0× | as `outage-ladder` |
 | `random-stress` | random-loss envelope | 100 ms | — | random 3 % | — | — |
+| `fifo30-q35-rtt20`, `fifo30-q35-rtt90` | 30 Mb/s FIFO bottleneck | 20 / 90 ms | — | — | 30 Mb/s each way, 35 ms FIFO | — |
 
 **Broadcast contribution set.** `clean-50`, `clean-100`, `provisioned`, `isp-transit`, `geo-satellite`,
 `starlink-business`, `transit-outage-ladder` and `random-stress` cover the paths large-scale contribution
@@ -140,11 +144,59 @@ labelled envelope. A profile's `role` says which it is: `control`, `realistic`, 
   - `step`: `delta_ms`, `for_s`;
   - `rate`: `factor`, `for_s`;
   - `cross`: `for_s`, `proto` (`tcp`, default, or `udp`), `load` (udp: its rate as a multiple of the
-    stream's), `streams`, `cc` (tcp).
+    stream's), `streams`, `cc` (tcp);
+  - `drop`: `at_ms`, a list of points in ms from the first source datagram, increasing and at least
+    20 ms apart, and `direction` (`fwd`, default, `rev` or `both`). File sources on docker only.
 
-  Every event takes `at_s` and an optional `every_s`.
+  Every other event takes `at_s` and an optional `every_s`. `at_s` may be fractional.
 - **Inheritance.** `base` extends another profile.
-- **Run length.** `run_s` sets a minimum length for runs on that profile.
+- **Run length.** `run_s` sets a minimum length for runs on that profile (synthetic sources).
+
+```toml
+# <config>/profiles/contrib/replay-a.toml
+id   = "replay-a"
+base = "fifo30-q35-rtt20"
+
+[[event]]
+kind   = "drop"            # one datagram at each point
+at_ms  = [4000, 4250.5, 9000]
+direction = "fwd"
+
+[[event]]
+kind   = "outage"
+at_s   = 6.5               # from the first source datagram (file source)
+for_ms = 120
+direction = "fwd"
+```
+
+**Anchored events.** With a file source the run picks an anchor 3 s ahead on the src host's
+CLOCK_MONOTONIC, and the source starts there (below). On docker a waiter process in `wan`, started
+before the anchor, runs the events: the source tap sends it the receive time of the first source
+datagram, and it sleeps until that time + `at_s` or `at_ms` on the same clock and issues each action
+itself. Outages and drop arms are nft set changes sent as one acknowledged nfnetlink batch each; step
+and rate changes run `tc` from there. If the tap reports nothing within 1 s of the anchor, events are
+timed from the anchor and `anchor_end` says so. Cross traffic stays on the controller's timeline, timed
+from the anchor. On VMs every event runs from the controller, as for synthetic sources, and drop events
+are PENDING.
+
+**Drop event.** Each point has its own rule after the outage rule:
+`iifname @armK limit rate 1/day burst 1 packets counter name "dropK" drop`. Its set `armK` is empty
+until the point, when the waiter adds the direction's ingress interfaces (both of them for `both`);
+the one-packet token bucket, which refills once a day, then passes exactly one packet to the drop:
+the first datagram at the wan ingress after the arm (after an outage ends, if one is on), cross traffic
+apart. The rule is never removed during the run; spent, it matches nothing more. A packet socket on the
+ingress interfaces records the first datagrams after each arm, without holding up the next event. The
+point fixes the time of the drop, not the media in the datagram: that depends on the sender.
+
+**faults.jsonl** for an anchored run holds the waiter's records: `anchor_ready` (anchor on both clocks,
+lead, whether nfnetlink and the packet socket are available); `first_datagram` (`origin`, the time
+events count from, its `offset_ms` after the anchor, and `seen`, false when it is the anchor itself);
+one per action with `at_s` (planned), `t_s` (when it was issued), `arm_s` (the set change's start and
+acknowledgement), `t0`, `t1` (CLOCK_REALTIME) and `via` (`netlink`, or `nft` when falling back); for
+drops also `dropped_packets` and `size` (from the rule's counter: 1 and the IP length of the datagram
+taken), `seen` (the first datagrams after the arm: time, interface, length) and `drop_s`, the first of
+them with the counted size; and `anchor_end` with any errors. Times in seconds count from the first
+source datagram.
 
 ## Source
 
@@ -160,7 +212,45 @@ labelled envelope. A profile's `role` says which it is: `control`, `realistic`, 
 - **Pacing.** `tsp -P regulate --pcr-synchronous` paces the fixture on its PCR to the source group
   in 1316-byte datagrams.
 - **Soak.** The `soak` scenario sets `source_mode = "live"` for runs of hours.
-- **LOC lane.** It needs H.264, so it uses `h264-20m` whatever the suite's tier.
+- **LOC lane.** It needs H.264, so it uses `h264-20m` whatever the suite's tier; with a file source it
+  needs the file to be H.264 and is PENDING otherwise.
+
+**File sources.** A suite may declare recorded TS files and a test names one as its `source`:
+
+```toml
+[file_source.clip-a]
+file    = "clip-a.ts"     # in <work>/sources (.testbed/contrib/<deployment>/sources on a local host)
+sha256  = "<64 hex digits>"
+codec   = "mpeg2v"        # or "h264", "hevc"
+mux_bps = 20000000        # optional: measured from the PCRs when left out
+warmup_s = 0              # optional: seconds of PAT/PMT warm-up ahead of the stream
+
+[[test]]
+type     = "contribution"
+lanes    = ["srt", "moqt-aiomoqt-msfts"]
+profiles = ["replay-a"]
+source   = "clip-a"
+scenario = "replay"       # e.g. join_s = 0, drain_s = 5
+```
+
+- The file is never encoded. Before the first cell it must be in the sources folder with that sha256;
+  a missing file or another digest stops the run. Its size and `mux_bps` give its duration; when
+  `mux_bps` is left out it is measured between the first and last PCR of the first PCR PID
+  (`mux_from = "pcr"` in `meta.json`). SRT's `inputbw`, the repair FETCH history and cross-traffic
+  loads use that rate.
+- It plays once. `tsp` starts on a FIFO and regulates at the constant `mux_bps` (not on the PCRs, which
+  would release the packets ahead of the first PCR at once); a feeder opens the FIFO, sleeps until the
+  anchor and writes the file into it, then 350 null packets as a CBR mux keeps sending, so a packager
+  holding a partial object completes it. Its start is in `source-feed.json`; `meta.json` has `anchor`
+  and `first_datagram` (the input tap's first datagram against the anchor, in ms).
+- `warmup_s` (default 0, off; up to 2.5): that long before the anchor the feeder sends one datagram of
+  the file's first PAT, its PMT and five nulls to the source group. A publisher that reads its input's
+  program before connecting is then connected and subscribed when the stream starts; without it,
+  its connection and subscription overlap the start. Taps capture the datagram but do not count a
+  PAT/PMT/null-only datagram as the stream's start.
+- The run measures from `join_s` (which may be 0) to the end of the file, then drains `drain_s`;
+  `seconds`, `--seconds`, `run_s` and `source_mode` do not apply. MoQT subscribers on relay lanes
+  still start 3 s after the source, as for synthetic sources.
 
 ## Lanes
 
@@ -187,7 +277,7 @@ least 25 ms (more than the profile's slot), and `bandwidth` = 1.5 × the multipl
 - configuration: `MOQX_CC` (the `relay_cc` sweep, default `bbr2`), 16/256 send and receive packets
   per loop, a 32 MB UDP buffer, 8 threads, cache on, path MTU ignored, `[18, 16]` versions in that
   order, jemalloc with `MALLOC_CONF=thp:always`;
-- every MoQT lane uses draft 18;
+- every MoQT lane uses draft 18, except the aiomoqt MSFTS endpoints under `draft`;
 - admin counters are sampled every second.
 
 **aiomoqt-relay** replaces moqx with `relay = "aiomoqt"` in a test: `moq_interop_relay --quic` from
@@ -237,7 +327,10 @@ exits. Each exit is logged and counted as a reconnection.
   tools image's SRT built with its AEAD option, which `build/contrib-tools.Dockerfile` does), and once
   per `srt_fec`: `none` (default), `fec-10x5` (SRT's FEC filter, 10 columns by 5 rows, staircase,
   ARQ only for what FEC cannot rebuild) or `fec-row10` (row-only, one FEC packet per 10, ARQ in
-  parallel); the sender's overhead ceiling rises to 100% with either.
+  parallel); the sender's overhead ceiling rises to 100% with either. `srt_latency_ms` sweeps SRT's
+  latency apart from D: `budget` (default, latency = D) or a latency in ms, 20-10000 (label
+  `lat<ms>`); `srt_oheadbw` sweeps the sender's overhead ceiling: `auto` (default, 50, or 100 with FEC)
+  or a percentage, 5-100 (label `ohead<pct>`). Both apply on both ends, buffers sized for the latency.
 - **MoQT lanes** run once per congestion controller on the impaired hop: `relay_cc` for the relay
   (moqx: bbr2, bbr, cubic; aiomoqt-relay: picoquic's names) in `last-mile`, `pub_cc` for the
   aiomoqt publisher (bbr, bbr1, cubic, c4) in `first-mile` and in the dual-path lane. A test that
@@ -253,7 +346,10 @@ exits. Each exit is logged and counted as a reconnection.
   The MSFTS lane also runs once per `pub_cc_options`: `none`, or a `pub_media --cc-options` string
   with `{D}` filled with each budget (e.g. `L{D}O{D}` for the floor controllers; label `cco<opts>`),
   and once per `sub_deadline`: `none`, or `budget` for `sub_media --delivery-timeout D`, which also
-  caps the subscriber's reorder hold where supported (label `sdl<ms>`).
+  caps the subscriber's reorder hold where supported (label `sdl<ms>`). The aiomoqt MSFTS endpoints
+  (and the dual-path lane) also run once per `draft`, the MoQT draft of `pub_media` and `sub_media`:
+  16, 18 (default), 20 or 22 (label `draft<n>` for any but 18); drafts moqx does not run (20, 22) are
+  PENDING with moqx as the relay.
   Each run is scored at every D from the raw arrival times.
 - **Filters.** `--variant D=4xRTT`, `--variant relay_cc=bbr2`, `--lane` and `--profile` narrow a
   suite.
@@ -293,7 +389,8 @@ The input tap sits on the source group in `src`; output taps sit on the output g
 | analyser | `tsp -I ip <out> -P continuity -P pcrverify -O drop` on the main output |
 | clock | 1 ms timer probe in `src` and `dst`: pauses, and wall-clock steps |
 
-- **Window.** The measurement window opens `join_s` after the first source datagram, for `seconds`.
+- **Window.** The measurement window opens `join_s` after the first source datagram, for `seconds`
+  (for a file source, to the file's last datagram).
 - **Two scores.** The anchor-relative score measures each unit against the least-delayed unit 3 to 5 s
   into the run, as a playout locked at the live edge would; a sender that carries a standing backlog
   moves that edge, and the score hides the backlog. The absolute score measures against the one-way
@@ -341,7 +438,8 @@ SRT runs unencrypted, so its headers in the capture carry sequence numbers and r
 its per-interval statistics are recorded on every run. moqx writes no qlog. qlog records every
 packet, which costs the endpoints some CPU. Captures and qlogs are gzipped when the run is collected;
 at 20 Mb/s a 5-minute `headers` run keeps a few tens of MB per interface and per qlog, and `full`
-adds about 750 MB per interface.
+adds about 750 MB per interface. `capture_ts = true`, set apart from `capture`, keeps the taps' TS
+bytes for `contrib regrade` (see Regrade).
 
 **Explaining a run.** `moqbench contrib explain <results or run folder> ...` finds, at each D, the
 units late or lost exactly as the anchor-relative score counts them, groups consecutive ones into
@@ -367,6 +465,119 @@ stretches, and gives each stretch the first cause that fits, with the numbers th
   cause, and, at each D where the SRT run at latency D has fewer late units than a MoQT arm, the
   difference and the causes behind it.
 
+## Regrade
+
+`moqbench contrib regrade` is the primary comparison between lanes: it grades what a receiver could
+show, picture by picture, from the TS bytes themselves. The late-or-lost score above stays as a
+secondary figure.
+
+**Capture.** `capture_ts = true` in a test makes the taps keep, per tap, `ts-<tap>.ts` (every byte
+received, in order) and `ts-<tap>.times` (one 12-byte record per datagram: little-endian int64
+receive time in ns on the tap's clock, then uint32 byte count). A TS packet takes the time of the
+datagram that completes it. The source tap (`in`; its times are the source offer times) and each
+lane's own output are kept: `out` for SRT and RIST (after TSBPD or the RIST buffer), `raw` for MoQT
+lanes (what `sub_media --ts-out` or the moq2ts receiver writes, on arrival). Playout outputs are not
+kept. At 20 Mb/s each tap writes about 300 MB per 120 s; the files are collected with the rest of
+the run and are not compressed. On a remote Docker host or a VM the collected originals stay in
+`<work>/runs/<run>`, captures included, until you delete them; `--delete-ts` removes only the local copy.
+
+**Command.**
+
+```bash
+./bin/moqbench contrib regrade <results or run folder> ... [--budget-ms N ...] [--clock cadence|pes|both|last_ts|all]
+                                                           [--keep-ts | --delete-ts]
+```
+
+Budgets are the run's own D (its variant's `D`, else the test's budgets), D plus the profile's one-way
+delay (the scoring's absolute deadline, owd + D; on VMs with half the measured base RTT), and each
+`--budget-ms`. `--delete-ts` removes `ts-*.ts` from each run graded without error (the `.times` files stay; a later
+regrade then reuses the run's `regrade.json`). Needs PyAV (`pip install av`).
+
+**Arrival and held outputs.** `raw` is graded on arrival, at each budget. `out` has been through the
+transport's receive buffer, which sets its delay whatever the path did, so a budget counted from the
+source measures the configured latency. It is marked *held* and graded on its own schedule, as
+*Lossless pictures* above grades a playout output: a picture's TS are on time up to the output's
+live-edge delay + 50 ms after the source sent the picture's last coded TS. That delay is `limit_ms`.
+
+- A held output has no minimum budget. SRT's minimum is the lowest latency in an `srt_latency_ms` sweep
+  that still delivers everything: no TS missing and every picture exact on its own schedule.
+- **Between a held and an arrival output use the `last_ts` clock** (*exact (last TS)* in `regrade.md`, beside
+  *exact (own schedule)*): both count from the source's last TS of the picture. MoQT's deadline at owd + D is
+  when SRT at latency D releases that TS; the held rule allows 50 ms more. Regrade MoQT with `--budget-ms`
+  at the SRT run's `limit_ms` and the two rules are the same. `cadence` and `pes` count from the picture's
+  start, so they also charge it its own sending time.
+- A held output's figures on `cadence` and `pes`, its buffer's delay included, are in `regrade.json` as
+  `buffer_included`. Don't compare them with an arrival output's.
+
+**Rules.**
+
+- **Alignment.** An output TS packet is the source packet after the last one placed when the 188 bytes
+  agree and the source had sent it. Otherwise a packet of an elementary stream whose bytes occur once in
+  the source is placed there. Any other (PSI, stuffing, whose bytes recur) never moves the position: it
+  waits for the next packet that does, and takes a place leading up to it. A placed packet counts when it
+  is ahead of its PID's last one; behind it, it is a duplicate, or out of order when the source packet had
+  not arrived. A source packet passed over is missing, so delivery must be in order per PID. Packets the
+  source does not have (PSI a receiver makes, corrupt packets) are unmatched: counted and not graded.
+  Null packets are counted apart and left out of every scope.
+- **Scope.** The window is the measurement window (first source datagram + `join_s`, for `seconds`).
+  The **acquired** scope, the primary one, starts at the first coded TS of the first random-access
+  picture (MPEG-2 I, H.264 IDR, HEVC IRAP) whose first TS falls in the window, and holds every
+  non-null source TS from there to the window's end and every picture wholly inside it. The window
+  scope reports TS counts only.
+- **TS lag.** Output arrival minus source offer of the same packet, both on the taps' clock. A TS is
+  on time at budget B when delivered with lag ≤ B.
+- **Clocks.** A picture starts, on **cadence** (its presentation slot), at anchor + (PTS − PTS₀) /
+  90 kHz, where the anchor is the offer time of the first coded TS of the scope's first picture and
+  PTS₀ its PTS (PTS wrap handled); on **pes**, at the offer time of its own first coded TS; on
+  **last_ts**, at the offer time of its last, when the source has sent all of it. Its
+  deadline at B is start + B, and its bytes are on time when every coded TS arrived by then.
+- **Pictures without a PTS** are decoded and graded like the others. They have no presentation slot, so
+  on cadence they start at their offer time; `no_pts` counts them, and the printed line and `regrade.md`
+  name the count. A PES that starts no picture belongs to the picture before it.
+- **Pixel-exact.** At each B and clock, each scope picture's video PES is rebuilt from its output TS
+  that arrived by the picture's deadline (a picture whose first TS is missing or late is not fed)
+  and the pictures go, in decode order, to one decoder. The reference is the source's scope decoded
+  the same way. A picture is exact when the sha1 of its decoded planes (visible bytes of each row)
+  equals the reference's; a picture the decoder never emits is not exact. Pictures
+  the reference decoder does not emit (leading pictures of an open GOP) are left out of the
+  denominator and counted in `reference_missing`.
+- **Minimum budgets** (arrival outputs). `complete`: when every non-null scope TS was delivered, max(largest TS lag,
+  largest last-coded-TS arrival − picture start), per clock; otherwise null, with `missing` and the
+  first missing packet. `pictures`: the same over pictures alone, null unless every picture decodes
+  exact from all delivered bytes.
+- **First good picture.** `first_good`: the first scope picture in decode order that decodes exact
+  from all delivered bytes, with its index, PTS and `at_ms`, the arrival of its last coded TS after the
+  stream's first source datagram. `first_good_at` gives the same per clock and B, from the on-time
+  decode. With a file source and `join_s = 0` it is the time to good video from the start of
+  publishing.
+- **Wire.** (forward + reverse WAN bytes) / source bytes, and each way apart, from `wire` in
+  `summary.json`: nft counts before impairment and the source tap's bytes, both over the window's
+  whole seconds.
+
+**Output.** Each run gets `regrade.json`: `budgets_ms`, `clocks`, `primary` (the graded output:
+`raw`, else `out`), `wire` (`ratio`, `fwd_ratio`, `rev_ratio`, the byte counts and what they cover),
+`late_or_lost_pct` (the run's own score, secondary) and per output:
+
+| key | holds |
+|---|---|
+| `output` | `arrival` or `held` |
+| `alignment` | output packets, matched, duplicates, out of order, unmatched (and by PID), output nulls, sync losses |
+| `window`, `acquired` | `ts` (non-null in scope), `delivered`, `missing`, `first_missing` (source packet index, and ms after the scope start), `late` and `on_time` per B, `max_lag_ms`, `nulls`; `acquired` adds `start_index` and `start_after_window_ms` |
+| `pictures` | `in_scope`, `reference_missing`, `no_pts`, `complete`, `exact_all_delivered`, `on_time` per clock and B, `exact` per clock and B (`n`, `pct`); for a held output, `playout` in place of the clocks |
+| `min_budget_ms` | `complete` and `pictures`, per clock (null as above); null for a held output |
+| `playout` (held) | `rule`, `live_edge_ms`, `limit_ms` |
+| `buffer_included` (held) | `on_time`, `exact`, `first_good_at` and `min_budget_ms` per clock and B, the buffer's delay included |
+| `decode` | seconds, decodes run, reference decode errors |
+
+Each folder argument gets `regrade.md`: a row per run (TS missing / in scope; for an arrival output,
+exact pictures per B on each clock with counts and minimum budgets cadence/pes/last TS; for a held one, exact
+pictures on its own schedule; wire ratio, late-or-lost) and, per profile, lane and variant, the median
+and min–max of each metric across repeats with the repeat count.
+
+**Cost.** One reference decode plus one per budget and clock; identical inputs share a decode, and a
+clean run needs only the reference. Run it on the lab host after a suite; on VM deployments the taps
+stamp CLOCK_REALTIME on two hosts, so lags carry the nodes' clock offset.
+
 ## Calibration
 
 `moqbench contrib calibrate` runs a sequenced UDP probe at the stream's packet rate through each
@@ -391,6 +602,8 @@ below 8 MB it is raised with `sudo -n sysctl`, and the value before and after is
 | `standard` | 300 s | 10 s | fixture |
 | `dev` | 60 s | 10 s | fixture |
 | `soak` | 4 h (set `seconds`) | 10 s | live encode; the headline is hours without an output break |
+
+`join_s` is whole seconds, at least 1, or 0 with a file source.
 
 ## VM deployments
 

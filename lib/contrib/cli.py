@@ -9,6 +9,8 @@
                        [--repeats N] [--seconds S] [--scenario NAME] [--keep]
   moqbench contrib report <run folder> ...
   moqbench contrib explain <results or run folder> ...   why late stretches were late; explain.json, explain.md
+  moqbench contrib regrade <results or run folder> ... [--budget-ms N ...] [--clock cadence|pes|both|last_ts|all]
+                       [--keep-ts | --delete-ts]          pixel-exact pictures from TS captures; regrade.json, .md
   moqbench contrib render-vm <deployment>           the network commands a VM deployment runs per node
 
 A docker deployment runs on one host; an aws or oci deployment runs on its src and dst VMs over ssh.
@@ -21,7 +23,7 @@ import sys
 
 import config
 from fabric.docker import FabricError
-from contrib import calibrate, explain, lanes, profiles, report, run, sources, spec, topology
+from contrib import calibrate, explain, lanes, profiles, regrade, report, run, sources, spec, topology
 from contrib.docker import DockerContrib
 from contrib.vm import VmContrib
 
@@ -83,14 +85,15 @@ def cmd_run(a):
     host = dict(calibrate.host_info(prov), topology=topo)
     (root / 'host.json').write_text(json.dumps(host, indent=1) + '\n')
     print(f'host: {json.dumps(host)}', flush=True)
-    feature_cache, summaries, status = {}, [], 0
+    feature_cache, source_cache, summaries, status = {}, {}, [], 0
     try:
         for k, (test, lane, prof, repeat, variant) in enumerate(cells(suite, a), 1):
             scenario = spec.load_scenario(a.scenario or test.scenario)
             if a.seconds:
                 scenario = dict(scenario, seconds=a.seconds)
             features = run.probe_features(prov, lane, feature_cache)
-            why = lane.pending(features, variant)
+            source, why = run.cell_source(prov, test, lane, source_cache)
+            why = why or run.anchor_pending(prov, prof, source) or lane.pending(features, variant)
             if lane.name == 'moqt-aiomoqt-dual' and not test.dual_path:
                 why = 'needs dual_path = true'
             if not why and hasattr(prov, 'pending'):
@@ -101,7 +104,7 @@ def cmd_run(a):
                 summaries.append(dict(label=label, lane=lane.name, profile=prof.id, variant=variant,
                                       repeat=repeat, verdict='PENDING', reason=why))
                 continue
-            cell = run.Cell(prov, test, scenario, lane, prof, variant, repeat, label, root, features)
+            cell = run.Cell(prov, test, scenario, lane, prof, variant, repeat, label, root, features, source)
             s = cell.execute()
             summaries.append(s)
             print(report.line(s), flush=True)
@@ -167,6 +170,17 @@ def main(argv):
     c.add_argument('--keep', action='store_true', help='leave the namespaces up afterwards')
     sub.add_parser('report').add_argument('runs', nargs='+')
     sub.add_parser('explain').add_argument('runs', nargs='+')
+    c = sub.add_parser('regrade')
+    c.add_argument('runs', nargs='+')
+    c.add_argument('--budget-ms', type=int, action='append', default=[], metavar='N',
+                   help="a budget to grade besides the run's own D")
+    c.add_argument('--clock', choices=('cadence', 'pes', 'both', 'last_ts', 'all'), default='all',
+                   help='both: cadence and pes')
+    g = c.add_mutually_exclusive_group()
+    g.add_argument('--keep-ts', dest='delete_ts', action='store_false', help='keep ts-*.ts (default)')
+    g.add_argument('--delete-ts', dest='delete_ts', action='store_true',
+                   help='delete ts-*.ts from each run graded without error')
+    c.set_defaults(delete_ts=False)
     a = p.parse_args(argv)
     try:
         if a.verb == 'run':
@@ -177,6 +191,9 @@ def main(argv):
             return report.main(a.runs)
         if a.verb == 'explain':
             return explain.main(a.runs)
+        if a.verb == 'regrade':
+            clocks = {'all': regrade.CLOCKS, 'both': ('cadence', 'pes')}.get(a.clock, (a.clock,))
+            return regrade.main(a.runs, a.budget_ms, clocks, a.delete_ts)
         dep = spec.load_deployment(a.deployment)
         if a.verb == 'render-vm':
             if dep.provider == 'docker':

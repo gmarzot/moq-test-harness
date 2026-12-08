@@ -18,7 +18,8 @@ TARGET_LOSS = {'lan': 0.0, 'regional-clean': 0.02, 'national-managed': 0.1, 'tra
                'outage-ladder': 0.5, 'random-loss': 0.5, 'bloat-cable': 0.0, 'bloat-cellular': 0.0, 'cable-fqcodel': 0.0,
                'cloud-path': 0.0, 'cloud-lossy': 0.5, 'cloud-bloat': 0.0, 'cloud-outage-ladder': 0.5,
                'clean-50': 0.0, 'clean-100': 0.0, 'provisioned': 0.01, 'isp-transit': 0.0, 'geo-satellite': 0.01,
-               'starlink-business': 0.4, 'transit-outage-ladder': 0.0, 'random-stress': 3.0}
+               'starlink-business': 0.4, 'transit-outage-ladder': 0.0, 'random-stress': 3.0,
+               'fifo30-q35-rtt20': 0.0, 'fifo30-q35-rtt90': 0.0}
 
 
 def make_test(**over):

@@ -26,6 +26,11 @@ SRT_CRYPTO = {'none': '', 'aes-ctr': f'&passphrase={SRT_PASSPHRASE}&pbkeylen=16'
 # SRT FEC per variant (SRT's built-in packet filter), with ARQ for what it cannot repair.
 SRT_FEC = {'none': '', 'fec-10x5': '&packetfilter=fec,cols:10,rows:5,layout:staircase,arq:onreq',
            'fec-row10': '&packetfilter=fec,cols:10,rows:1,arq:always'}
+SRT_LATENCY_MS = (20, 10000)    # srt_latency_ms range, ms; "budget" sets it to each D
+SRT_OHEADBW = (5, 100)          # srt_oheadbw range, %; "auto" is 50, or 100 with FEC
+DRAFTS = (16, 18, 20, 22)
+DRAFT = 18
+MOQX_DRAFTS = (18, 16)
 PY = 'python3 /contrib/bin'
 PUB_MEDIA = 'python -m aiomoqt.tools.pub_media'
 SUB_MEDIA = 'python -m aiomoqt.tools.sub_media'
@@ -165,8 +170,10 @@ class Srt(Lane):
     needs = {'srt_aead': ('tools', 'cat /etc/contrib-tools-versions.txt', 'srt-aead: on')}
 
     def variants(self, test, profile):
-        return [dict(D=d, **({} if c == 'none' else {'crypto': c}), **({} if f == 'none' else {'fec': f}))
-                for d, c, f in itertools.product(test.budgets(profile.rtt_ms), test.srt_crypto, test.srt_fec)]
+        return [dict(D=d, **({} if lat == 'budget' else {'lat': lat}), **({} if oh == 'auto' else {'ohead': oh}),
+                     **({} if c == 'none' else {'crypto': c}), **({} if f == 'none' else {'fec': f}))
+                for d, lat, oh, c, f in itertools.product(test.budgets(profile.rtt_ms), test.srt_latency_ms,
+                                                          test.srt_oheadbw, test.srt_crypto, test.srt_fec)]
 
     def pending(self, features, variant=None):
         if (variant or {}).get('crypto') == 'aes-gcm' and not features.get('srt_aead'):
@@ -174,17 +181,17 @@ class Srt(Lane):
         return None
 
     def procs(self, ctx):
-        d, t = ctx.variant['D'], ctx.tier
+        d, t = ctx.variant.get('lat', ctx.variant['D']), ctx.tier
         fc, buf = srt_buffers(d, ctx.rtt_ms, t.mux_bps)
         pps = int(t.pps)
         fec = SRT_FEC[ctx.variant.get('fec', 'none')]
         crypto = SRT_CRYPTO[ctx.variant.get('crypto', 'none')] + fec
-        ohead = 100 if fec else 50
+        ohead = ctx.variant.get('ohead', 100 if fec else 50)
         rx = (f'srt-live-transmit -chunk:1316 -s:{pps} -pf:json -statsout:/out/srt-rcv.json '
               f'"srt://:{SRT_PORT}?mode=listener&latency={d}&lossmaxttl=32&fc={fc}&rcvbuf={buf}{crypto}" '
               f'"udp://{OUT}:{topology.PORTS_OUT["out"]}?ttl=1"')
         tx = (f'srt-live-transmit -chunk:1316 -s:{pps} -pf:json -statsout:/out/srt-snd.json "udp://{GROUP_IN}" '
-              f'"srt://{ctx.paths.dst_ip()}:{SRT_PORT}?mode=caller&latency={d}&maxbw=0&inputbw={t.mux_bps // 8}'
+              f'"srt://{ctx.paths.dst_ip()}:{SRT_PORT}?mode=caller&latency={d}&maxbw=0&inputbw={int(t.mux_bps) // 8}'
               f'&oheadbw={ohead}&lossmaxttl=32&fc={fc}&sndbuf={buf}&rcvbuf={buf}{crypto}"')
         return [Proc('srt-rcv', 'dst', 'tools', rx, 'receiver', settle_s=1),
                 Proc('srt-snd', 'src', 'tools', tx, 'sender', settle_s=2)]
@@ -213,7 +220,7 @@ def moqx_env(cc):
     return dict(MOQX_INSECURE='true', MOQX_PORT=str(MOQT_PORT), MOQX_ADMIN_PORT=str(ADMIN_PORT),
                 MOQX_CC=cc, MOQX_SEND_PKTS='16', MOQX_RECV_PKTS='256', MOQX_UDP_BUFFER='33554432',
                 MOQX_THREADS='8', MOQX_CACHE='true', MOQX_IGNORE_PATH_MTU='true',
-                MOQX_MOQT_VERSIONS='[18, 16]', MOQX_JEMALLOC='auto', MALLOC_CONF='thp:always')
+                MOQX_MOQT_VERSIONS=json.dumps(list(MOQX_DRAFTS)), MOQX_JEMALLOC='auto', MALLOC_CONF='thp:always')
 
 
 def aiomoqt_relay_proc(ns, cc=None):
@@ -278,9 +285,19 @@ def sub_deadline_variants(test, profile):
     return per_budget('sdl', test.sub_deadline, test, profile)
 
 
+def draft_variants(test):
+    """MoQT drafts of the aiomoqt MSFTS endpoints as variant keys, left out for the default."""
+    return [{} if d == DRAFT else {'draft': d} for d in test.draft]
+
+
 def slice_variants(test):
     """MSFTS subgroup spans in ms as variant keys, left out for 0 (one subgroup per group)."""
     return [{} if ms == 0 else {'slice': ms} for ms in test.msfts_subgroup_ms]
+
+
+def with_draft(cmd, draft):
+    """An aiomoqt command with --draft set to draft (default DRAFT)."""
+    return cmd.replace(f' --draft {DRAFT} ', f' --draft {draft} ', 1) if draft else cmd
 
 
 def self_signed_tls():
@@ -396,7 +413,7 @@ class AiomoqtLoc(Moqt):
     def pub_cmd(self, ctx, url):
         src = f'--ts udp://@{GROUP_IN}' if ctx.features.get('ts_udp') else '--ts -'
         mode = ' --pub-ns' if ctx.relay == 'none' else ''
-        cmd = (f'{PUB_MEDIA} {url} -k{mode} --draft 18 -N {self.namespace} {src}{self.pub_extra} '
+        cmd = (f'{PUB_MEDIA} {url} -k{mode} --draft {DRAFT} -N {self.namespace} {src}{self.pub_extra} '
                f'--cc-algo {ctx.variant["pub_cc"]} --keepalive 10 --reconnect -t 0 --stats-json')
         if ctx.variant.get('deadline'):
             cmd += f' --delivery-timeout {ctx.variant["deadline"]}'
@@ -405,7 +422,7 @@ class AiomoqtLoc(Moqt):
     def sub_cmd(self, url, ctx=None):
         """sub_media dialing `url`, or listening when `url` holds listener flags (relay = "none")."""
         insecure = '' if ctx is not None and ctx.relay == 'none' else ' -k'
-        return f'{SUB_MEDIA} {url}{insecure} --draft 18 -N {self.namespace} -t 0'
+        return f'{SUB_MEDIA} {url}{insecure} --draft {DRAFT} -N {self.namespace} -t 0'
 
     def tls(self, ctx):
         """The listener's certificate step ahead of a direct subscriber; nothing otherwise."""
@@ -450,14 +467,18 @@ class AiomoqtMsfts(AiomoqtLoc):
     pub_extra = f' --msfts --msfts-packets {MSFTS_PACKETS}'
 
     def variants(self, test, profile):
-        return [dict(relay_variant(test), pub_cc=p, **relay_cc_variant(r), timing=t, **dl, **rp, **pk, **sl, **co, **sd)
-                for p, r, t, dl, rp, pk, sl, co, sd in itertools.product(
+        return [dict(relay_variant(test), pub_cc=p, **relay_cc_variant(r), timing=t, **dl, **rp, **pk, **sl, **co, **sd, **dr)
+                for p, r, t, dl, rp, pk, sl, co, sd, dr in itertools.product(
                     test.pub_cc, test.relay_cc, test.pub_timing, deadline_variants(test, profile),
                     repair_variants(test, profile), packets_variants(test), slice_variants(test),
-                    cc_options_variants(test, profile), sub_deadline_variants(test, profile))]
+                    cc_options_variants(test, profile), sub_deadline_variants(test, profile), draft_variants(test))]
+
+    def sub_cmd(self, url, ctx=None):
+        cmd = super().sub_cmd(url, ctx)
+        return with_draft(cmd, ctx.variant.get('draft')) if ctx is not None else cmd
 
     def pub_cmd(self, ctx, url):
-        cmd = super().pub_cmd(ctx, url)
+        cmd = with_draft(super().pub_cmd(ctx, url), ctx.variant.get('draft'))
         if ctx.variant.get('timing') == 'mapping':
             cmd = cmd.replace(self.pub_extra, self.pub_extra + ' --timestamp-mapping')
         if ctx.variant.get('repair'):
@@ -492,7 +513,12 @@ class AiomoqtMsfts(AiomoqtLoc):
             return 'aiomoqt lacks pub_media --cc-options'
         if (variant or {}).get('sdl') and not features.get('sub_delivery_timeout'):
             return 'aiomoqt lacks sub_media --delivery-timeout'
+        if (variant or {}).get('draft') not in (None, *MOQX_DRAFTS) and self.on_moqx(variant):
+            return f'moqx runs drafts {" and ".join(map(str, MOQX_DRAFTS))}'
         return super().pending(features, variant)
+
+    def on_moqx(self, variant):
+        return (variant or {}).get('relay', 'moqx') == 'moqx'
 
     def receiver_procs(self, ctx, url, env):
         rx = sub_media_ts(self.sub_cmd(url, ctx), ctx.variant.get('repair'), ctx.variant.get('sdl'))
@@ -511,6 +537,9 @@ class AiomoqtDual(AiomoqtMsfts):
 
     def relay_impl(self, ctx):
         return 'aiomoqt'
+
+    def on_moqx(self, variant):
+        return False
 
     def relay_ns(self, ctx):
         return 'dst'
