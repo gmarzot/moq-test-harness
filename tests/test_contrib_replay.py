@@ -325,6 +325,7 @@ class Anchor(unittest.TestCase):
     def test_anchor_and_first_datagram(self):
         with tempfile.TemporaryDirectory() as d:
             c = self.cell(d)
+            self.assertNotIn('--notify', c.helpers()[0].cmd)
             self.assertEqual((c.seconds, c.length), (10.0, None))
             a = c.anchor()
             self.assertEqual((a['mono'], a['real'], a['lead_s']), (100.0 + run.ANCHOR_LEAD_S, 1700000000.0 + run.ANCHOR_LEAD_S,
@@ -404,6 +405,8 @@ class Execute(unittest.TestCase):
             c = run.Cell(prov, suite().tests[0], scen, lanes.LANES['srt'], prof, dict(D=200), 0, 'r001-srt', d, source=clip)
             c.execute()
             meta = json.loads((c.out / 'meta.json').read_text())
+        tap = next(x for x in prov.started if x[0] == 'tap-in')
+        self.assertIn(' --notify in=10.79.1.1:5200 ', tap[1])
         src = next(x for x in prov.started if x[0] == 'source')
         self.assertEqual(src[1], sources.play_cmd('clip.ts', 500.0 + run.ANCHOR_LEAD_S, 8_000_000, 0.0))
         self.assertEqual(src[2], '/w/sources')
@@ -446,7 +449,13 @@ class Anchored(unittest.TestCase):
         rule = 'iifname @arm0 limit rate 1/day burst 1 packets counter name "drop0" drop comment "drop0"'
         self.assertIn(rule, script)
         self.assertLess(script.index('comment "outage"'), script.index(rule))
-        self.assertNotIn('arm0', emu.nft_script(topology.Paths('10.79.0.0/16')))
+        for cross in ('iifname "va0" oifname "vb0" meta l4proto { tcp, udp } th dport 5201-5208 accept',
+                      'iifname "vb0" oifname "va0" meta l4proto { tcp, udp } th sport 5201-5208 accept'):
+            self.assertLess(script.index('comment "outage"'), script.index(cross))
+            self.assertLess(script.index(cross), script.index(rule))
+        plain = emu.nft_script(topology.Paths('10.79.0.0/16'))
+        self.assertNotIn('arm0', plain)
+        self.assertNotIn(' accept\n', plain)
 
     def test_named_counters_are_read_and_rule_references_skipped(self):
         text = json.dumps({'nftables': [
@@ -462,7 +471,7 @@ class Anchored(unittest.TestCase):
         e = emu.Emulator(topology.Paths('10.79.0.0/16'), Wan(), 20e6)
         e.build(p)
         plan = e.plan(p.timeline(5), 1000.0)
-        self.assertEqual((plan['anchor'], plan['table']), (1000.0, 'mbc'))
+        self.assertEqual((plan['anchor'], plan['table'], plan['start_port'], plan['cross']), (1000.0, 'mbc', 5200, [5201, 5208]))
         acts = {a['action'] + str(a['t']): a for a in plan['actions']}
         self.assertEqual(acts['outage_on0.25']['set'], dict(op='add', name='blocked', devs=['va0']))
         self.assertEqual(acts['outage_off0.31']['set'], dict(op='delete', name='blocked', devs=['va0']))
@@ -495,6 +504,7 @@ NETNS_CHILD = r'''
 import json, subprocess, sys, time
 sys.path.insert(0, sys.argv[1])
 from contrib import emu, profiles, topology
+events, opt = json.loads(sys.argv[2]), json.loads(sys.argv[3])
 
 def sh(cmd):
     r = subprocess.run(['sh', '-c', cmd], capture_output=True, text=True)
@@ -510,8 +520,7 @@ rc, out = sh(setup)
 if rc:
     print(json.dumps(dict(skip=out[-300:])))
     sys.exit()
-points = [float(x) for x in sys.argv[2].split(',')]
-prof = profiles.parse(dict(id='t', rtt_ms=2, event=[dict(kind='drop', at_ms=points, direction='fwd')]), 't')
+prof = profiles.parse(dict(id='t', rtt_ms=2, event=events), 't')
 profiles.Side.build = lambda *a, **k: []
 e = emu.Emulator(topology.Paths('10.79.0.0/16'), sh, 20e6)
 e.build(prof)
@@ -528,22 +537,33 @@ print(' '.join(map(str, got)))"""], stdout=subprocess.PIPE, text=True)
 time.sleep(0.3)
 anchor = time.monotonic() + 0.5
 e.start_anchored(prof.timeline(10), anchor)
-pps, span = 2000, points[-1] / 1000 + 0.3
-tx = subprocess.run(['ip', 'netns', 'exec', 'src', sys.executable, '-c', f"""
-import json, socket, time
+# The stream starts opt['lag'] s after the anchor and reports its first datagram, as the source tap does. Per media
+# datagram it sends opt['cross'] smaller ones on a cross-traffic port; dst sends one every opt['rev'] s.
+pps, span, start = 2000, opt['span'], anchor + opt['lag']
+SEND = """
+import json, socket, sys, time
+dest, start, gap, span, cross, notify = sys.argv[1], *map(float, sys.argv[2:6]), int(sys.argv[6])
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 n, sent = 0, []
-while time.monotonic() < {anchor}:
-    pass
-while {anchor} + n / {pps} <= {anchor} + {span}:
-    while time.monotonic() < {anchor} + n / {pps}:
+while n * gap <= span:
+    while time.monotonic() < start + n * gap:
         pass
-    s.sendto(n.to_bytes(4, 'big') + bytes(1312), ('10.79.2.10', 7000))
-    sent.append(round(time.monotonic() - {anchor}, 6))
+    for _ in range(int(cross)):
+        s.sendto(bytes(1000), (dest, 5201))
+    s.sendto(n.to_bytes(4, 'big') + bytes(1312), (dest, 7000))
+    sent.append(time.monotonic())
+    if n == 0 and notify:
+        s.sendto(str(int(sent[0] * 1e9)).encode(), ('10.79.1.1', notify))
     n += 1
-print(json.dumps(sent))"""], capture_output=True, text=True)
+print(json.dumps([round(t - sent[0], 6) for t in sent]))"""
+back = subprocess.Popen(['ip', 'netns', 'exec', 'dst', sys.executable, '-c', SEND, '10.79.1.10', str(start), str(opt['rev']),
+                         str(span), '0', '0'], stdout=subprocess.DEVNULL) if opt['rev'] else None
+tx = subprocess.run(['ip', 'netns', 'exec', 'src', sys.executable, '-c', SEND, '10.79.2.10', str(start), str(1 / pps),
+                     str(span), str(opt['cross']), str(getattr(emu, 'START_PORT', 5200))], capture_output=True, text=True)
 recs = e.finish_anchored(wait_s=3)
 got = set(map(int, rx.communicate()[0].split()))
+if back:
+    back.wait()
 sent = json.loads(tx.stdout)
 print(json.dumps(dict(sent=sent, missing=sorted(set(range(len(sent))) - got), recs=recs)))
 '''
@@ -557,18 +577,25 @@ def netns_ok():
 
 @unittest.skipUnless(sys.platform == 'linux' and netns_ok(), 'needs unshare, ip and nft in a user namespace')
 class NetnsDrop(unittest.TestCase):
-    def test_exactly_one_datagram_per_point_with_traffic_flowing(self):
-        points = [300, 340, 400.5, 520, 700, 760]
-        r = subprocess.run(['unshare', '-rnm', sys.executable, '-c', NETNS_CHILD, str(ROOT / 'lib'),
-                            ','.join(map(str, points))], capture_output=True, text=True, timeout=60)
+    def play(self, *events, lag=0.0, rev=0.0, cross=0, span=1.0):
+        r = subprocess.run(['unshare', '-rnm', sys.executable, '-c', NETNS_CHILD, str(ROOT / 'lib'), json.dumps(events),
+                            json.dumps(dict(lag=lag, rev=rev, cross=cross, span=span))], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
         out = json.loads(r.stdout.strip().splitlines()[-1])
         if 'skip' in out:
             self.skipTest(out['skip'])
+        self.assertEqual(out['recs'][-1], dict(action='anchor_end', errors=[]))
+        return out
+
+    def test_exactly_one_datagram_per_point_timed_from_the_first_source_datagram(self):
+        points = [300, 340, 400.5, 520, 700, 760]
+        out = self.play(dict(kind='drop', at_ms=points, direction='fwd'), lag=0.06, span=1.06)
         drops = [x for x in out['recs'] if x['action'] == 'drop']
         self.assertEqual(len(out['missing']), len(points), out['missing'])
         self.assertEqual([d['dropped_packets'] for d in drops], [1] * len(points))
-        self.assertEqual(out['recs'][-1], dict(action='anchor_end', errors=[]))
+        start = next(x for x in out['recs'] if x['action'] == 'first_datagram')
+        self.assertTrue(start['seen'])
+        self.assertAlmostEqual(start['offset_ms'], 60, delta=20)
         sent = out['sent']
         for d, at, seq in zip(drops, points, out['missing']):
             self.assertEqual(d['via'], 'netlink')
@@ -576,9 +603,26 @@ class NetnsDrop(unittest.TestCase):
             self.assertGreaterEqual(d['t_s'], at / 1000)
             self.assertLess(d['t_s'] - at / 1000, 0.05)
             # the datagram taken is the first sent after the arm, and the one the collector names
+            self.assertGreaterEqual(sent[seq], at / 1000 - 0.001)
             self.assertLessEqual(sent[seq - 1], d['arm_s'][1] + 0.001)
             self.assertGreaterEqual(sent[seq], d['arm_s'][0] - 0.001)
             self.assertLess(abs(d['drop_s'] - sent[seq]), 0.005)
+
+    def test_a_drop_on_a_quiet_direction_never_delays_the_next_event(self):
+        out = self.play(dict(kind='drop', at_ms=[300, 320, 340, 360], direction='rev'),
+                        dict(kind='outage', at_s=0.6, for_ms=60, direction='both'),
+                        dict(kind='drop', at_ms=[650], direction='rev'), rev=0.2)
+        timed = [r for r in out['recs'] if 'at_s' in r]
+        self.assertEqual([round(r['at_s'], 6) for r in timed], [0.3, 0.32, 0.34, 0.36, 0.6, 0.65, 0.66])
+        self.assertLess(max(r['t_s'] - r['at_s'] for r in timed), 0.02)
+
+    def test_drops_never_take_cross_traffic(self):
+        points = [200, 300, 400, 500, 600, 700]
+        out = self.play(dict(kind='drop', at_ms=points, direction='fwd'), cross=3)
+        drops = [x for x in out['recs'] if x['action'] == 'drop']
+        self.assertEqual([(d['dropped_packets'], d['size']) for d in drops], [(1, 1344)] * len(points))
+        self.assertEqual(len(out['missing']), len(points))
+        self.assertTrue(all(d['drop_s'] is not None for d in drops))
 
 
 if __name__ == '__main__':

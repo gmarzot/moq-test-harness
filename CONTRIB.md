@@ -170,29 +170,33 @@ direction = "fwd"
 ```
 
 **Anchored events.** With a file source the run picks an anchor 3 s ahead on the src host's
-CLOCK_MONOTONIC. The source starts there (below) and every event is timed from it, `at_s` and `at_ms`
-being source-relative. On docker a waiter process in `wan`, started before the anchor, sleeps until
-each action's time on the same clock and issues it itself: outages and drop arms are nft set changes
-sent as one nfnetlink batch each (about 0.1 ms, acknowledged), step and rate changes run `tc` from
-there (a few ms). Cross traffic stays on the controller's timeline. On VMs every event runs from the
-controller, as for synthetic sources, and drop events are PENDING.
+CLOCK_MONOTONIC, and the source starts there (below). On docker a waiter process in `wan`, started
+before the anchor, runs the events: the source tap sends it the receive time of the first source
+datagram, and it sleeps until that time + `at_s` or `at_ms` on the same clock and issues each action
+itself. Outages and drop arms are nft set changes sent as one acknowledged nfnetlink batch each; step
+and rate changes run `tc` from there. If the tap reports nothing within 1 s of the anchor, events are
+timed from the anchor and `anchor_end` says so. Cross traffic stays on the controller's timeline, timed
+from the anchor. On VMs every event runs from the controller, as for synthetic sources, and drop events
+are PENDING.
 
 **Drop event.** Each point has its own rule after the outage rule:
 `iifname @armK limit rate 1/day burst 1 packets counter name "dropK" drop`. Its set `armK` is empty
 until the point, when the waiter adds the direction's ingress interfaces (both of them for `both`);
 the one-packet token bucket, which refills once a day, then passes exactly one packet to the drop:
-the first datagram at the wan ingress after the arm (after an outage ends, if one is on). The rule is
-never removed during the run; spent, it matches nothing more. A packet socket on the ingress
-interfaces records the first datagrams after each arm.
+the first datagram at the wan ingress after the arm (after an outage ends, if one is on), cross traffic
+apart. The rule is never removed during the run; spent, it matches nothing more. A packet socket on the
+ingress interfaces records the first datagrams after each arm, without holding up the next event. The
+point fixes the time of the drop, not the media in the datagram: that depends on the sender.
 
 **faults.jsonl** for an anchored run holds the waiter's records: `anchor_ready` (anchor on both clocks,
-lead, whether nfnetlink and the packet socket are available); one per action with `at_s` (planned,
-from the anchor), `t_s` (when it was issued, from the anchor), `arm_s` (the set change's start and
-acknowledgement, from the anchor), `t0`, `t1` (CLOCK_REALTIME) and `via` (`netlink`, or `nft` when
-falling back); for drops also `dropped_packets` and `size` (from the rule's counter: 1 and the IP
-length of the datagram taken), `seen` (the first datagrams after the arm: time from the anchor,
-interface, length) and `drop_s`, the first of them with the counted size; and `anchor_end` with any
-errors.
+lead, whether nfnetlink and the packet socket are available); `first_datagram` (`origin`, the time
+events count from, its `offset_ms` after the anchor, and `seen`, false when it is the anchor itself);
+one per action with `at_s` (planned), `t_s` (when it was issued), `arm_s` (the set change's start and
+acknowledgement), `t0`, `t1` (CLOCK_REALTIME) and `via` (`netlink`, or `nft` when falling back); for
+drops also `dropped_packets` and `size` (from the rule's counter: 1 and the IP length of the datagram
+taken), `seen` (the first datagrams after the arm: time, interface, length) and `drop_s`, the first of
+them with the counted size; and `anchor_end` with any errors. Times in seconds count from the first
+source datagram.
 
 ## Source
 
