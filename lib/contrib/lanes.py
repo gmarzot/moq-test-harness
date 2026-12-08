@@ -51,6 +51,8 @@ class Proc:
     settle_s: float = 0.0
     root: bool = False
     cpus_node: str = ''    # deployment node whose cpus the container gets in place of its namespace's
+    role: str = ''         # CPU role, when not the stage's
+    includes: str = ''     # a CPU role that runs inside this container too
 
 
 @dataclass
@@ -103,6 +105,12 @@ def again(cmd, name):
             f"echo \"[harness] {name} exited rc=$?; reconnecting\" >&2; sleep 1; done")
 
 
+def counted(cmd, name):
+    """A receiver loop whose output is only counted: its bytes land in <name>.bytes when it stops. The counter
+    ignores the stop signal, so it ends with the receiver."""
+    return f"{{ {cmd}; }} | ( trap '' TERM INT; exec wc -c >/out/{name}.bytes )"
+
+
 def playout_cmd(source, playout_ms):
     outs = outputs(playout_ms)
     args = ' '.join(f'--out {b}:{g}:{p}' for name, (g, p, b) in outs.items() if b is not None)
@@ -114,7 +122,7 @@ def moq2ts_receiver(ctx, url, namespace):
     rx = again(f'moq2ts-receiver --url {url} --namespace {namespace} --draft 18 --insecure --out - '
                '--stats-json /out/moq2ts-receiver.json', 'moq2ts-receiver')
     return Proc('moq2ts-rcv', 'dst', 'moq2ts', f'{{ {rx}; }} | {playout_cmd("--stdin", ctx.playout_ms)}',
-                'subscriber', settle_s=1)
+                'subscriber', settle_s=1, includes='playout')
 
 
 def sub_media_ts(sub, repair_ms=None, deadline_ms=None):
@@ -127,7 +135,8 @@ def sub_media_ts(sub, repair_ms=None, deadline_ms=None):
 
 def ts_playout(ctx):
     """The PCR-locked playout of what sub_media writes to the local playout port."""
-    return Proc('playout', 'dst', 'tools', playout_cmd(f'--udp 127.0.0.1:{LOCAL_TS}', ctx.playout_ms), 'receiver')
+    return Proc('playout', 'dst', 'tools', playout_cmd(f'--udp 127.0.0.1:{LOCAL_TS}', ctx.playout_ms), 'receiver',
+                role='playout')
 
 
 class Lane:
@@ -388,17 +397,17 @@ class Moqt(Lane):
         for i in range(2, v['n'] + 2):
             name = f'viewer{i}'
             if v['viewer'] == 'moq2ts':
-                cmd = (f'moq2ts-receiver --url {v["url"]} --namespace {self.namespace} --draft {draft} --insecure '
-                       f'--out - --stats-json /out/{name}.json >/dev/null')
+                cmd = counted(again(f'moq2ts-receiver --url {v["url"]} --namespace {self.namespace} --draft {draft} '
+                                    f'--insecure --out - --stats-json /out/{name}.json', name), name)
                 image, env = 'moq2ts', {}
             else:
                 sub = f'{SUB_MEDIA} {v["url"]} -k --draft {draft} -N {self.namespace} -t 0'
-                # A LOC track cannot go to --ts-out; --analyze is the one mode that writes no media.
-                cmd = (f'{sub} --ts-out /dev/null' if self.codec == 'ts'
-                       else f'{sub} --analyze -i 5 --report /out/{name}-analyze-{STAMP}.jsonl')
+                # A LOC track cannot go to --ts-out; --analyze counts its frames and writes no media.
+                cmd = (counted(again(f'{sub} --ts-out -', name), name) if self.codec == 'ts'
+                       else again(f'{sub} --analyze -i 5 --report /out/{name}-analyze-{STAMP}.csv', name))
                 image, env = 'aiomoqt', dict(AIOPQUIC_GSO='0')
-            out.append(Proc(name, v['ns'], image, again(cmd, name), 'subscriber', env=env,
-                            cpus_node=ctx.viewer_node))
+            out.append(Proc(name, v['ns'], image, cmd, 'subscriber', env=env, cpus_node=ctx.viewer_node,
+                            role='viewers'))
         return out
 
 

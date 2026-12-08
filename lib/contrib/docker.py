@@ -59,6 +59,14 @@ def run_argv(proc, image, name, label, network, run_dir, bin_dir, user, cpus=Non
     return base + [image] + (shlex.split(proc.cmd) if proc.cmd else [])
 
 
+PARALLEL_STARTS = 16
+
+
+def run_parallel(sh, cmds):
+    """Run shell commands PARALLEL_STARTS at a time from one shell on a host (sh: Host.sh); raises if one fails."""
+    sh(f'xargs -0 -P {PARALLEL_STARTS} -n 1 sh -c >/dev/null', timeout=900, input='\0'.join(cmds))
+
+
 class DockerContrib:
     kind = 'docker'
 
@@ -176,15 +184,27 @@ class DockerContrib:
         if r.returncode:
             raise FabricError(f'cannot write {name}: {r.stderr}')
 
-    def start(self, proc, run_dir, bin_dir, cell, sources_dir=None):
-        """Start one process in its namespace; returns the container name."""
-        name = f'{self.prefix}-{cell}'
+    def container(self, proc, cell):
+        return f'{self.prefix}-{cell}'
+
+    def run_cmd(self, proc, run_dir, bin_dir, cell, sources_dir=None):
+        """(container name, docker run command) of one process."""
+        name = self.container(proc, cell)
         args = run_argv(proc, self.image(proc.image), name, f'{LABEL}={self.dep.name}',
                         f'container:{self.holder(proc.ns)}', run_dir, bin_dir,
                         None if proc.image == 'moqx' or proc.root else self.user or self.ids(),
                         self.dep.cpus(proc.cpus_node or proc.ns), sources_dir)
-        self.sh(' '.join(shlex.quote(a) for a in args))
+        return name, ' '.join(shlex.quote(a) for a in args)
+
+    def start(self, proc, run_dir, bin_dir, cell, sources_dir=None):
+        """Start one process in its namespace; returns the container name."""
+        name, cmd = self.run_cmd(proc, run_dir, bin_dir, cell, sources_dir)
+        self.sh(cmd)
         return name
+
+    def start_many(self, procs, run_dir, bin_dir):
+        """Start (process, cell) pairs side by side; returns when every container runs."""
+        run_parallel(self.host.sh, [self.run_cmd(p, run_dir, bin_dir, cell)[1] for p, cell in procs])
 
     def stop(self, names, signal='TERM', grace_s=5):
         if not names:

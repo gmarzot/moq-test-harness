@@ -1,7 +1,8 @@
 """One contribution run (a cell): a lane and variant on a profile, from emulator build to collected files.
 
 Order: emulator tree and counters; taps, analyser and probes; the lane's relay, receivers and senders;
-the paced source; subscribers. The measurement window opens join_s after the first source datagram;
+the paced source; subscribers; extra viewers, side by side. The measurement window opens join_s after
+the first source datagram, or later, once every viewer is up;
 profile events are timed from it, cross-traffic flows included (iperf3 from src to a server in dst). At the end the source stops, the lane drains, everything stops, and
 logs, counters and the summary land in the run folder.
 
@@ -24,6 +25,7 @@ the file plus drain_s.
 import dataclasses
 import gzip
 import json
+import math
 from pathlib import Path
 import re
 import shlex
@@ -38,6 +40,8 @@ from contrib.lanes import Proc
 STAGES = ('relay', 'receiver', 'sender', 'source', 'subscriber')
 SNAPLEN = {'headers': 96, 'full': 0}
 ANCHOR_LEAD_S = 3.0
+VIEWER_SETTLE_S = 3      # from the last viewer's start to the window: its connection and subscription
+VIEWER_START_S = 60      # source kept back for viewers to start in
 CLOCK_CMD = "python3 -c 'import time; print(time.monotonic(), time.time())'"
 
 
@@ -153,9 +157,14 @@ class Cell:
                              slot_max_ms=slot[1] if slot else 0.0, ingest=test.ingest, features=features or {},
                              relay=test.relay, subscribers=test.subscribers, viewer=test.viewer,
                              viewer_node=viewer_node(prov))
+        self.viewers = lane.viewers(self.ctx)
+        if self.length and (self.viewers or {}).get('n'):
+            self.length += VIEWER_START_S
         self.wall = lane.wall_clock(self.ctx) or prov.paths.wall_clock
         self.names = []
         self.roles = {}
+        self.includes = {}
+        self.viewer_names = []
         self.samples = []
         self.cross = {}
 
@@ -203,6 +212,21 @@ class Cell:
                               f'{bin_}/sampler.py --url metrics=http://127.0.0.1:{lanes.ADMIN_PORT}/metrics '
                               f'--interval 1 --out /out/relay-admin.jsonl'))
         return procs
+
+    def start_viewers(self, viewer_procs, t_source, run_dir, bin_dir):
+        """Start the extra viewers together; returns the window's join_s, put off until they are up. A file source's
+        window cannot move: viewers later than join_s, or than the source allows, are marked late and fail the run."""
+        for p in viewer_procs:
+            n = self.prov.container(p, self.cid(p))
+            self.viewer_names.append(n)
+            self.names.append((n, p.name))
+            self.roles[n] = (p.name, cpu.role_of(p))
+        self.prov.start_many([(p, self.cid(p)) for p in viewer_procs], run_dir, bin_dir)
+        up = time.monotonic() - t_source
+        ready, join = math.ceil(up + VIEWER_SETTLE_S), self.scen['join_s']
+        latest = join if self.file_source else self.length - self.seconds - self.scen['drain_s']
+        self.viewers.update(up_s=round(up, 3), late=ready > latest)
+        return join if self.file_source else max(join, ready)
 
     def ts_captures(self):
         """Output taps whose TS bytes are kept: the lane's own output, not the playout buffers."""
@@ -340,10 +364,8 @@ class Cell:
             time.sleep(1.0)
             lane_procs = self.lane.procs(self.ctx)
             viewer_procs = self.lane.viewer_procs(self.ctx)
-            viewer_names = {p.name for p in viewer_procs}
-            viewers = self.lane.viewers(self.ctx)
-            if viewers is not None:
-                meta['viewers'] = viewers
+            if self.viewers is not None:
+                meta['viewers'] = self.viewers
             meta['capture'] = dict(mode=self.test.capture, qlog=self.capture_env(lane_procs, run_dir),
                                    ts=['in', *self.ts_captures()] if self.test.capture_ts else [])
             source = [Proc('source', 'src', 'tools',
@@ -351,9 +373,9 @@ class Cell:
             if live:
                 args = ' '.join(shlex.quote(a) for a in self.tier.ffmpeg_args(self.length))
                 source.insert(0, Proc('encoder', 'src', 'ffmpeg', f'ffmpeg {args} -y /out/source.fifo', 'source'))
-            ordered = sorted(lane_procs + source + viewer_procs, key=lambda p: STAGES.index(p.stage))
+            ordered = sorted(lane_procs + source, key=lambda p: STAGES.index(p.stage))
             meta['commands'] = {p.name: dict(ns=p.ns, image=prov.image(p.image), cmd=p.cmd, env=p.env)
-                                for p in helpers + ordered}
+                                for p in helpers + ordered + viewer_procs}
             t_source = None
             actions = local = None
             for p in ordered:
@@ -373,7 +395,9 @@ class Cell:
                 n = prov.start(p, run_dir, bin_dir, self.cid(p), sources_dir=folder)
                 procs.append((p, n))
                 self.names.append((n, p.name))
-                self.roles[n] = (p.name, 'viewers' if p.name in viewer_names else cpu.STAGE_ROLE[p.stage])
+                self.roles[n] = (p.name, cpu.role_of(p))
+                if p.includes:
+                    self.includes[p.name] = p.includes
                 if p.stage == 'source':
                     if self.file_source:
                         t_source = anchor['local']
@@ -382,15 +406,17 @@ class Cell:
                         t_source = time.monotonic()
                         meta['source_started'] = time.time()
                 time.sleep(p.settle_s)
+            if viewer_procs:
+                meta['join_s'] = self.start_viewers(viewer_procs, t_source, run_dir, bin_dir)
             if actions is None:
-                actions = local = self.profile.timeline(self.seconds, start_s=self.scen['join_s'])
+                actions = local = self.profile.timeline(self.seconds, start_s=meta['join_s'])
             meta['events_planned'] = [dict(t_s=t, action=a, **args) for t, a, args in actions]
             timeline = threading.Thread(target=emu.run_timeline,
                                         args=(local, t_source, str(self.out / 'faults.jsonl'), stop.is_set,
                                               self.cross_handlers(run_dir, bin_dir)),
                                         daemon=True)
             timeline.start()
-            w0 = t_source + self.scen['join_s']
+            w0 = t_source + meta['join_s']
             w1 = w0 + self.seconds
             src_name = dict((p.name, n) for p, n in procs)['source']
             while time.monotonic() < w1 + 2:
@@ -412,7 +438,8 @@ class Cell:
                 emu.finish_anchored(str(self.out / 'faults.jsonl'), wait_s=1.0)
             meta['ended'] = time.time()
             meta['cpu'] = self.cpu_record(*(cpu_samples + [None, None])[:2])
-            lane_names = [n for _, n in reversed(procs)]
+            # Viewers first: one that outlives the relay would count a restart.
+            lane_names = self.viewer_names + [n for _, n in reversed(procs)]
             prov.stop(lane_names)
             prov.stop([n for n, _ in self.names if n not in lane_names], signal='TERM')
             meta['emulator_final'] = dict(nft=emu.counters(), qdisc=emu.qdisc_stats())
@@ -462,7 +489,7 @@ class Cell:
                 return cpu.unavailable(s['error'])
             if s.get('t_ns') is None:
                 return cpu.unavailable('the host clock read failed')
-        return cpu.window(start, end, self.roles)
+        return cpu.window(start, end, self.roles, self.includes)
 
     def source_meta(self, name):
         t = self.tier

@@ -1,9 +1,12 @@
 """Contribution runs: per-container CPU over the measurement window, and extra viewers on relay lanes."""
 import json
+import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -12,6 +15,7 @@ sys.path.insert(0, str(ROOT / 'lib'))
 import config  # noqa: E402
 from contrib import cpu, lanes, profiles, report, run, sources, spec, topology  # noqa: E402
 from contrib import docker as contrib_docker  # noqa: E402
+from test_contrib_taps import write_run  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 
 SHA = 'ab' * 32
@@ -83,7 +87,7 @@ class Viewers(unittest.TestCase):
         self.assertEqual([(p.name, p.ns, p.image, p.stage, p.cpus_node) for p in procs],
                          [('viewer2', 'dst', 'moq2ts', 'subscriber', ''), ('viewer3', 'dst', 'moq2ts', 'subscriber', '')])
         self.assertIn('moq2ts-receiver --url moqt://127.0.0.1:4433/moq-relay --namespace test/msfts --draft 18 --insecure '
-                      '--out - --stats-json /out/viewer2.json >/dev/null', procs[0].cmd)
+                      '--out - --stats-json /out/viewer2.json &', procs[0].cmd)
         for p in procs:
             # Only the measured subscriber feeds the output groups and the playout.
             self.assertNotIn(lanes.OUT, p.cmd)
@@ -107,7 +111,7 @@ class Viewers(unittest.TestCase):
                                                                      viewer='sub_media'))
         self.assertEqual((procs[0].image, procs[0].env), ('aiomoqt', dict(AIOPQUIC_GSO='0')))
         self.assertIn('python -m aiomoqt.tools.sub_media moqt://127.0.0.1:4433/moq-relay -k --draft 16 -N test/msfts '
-                      '-t 0 --ts-out /dev/null &', procs[0].cmd)
+                      '-t 0 --ts-out - &', procs[0].cmd)
 
     def test_moq2ts_falls_back_to_sub_media(self):
         loc = lanes.LANES['moqt-aiomoqt-loc']
@@ -117,6 +121,20 @@ class Viewers(unittest.TestCase):
         self.assertIn('-N test/loc -t 0 --analyze -i 5 --report /out/viewer2-analyze-', p.cmd)
         v = lanes.LANES['moqt-aiomoqt-msfts'].viewers(ctx(variant=dict(MSFTS, draft=16), subscribers=2))
         self.assertEqual((v['viewer'], v['why']), ('sub_media', 'the moq2ts viewer runs draft 18'))
+
+    def test_a_viewers_bytes_are_counted_through_restarts_and_the_stop(self):
+        """The stop signal reaches every process of the container, the counter included."""
+        with tempfile.TemporaryDirectory() as d:
+            rx = "sh -c 'head -c 1000 /dev/zero; [ -e D/again ] && exec sleep 30; touch D/again; exit 1'".replace('D', d)
+            cmd = lanes.counted(lanes.again(rx, 'viewer2'), 'viewer2').replace('/out/', f'{d}/')
+            p = subprocess.Popen(['sh', '-c', f"{cmd} & trap '' TERM INT; wait"], start_new_session=True, stderr=subprocess.PIPE,
+                                 text=True)
+            time.sleep(2)
+            os.killpg(p.pid, signal.SIGTERM)
+            err = p.communicate(timeout=10)[1]
+            self.assertEqual(report.viewer_received(Path(d), 'viewer2'), 2000)
+            Path(d, 'viewer2.log').write_text(err)
+            self.assertEqual(report.restarts(Path(d, 'viewer2.log')), 1)
 
     def test_no_relay_no_viewers(self):
         c = ctx(placement='first-mile', relay='none', subscribers=3)
@@ -138,6 +156,84 @@ class Viewers(unittest.TestCase):
         self.assertIn('--cpuset-cpus 8-9', calls[1])
 
 
+    def test_viewers_start_side_by_side_and_a_failed_start_raises(self):
+        host = contrib_docker.Host('local')
+        with tempfile.TemporaryDirectory() as d:
+            t0 = time.monotonic()
+            contrib_docker.run_parallel(host.sh, [f"sleep 0.5; echo 'it''s {i}' > {d}/{i}" for i in range(16)])
+            self.assertLess(time.monotonic() - t0, 4)
+            self.assertEqual(len(list(Path(d).iterdir())), 16)
+        with self.assertRaises(contrib_docker.FabricError):
+            contrib_docker.run_parallel(host.sh, ['true', 'exit 3', 'true'])
+        dep = SimpleNamespace(host='local', subnet='10.79.0.0/16', name='dep', images=dict(spec.IMAGES), cpus=lambda ns: None)
+        prov = contrib_docker.DockerContrib(dep)
+        prov.user = '1000:1000'
+        calls = []
+        prov.host = SimpleNamespace(sh=lambda script, **kw: calls.append((script, kw['input'].split('\0'))))
+        viewers = lanes.LANES['moqt-aiomoqt-msfts'].viewer_procs(ctx(subscribers=200))
+        prov.start_many([(p, f'r1-{p.name}') for p in viewers], '/run', '/bin')
+        (script, cmds), = calls
+        self.assertEqual(len(cmds), 199)
+        self.assertEqual(cmds[0], prov.run_cmd(viewers[0], '/run', '/bin', 'r1-viewer2')[1])
+
+
+class Delivery(unittest.TestCase):
+    """Extra viewers against the stream of a run folder."""
+
+    def analyze(self, received, n=3, late=False, restarts=(), lost=(), drop_count=False):
+        with tempfile.TemporaryDirectory() as d:
+            folder = write_run(d, [100.0] * 200, lane='moqt-aiomoqt-msfts', taps=('raw', 'po300'), lost=lost)
+            meta = json.loads((folder / 'meta.json').read_text())
+            meta['viewers'] = dict(n=n, viewer='moq2ts', up_s=12.5, late=late)
+            (folder / 'meta.json').write_text(json.dumps(meta))
+            whole = (folder / 'in-summary.json').read_text()
+            total = json.loads(whole)['bytes']
+            for i, share in enumerate(received, 2):
+                if share is not None:
+                    (folder / f'viewer{i}.bytes').write_text(f'{int(share * total)}\n')
+            (folder / 'aiomoqt-sub.log').write_text('[harness] sub_media exited rc=1; reconnecting\n')
+            for i, k in enumerate(restarts, 2):
+                (folder / f'viewer{i}.log').write_text(f'[harness] viewer{i} exited rc=1; reconnecting\n' * k)
+            s = report.analyze(folder)
+            return s, report.line(s)
+
+    def test_every_viewer_must_receive_the_stream(self):
+        s, text = self.analyze([1, 1, 1], restarts=[0, 2, 1])
+        self.assertEqual((s['verdict'], s['viewers']['received'], s['viewers']['short']), ('OK', 3, []))
+        self.assertIn(', 3/3 viewers received the stream, 3 viewer restarts', text)
+        for received, short in (([1, 0, 1], ['viewer3']), ([1, 1, None], ['viewer4']), ([0.5, 1, 1], ['viewer2']),
+                                ([0, 0, 0], ['viewer2', 'viewer3', 'viewer4'])):
+            with self.subTest(received=received):
+                s, text = self.analyze(received)
+                self.assertEqual((s['verdict'], s['viewers']['short']), ('FAIL', short))
+                self.assertIn(f', {3 - len(short)}/3 viewers received the stream', text)
+
+    def test_viewer_restarts_are_not_the_measured_receivers(self):
+        s, _ = self.analyze([1, 1, 1], restarts=[4, 0, 5])
+        self.assertEqual((s['reconnections'], s['viewers']['restarts']), (1, 9))
+
+    def test_viewers_owe_no_more_than_the_relay_got(self):
+        s, _ = self.analyze([0.6, 0.6, 0.6], lost=set(range(50, 150)))
+        self.assertEqual((s['verdict'], s['viewers']['short']), ('OK', []))
+
+    def test_viewers_up_after_the_window_opened_fail_the_run(self):
+        s, text = self.analyze([1, 1, 1], late=True)
+        self.assertEqual(s['verdict'], 'FAIL')
+        self.assertIn('(viewers up only 12.5 s after the source)', text)
+
+    def test_loc_viewers_count_video_objects(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            (folder / 'viewer2-analyze-1.csv').write_text('kind,t0_s,t1_s,track,objects\ninterval,0,5,video,100\n'
+                                                          'interval,0,5,audio,900\ninterval,5,10,video,125\n')
+            (folder / 'viewer2-analyze-2.csv').write_text('kind,t0_s,t1_s,track,objects\ninterval,0,5,video,10\n'
+                                                          'summary,0,6,video,30\nsummary,0,6,audio,70\n')
+            meta = dict(viewers=dict(n=2))
+            self.assertEqual(report.viewer_received(folder, 'viewer2'), 255)
+            v = report.viewer_stats(folder, meta, 0, 1, dict(frames=300, missing=20))
+            self.assertEqual((v['floor'], v['short'], v['least'], v['unit']), (252, ['viewer3'], 0, 'video frames'))
+
+
 class CpuStat(unittest.TestCase):
     def test_sample_script_reads_cgroup_files_and_skips_unreadable(self):
         with tempfile.TemporaryDirectory() as d:
@@ -148,6 +244,8 @@ class CpuStat(unittest.TestCase):
             out = subprocess.run(['sh', '-c', script], capture_output=True, text=True, env={'PATH': '/usr/bin:/bin'}).stdout
         s = cpu.parse_sample(out)
         self.assertIsInstance(s['t_ns'], int)
+        # the host's uptime, not its wall clock
+        self.assertAlmostEqual(s['t_ns'] / 1e9, time.clock_gettime(time.CLOCK_BOOTTIME), delta=5)
         self.assertEqual(s['procs'], {'mbc-r1-relay': dict(usage_usec=1500000, user_usec=1000000, system_usec=500000,
                                                            method='host')})
 
@@ -179,6 +277,21 @@ class CpuStat(unittest.TestCase):
         c = cpu.compact(rec)
         self.assertEqual(c, dict(window_s=20.0, cores=dict(publisher=0.4, relay=0.2, viewers=0.4), viewers=dict(n=2, max=0.3)))
         self.assertEqual(cpu.text(c), ', cpu pub/relay/sub 0.4/0.2/-, 2 viewers 0.4 (max 0.3) cores')
+
+    def test_a_container_that_also_runs_the_playout_says_so(self):
+        start = dict(t_ns=0, procs={})
+        end = dict(t_ns=10 ** 10, procs={'c-rcv': dict(usage_usec=9_000_000, method='host')})
+        rec = cpu.window(start, end, {'c-rcv': ('moq2ts-rcv', 'subscriber')}, {'moq2ts-rcv': 'playout'})
+        self.assertEqual(rec['procs']['moq2ts-rcv']['includes'], 'playout')
+        self.assertEqual(rec['roles']['subscriber'], dict(usage_s=9.0, cores=0.9, n=1, includes='playout'))
+        c = cpu.compact(rec)
+        self.assertEqual(c['includes'], dict(subscriber='playout'))
+        self.assertEqual(cpu.text(c), ", cpu pub/relay/sub -/-/0.9 (sub includes the harness's playout) cores")
+        c = dict(cores=dict(publisher=0.4, relay=0.2, subscriber=0.3, playout=0.6))
+        self.assertEqual(cpu.text(c), ', cpu pub/relay/sub 0.4/0.2/0.3, playout 0.6 cores')
+        shared = {name: [(p.name, p.includes) for p in lane.procs(ctx(variant=dict(MSFTS))) if p.includes]
+                  for name, lane in lanes.LANES.items() if lane.relay}
+        self.assertEqual({k for k, v in shared.items() if v}, {'moqt-moq2ts', 'moqt-aiomoqt-moq2ts'})
 
     def test_unavailable(self):
         self.assertFalse(cpu.window(dict(t_ns=1, procs={}), dict(t_ns=1, procs={}), {})['available'])
@@ -243,8 +356,9 @@ class FakeProv:
     """Every container uses half a core from the moment it starts."""
     kind = 'docker'
 
-    def __init__(self, clock, cpu=True):
+    def __init__(self, clock, cpu=True, viewers_s=0.0):
         self.paths, self.clock, self.started, self.work = topology.Paths('10.79.0.0/16'), clock, {}, '/w'
+        self.viewers_s = viewers_s
         self.samples, self.polls = [], 0
         if cpu:
             self.cpu_stat = self.read_cpu
@@ -268,9 +382,17 @@ class FakeProv:
         self.started[cell] = (proc, self.clock.t)
         return cell
 
+    def container(self, proc, cell):
+        return cell
+
+    def start_many(self, procs, run_dir, bin_dir):
+        self.clock.t += self.viewers_s
+        for p, cell in procs:
+            self.started[cell] = (p, self.clock.t)
+
     def read_cpu(self, names):
         self.samples.append(self.clock.t)
-        lines = [f'T {int(self.clock.t * 1e9)}']
+        lines = [f'T {self.clock.t:.2f}']
         for n in names:
             u = int((self.clock.t - self.started[n][1]) * 0.5e6)
             lines += [f'C {n}', stat(u, u, 0), 'M host']
@@ -283,19 +405,22 @@ class FakeProv:
     def logs(self, name):
         return ''
 
-    def stop(self, *a, **k):
+    def stop(self, names, **k):
+        self.stopped = getattr(self, 'stopped', []) + [names]
+
+    def collect(self, *a):
         pass
 
-    remove = collect = stop
+    remove = collect
 
 
 class Execute(unittest.TestCase):
-    def run_cell(self, subscribers, cpu=True):
+    def run_cell(self, subscribers, cpu=True, viewers_s=0.0):
         clip = sources.FileSource('clip', 'clip.ts', SHA, mux_bps=8_000_000, duration_s=30.0, size=30_000_000)
         test = make_test(subscribers=subscribers)
         scen = dict(spec.SCENARIO_DEFAULTS, join_s=10, drain_s=0, name='t')
         clock = Clock()
-        prov = FakeProv(clock, cpu)
+        prov = FakeProv(clock, cpu, viewers_s)
         with tempfile.TemporaryDirectory() as d, mock.patch.object(run, 'time', clock), \
                 mock.patch.object(run.report, 'analyze', return_value={}):
             c = run.Cell(prov, test, scen, lanes.LANES['moqt-aiomoqt-msfts'], profiles.load('transcontinental'),
@@ -314,8 +439,9 @@ class Execute(unittest.TestCase):
             self.assertAlmostEqual(rec['procs'][short]['cores'], 0.5, delta=0.01, msg=short)
         self.assertEqual({k: rec['procs'][k]['role'] for k in ('aiomoqt-pub', 'relay', 'aiomoqt-sub', 'playout', 'source', 'tap-in')},
                          {'aiomoqt-pub': 'publisher', 'relay': 'relay', 'aiomoqt-sub': 'subscriber',
-                          'playout': 'subscriber', 'source': 'source', 'tap-in': 'probes'})
-        self.assertAlmostEqual(rec['roles']['subscriber']['cores'], 1.0, delta=0.02)
+                          'playout': 'playout', 'source': 'source', 'tap-in': 'probes'})
+        self.assertAlmostEqual(rec['roles']['subscriber']['cores'], 0.5, delta=0.02)
+        self.assertAlmostEqual(rec['roles']['playout']['cores'], 0.5, delta=0.02)
         self.assertNotIn('viewers', meta)
 
     def test_extra_viewers_start_after_the_subscriber_and_count_apart(self):
@@ -323,10 +449,56 @@ class Execute(unittest.TestCase):
         prov, meta = self.run_cell(4)
         names = [p.name for p, _ in prov.started.values()]
         self.assertEqual(names, [p.name for p, _ in one.started.values()] + ['viewer2', 'viewer3', 'viewer4'])
+        self.assertEqual([n.split('-', 1)[1] for n in prov.stopped[0]][:3], ['viewer2', 'viewer3', 'viewer4'])
+        self.assertEqual(prov.stopped[0][-1].split('-', 1)[1], 'relay')
         self.assertEqual(meta['viewers']['n'], 3)
         self.assertEqual(meta['cpu']['roles']['viewers']['n'], 3)
         self.assertAlmostEqual(meta['cpu']['roles']['viewers']['cores'], 1.5, delta=0.03)
         self.assertIn('viewer4', meta['commands'])
+
+    def synthetic(self, subscribers, viewers_s=0.0):
+        """(meta, the timeline's actions, when it started, the source's start) on a fixture, 60 s from join_s = 10."""
+        clock = Clock()
+        prov = FakeProv(clock, viewers_s=viewers_s)
+        seen = {}
+
+        class Emu(FakeEmu):
+            def run_timeline(self, actions, start, *_):
+                seen.update(actions=actions, now=clock.t, start=start)
+        prov.emulator = lambda mux: Emu()
+        scen = dict(spec.SCENARIO_DEFAULTS, join_s=10, seconds=60, drain_s=0, name='t')
+        lengths = []
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(run, 'time', clock), \
+                mock.patch.object(run, 'ensure_source', lambda p, tier, length: lengths.append(length) or ('/w', 'x.ts')), \
+                mock.patch.object(run.report, 'analyze', return_value={}):
+            c = run.Cell(prov, make_test(subscribers=subscribers), scen, lanes.LANES['moqt-aiomoqt-msfts'],
+                         profiles.load('leo-satellite'), dict(MSFTS), 0, 'r001-x', d)
+            c.execute()
+            meta = json.loads((c.out / 'meta.json').read_text())
+        return meta, seen, lengths[0]
+
+    def test_the_window_and_the_faults_wait_for_the_viewers(self):
+        one, plain, length = self.synthetic(1)
+        self.assertEqual((one['join_s'], length), (10, 80))
+        for viewers_s, join in ((0.0, 10), (30.0, 38)):
+            with self.subTest(viewers_s=viewers_s):
+                meta, seen, length = self.synthetic(50, viewers_s)
+                self.assertEqual(meta['join_s'], join)
+                self.assertEqual([(a[0] - join, *a[1:]) for a in seen['actions']], [(a[0] - 10, *a[1:]) for a in plain['actions']])
+                self.assertLess(seen['now'], seen['start'] + seen['actions'][0][0])
+                self.assertGreaterEqual(join - meta['viewers']['up_s'], run.VIEWER_SETTLE_S)
+                self.assertFalse(meta['viewers']['late'])
+                self.assertEqual(length, 80 + run.VIEWER_START_S)
+                self.assertAlmostEqual(meta['cpu']['window_s'], 60, delta=0.1)
+                self.assertFalse(any(p.get('late') for p in meta['cpu']['procs'].values()))
+        meta, _, _ = self.synthetic(50, 90.0)
+        self.assertTrue(meta['viewers']['late'])
+
+    def test_a_file_sources_window_cannot_wait(self):
+        _, meta = self.run_cell(4)
+        self.assertEqual((meta['join_s'], meta['viewers']['late']), (10, False))
+        _, meta = self.run_cell(4, viewers_s=8.0)
+        self.assertEqual((meta['join_s'], meta['viewers']['late']), (10, True))
 
     def test_no_cpu_reader_keeps_the_once_a_second_poll(self):
         prov, meta = self.run_cell(1, cpu=False)
