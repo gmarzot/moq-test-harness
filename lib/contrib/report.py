@@ -239,6 +239,8 @@ def output_metrics(run, meta, name, ins, in_counts, in_frames, w0, w1, budgets):
     if in_frames:
         out_frames = frames(run, name, 'pts')
         res['frames'] = frame_metrics(in_frames, out_frames, w0, w1)
+        if ready_at_start(meta):
+            res['start'] = dict(output='arrival' if arrival else 'held', **start_times(in_frames, out_frames))
         if arrival:
             res['pictures'] = pictures(in_frames, out_frames, w0, w1, owd, budgets)
         else:
@@ -283,6 +285,30 @@ def frame_metrics(in_frames, out_frames, w0, w1):
                 key_delay_ms=stats(key), other_delay_ms=stats(other), complete_delay_ms=stats(whole))
 
 
+def is_whole(f, o):
+    """The output has the source's picture with the same size (and hash, when both taps hash), unbroken."""
+    return (o is not None and o['size'] == f['size'] and not o['broken']
+            and (not f['hash'] or not o['hash'] or f['hash'] == o['hash']))
+
+
+def ready_at_start(meta):
+    """The receiver was up before the source started: every lane but MoQT through a relay, which joins later.
+    A MoQT publisher may still connect and announce its track after the source starts."""
+    return not meta['lane'].startswith('moqt') or (meta.get('variant') or {}).get('relay') == 'none'
+
+
+def start_times(in_frames, out_frames):
+    """Time to the output's first video byte and to the end of its first whole keyframe, from the source's
+    first video byte; and how many source pictures came before that keyframe."""
+    order = sorted(in_frames.items(), key=lambda kv: kv[1]['t_first'])
+    t0 = order[0][1]['t_first']
+    got = [out_frames[k]['t_first'] for k, _ in order if k in out_frames]
+    keys = [(out_frames[k]['t_last'], i) for i, (k, f) in enumerate(order) if f['key'] and is_whole(f, out_frames.get(k))]
+    first, skipped = min(keys) if keys else (None, None)
+    return dict(ttfb_ms=r3((min(got) - t0) / 1e6) if got else None,
+                ttff_ms=r3((first - t0) / 1e6) if keys else None, skipped_pictures=skipped)
+
+
 def pictures(in_frames, out_frames, w0, w1, owd, budgets, playout_limit=None):
     """Lossless picture delivery. A picture is whole when the output has it with the source's size (and hash,
     when both taps hash), unbroken; at D it must also end within owd + D of the source's last byte. With
@@ -310,9 +336,7 @@ def pictures(in_frames, out_frames, w0, w1, owd, budgets, playout_limit=None):
         damaged, gop_len, run, longest = set(), {}, 0, 0
         for k, f in order:
             o = out_frames.get(k)
-            whole = (o is not None and o['size'] == f['size'] and not o['broken']
-                     and (not f['hash'] or not o['hash'] or f['hash'] == o['hash'])
-                     and (limit is None or o['t_last'] - f['t_last'] <= limit))
+            whole = is_whole(f, o) and (limit is None or o['t_last'] - f['t_last'] <= limit)
             if f['key']:
                 gop += 1
             chain = whole and (bool(f['key']) or chain)
@@ -798,6 +822,18 @@ def lossless(p):
                                    f"{p[k]['longest_damaged_s']} s)" for k in keys)
 
 
+def started(outputs):
+    """Every output's first byte and picture, marked as taken on arrival or after the receive buffer."""
+    parts = []
+    for name, o in outputs.items():
+        st = o.get('start')
+        if st:
+            where = 'on arrival' if name in ARRIVAL_TAPS else 'after the receive buffer'
+            skipped = f" after {st['skipped_pictures']} skipped" if st['skipped_pictures'] else ''
+            parts.append(f"{name} ({where}) {st['ttfb_ms']}/{st['ttff_ms']} ms{skipped}")
+    return ', first byte/picture ' + ', '.join(parts) if parts else ''
+
+
 def line(s):
     """One text line per run."""
     v = s.get('variant') or {}
@@ -829,6 +865,7 @@ def line(s):
         if sp.get('pcr_units'):
             text += f", pcap owd+D {scored(sp['pcr_units'])}"
         text += lossless(sc.get('pictures') or main.get('pictures'))
+        text += started(s['outputs'])
         return f'{text}{wire_txt}  {s["verdict"]}{flags}'
     f = s.get('frames') or {}
     missing_n = f" ({f.get('missing', 0) + f.get('broken', 0)}/{f.get('frames')})" if f.get('frames') else ''
