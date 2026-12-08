@@ -304,8 +304,8 @@ class Page(unittest.TestCase):
             out = subprocess.run(['node', str(ROOT / 'tests/fabric_view_page.cjs'), str(ROOT / 'lib/fabric-view.html'), *args],
                                  capture_output=True, text=True, check=True)
             return json.loads(out.stdout)
-        self.assertEqual(shown('1', ''), ['LIVE', 'Receiving'])
-        self.assertEqual(shown('600', ''), ['NO DATA FOR 600 S', 'No data'])
+        self.assertEqual(shown('1', ''), ['LIVE', 'Receiving', 'Receiving'])
+        self.assertEqual(shown('600', ''), ['NO DATA FOR 600 S', 'No data', 'No data'])
         self.assertEqual(shown('600', 'ended')[0], 'ENDED')
 
 

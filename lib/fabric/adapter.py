@@ -97,7 +97,7 @@ class Adapter:
         return {}
 
     def poll_urls(self, node, fab=None):
-        """{name: url} a poller beside the relay may fetch: name is peering or state."""
+        """{name: url} a poller beside the relay may fetch: name is peering, state or events (an event log)."""
         return {}
 
     def sample(self, doc, namespace, track):
