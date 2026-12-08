@@ -33,6 +33,14 @@ class Container(unittest.TestCase):
         self.assertNotIn('--name', out)
         self.assertTrue(out.endswith(' reg/aiomoqt:1'))
 
+    def test_limits_are_passed_only_when_set(self):
+        for kind in ('relay', 'tool'):
+            out = sh(f'container_run {kind} reg/x:1')[1]
+            self.assertNotIn('--pids-limit', out)
+            self.assertNotIn('--shm-size', out)
+            out = sh(f'container_run {kind} reg/x:1', CONTAINER_PIDS_LIMIT='16384', CONTAINER_SHM_SIZE='512m')[1]
+            self.assertIn('--pids-limit 16384 --shm-size 512m', out)
+
     def test_unknown_kind_fails(self):
         self.assertEqual(sh('container_run other reg/x:1')[0], 2)
 

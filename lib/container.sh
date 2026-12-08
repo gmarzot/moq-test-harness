@@ -10,11 +10,14 @@ LOADGEN_LABEL=moqbench=loadgen
 # follows it. --init: signals reach the command, which a container's PID 1 would ignore.
 # relay: named, so stop_all can remove it, and pinned to RELAY_CPUS. tool: runs as the
 # login user and labelled, so the harness kills and owns its output as for a host install.
+# CONTAINER_PIDS_LIMIT and CONTAINER_SHM_SIZE, when set, replace the runtime's defaults.
 container_run() {
   local kind=$1 image=$2 v
   shift 2
   local args=(sudo docker run --rm --init --network host --security-opt label=disable
               --ulimit nofile=1048576:1048576 -v "$RROOT:$RROOT" -v /tmp:/tmp -w "$RROOT")
+  [[ -z ${CONTAINER_PIDS_LIMIT:-} ]] || args+=(--pids-limit "$CONTAINER_PIDS_LIMIT")
+  [[ -z ${CONTAINER_SHM_SIZE:-} ]] || args+=(--shm-size "$CONTAINER_SHM_SIZE")
   for v in "$@"; do args+=(-e "$v"); done
   case $kind in
     relay) args+=(--name "$RELAY_CONTAINER"); [[ -z ${RELAY_CPUS:-} ]] || args+=(--cpuset-cpus "$RELAY_CPUS") ;;
