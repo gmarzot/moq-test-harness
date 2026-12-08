@@ -356,7 +356,8 @@ def between(prev, cur, group_size):
 class Arrivals:
     """Objects a client's log shows sent (pub) or received (sub), per second: how many, the longest wait for
     one, how many are missing, and the latest group and object. A skipped object counts as lost once it is
-    HOLD_S late, and no longer if it still arrives, so a test's total is the report's."""
+    HOLD_S late, and no longer if it still arrives, so a test's total is the report's. A subscriber's delay has
+    rows of its own."""
 
     def __init__(self, kind, name, node, group_size):
         self.kind, self.name, self.node, self.group_size = kind, name, node, group_size
@@ -406,6 +407,9 @@ class Arrivals:
         if self.kind == 'sub' and SUMMARY['objects'].search(text):
             # sub_bench prints its summary as it exits.
             return self.finish() + [dict(k='done', name=self.name, node=self.node, t=t)]
+        m = INTERVAL.search(text) if self.kind == 'sub' else None
+        if m:
+            return [dict(k='delay', name=self.name, node=self.node, t=t, ms=round(float(m[1]) * IN_MS[m[2]], 3))]
         m = self.match(text)
         if not m:
             return []
@@ -438,6 +442,9 @@ class Arrivals:
         return [row]
 
 
+# sub_bench's line per interval: the mean delay of the objects in it.
+INTERVAL = re.compile(r'^\s*\d+-\d+s\s.*?\s(-?[\d.]+)(us|ms|s) p99:')
+IN_MS = {'us': 0.001, 'ms': 1, 's': 1000}
 SUB_LOG = re.compile(r'(sub|back|cold|warm)-(.+)\.log$')
 FILES = (
     (re.compile(r'poll-net-(.+)\.jsonl$'), lambda m, ctx: Netdev(m[1], ctx)),

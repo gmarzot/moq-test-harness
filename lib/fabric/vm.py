@@ -21,12 +21,13 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import time
 
 from fabric import adapter as adapters
 from fabric import certs, faults, topology
-from fabric.docker import (ROOT, REMOTE_BIN, FabricError, Host, apply_link_delays, link_delays, parse_timed,
+from fabric.docker import (CLIP, ROOT, REMOTE_BIN, FabricError, Host, apply_link_delays, link_delays, parse_timed,
                            runtime_metrics, timed_out)
 
 NFT_TABLE = 'moqbench_fabric'
@@ -105,6 +106,10 @@ class VMFabric:
             self.loads.append(f'load-{i}')
         self.clients = ['ref']
         self.nodes = {n['name']: n for n in deployment.nodes}
+        for n in self.order:
+            port = self.adapter_for(n).client_port
+            if self.nodes[n].get('viewer_port', port) != port:
+                raise FabricError(f'{deployment.name}: node {n}: on a VM, viewer_port is the relay\'s own client port, {port}')
         self.user_name = inv.get('user') or 'ubuntu'
         self.key = inv.get('ssh_key_file')
         self.project = f'mb-{deployment.name}'.lower()
@@ -164,6 +169,15 @@ class VMFabric:
     def sub_target(self, node):
         """Where node's reference subscriber runs: on the relay's own host if it has the subscriber role."""
         return node if 'subscriber' in self.nodes[node]['roles'] else self.client()
+
+    def viewers(self):
+        """{relay: its WebTransport URL at its public address} for the relays with a viewer_port."""
+        return {n: f'https://{self.hosts[n]["public"]}:{self.nodes[n]["viewer_port"]}'
+                   f'{self.adapter_for(n).client_path or "/"}'
+                for n in self.order if 'viewer_port' in self.nodes[n]}
+
+    def certificate(self, node):
+        return self.local_dir / 'certs' / f'{node}.pem'
 
     def ctx(self):
         roles = {n: self.nodes[n].get('fabric_role', 'edge') for n in self.order}
@@ -271,6 +285,8 @@ class VMFabric:
             subprocess.run(['rm', '-rf', str(tmp)], check=True)
             tmp.mkdir(parents=True)
             subprocess.run(['cp', '-a', str(stack / 'bin'), str(tmp / 'bin')], check=True)
+            if t == self.client() and self.spec.clip and self.spec.clip.is_file():
+                shutil.copyfile(self.spec.clip, tmp / 'bin' / CLIP)
             host.push(tmp, self.root)
 
         self.each(self.order, relay_up)

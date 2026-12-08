@@ -13,12 +13,15 @@ import tempfile
 import tomllib
 import unittest
 from unittest import mock
+import urllib.parse
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'lib'))
 import config  # noqa: E402
 import inventory  # noqa: E402
-from fabric.run import Run  # noqa: E402
+from fabric import certs  # noqa: E402
+from fabric.docker import FabricError  # noqa: E402
+from fabric.run import Run, load_scenario  # noqa: E402
 from fabric.vm import VMFabric  # noqa: E402
 
 loader = importlib.machinery.SourceFileLoader('moqbench_regions', str(ROOT / 'bin/moqbench'))
@@ -421,6 +424,64 @@ class Addresses(unittest.TestCase):
         self.assertEqual({n: w for n, (w, _) in launched.items()},
                          {'pub': None, 'sub-ashburn': 'ashburn', 'sub-chicago': 'chicago', 'sub-phoenix': 'phoenix'})
         self.assertIn('moqt://10.42.1.1:4433', launched['sub-phoenix'][1])
+
+
+class Video(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.clip = Path(self.tmp.name) / 'c.mp4'
+        self.clip.write_bytes(b'mp4')
+
+    def run_for(self, edit=None):
+        def apply(d):
+            d['fabric']['clip'] = str(self.clip)
+            if edit:
+                edit(d)
+        test = config.load_suite('example-regions-video').fabric_tests[0]
+        with mock.patch('fabric.vm.load_inventory', lambda dep: merged(dep)):
+            run = Run(deployment(apply), test, 't', self.tmp.name)
+        run.fab.local_dir = Path(self.tmp.name) / 'fabric'
+        return run
+
+    def test_links_open_the_public_addresses(self):
+        run = self.run_for()
+        run.fab.render()
+        links = run.watch_links()
+        self.assertEqual(list(links), ['ashburn', 'phoenix'])
+        q = {k: v[0] for k, v in urllib.parse.parse_qs(links['phoenix'].partition('&')[2]).items()}
+        self.assertEqual((q['url'], q['ns']), ('https://203.0.113.31:4433/', run.video_ns))
+        self.assertEqual(q['hash'], certs.fingerprint(run.fab.certificate('phoenix')))
+        argv = {n: run.fab.adapter_for(n).command(n, run.fab.ctx()) for n in run.fab.order}
+        self.assertEqual([n for n, a in argv.items() if '--dual' in a], ['ashburn', 'phoenix'])
+
+    def test_only_the_publisher_gets_the_clip(self):
+        fab = self.run_for().fab
+        got = {}
+
+        class Host:
+            def __init__(self, token):
+                self.token = token
+
+            def sh(self, *args, **kw):
+                return mock.Mock(returncode=0, stdout='1000\n1000\n')
+
+            def push(self, folder, remote):
+                got[self.token] = (Path(folder) / 'bin/clip.mp4').is_file()
+        fab.hostfor = Host
+        fab.wait_ready = fab.wait_links = lambda *a: 1.0
+        with mock.patch('fabric.vm.runtime_metrics'), mock.patch('fabric.vm.apply_link_delays'):
+            fab.up()
+        self.assertEqual(got, dict(ashburn=False, chicago=False, phoenix=False, ref=True))
+
+    def test_viewer_port_is_the_relays_own(self):
+        with self.assertRaisesRegex(FabricError, "own client port, 4433"):
+            self.run_for(lambda d: d['nodes'][2].update(viewer_port=4443))
+
+    def test_ten_minutes_of_path_changes(self):
+        events = load_scenario('video-demo')['event']
+        self.assertEqual([e['at_s'] for e in events], list(range(60, 600, 60)))
+        self.assertEqual([e['metric'] for e in events], [100, 300] * 4 + [100])
 
 
 if __name__ == '__main__':
