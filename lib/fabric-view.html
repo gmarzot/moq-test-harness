@@ -34,6 +34,7 @@ button[aria-pressed="true"] { background: var(--ink); color: var(--surface); }
 #mode.live::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: #fff; animation: pulse 1.6s infinite; }
 #mode.replay { background: var(--ink); color: var(--surface); }
 #mode.idle { background: var(--axis); color: var(--ink); }
+#mode.stale { background: var(--warn); color: #0b0b0b; }
 @keyframes pulse { 50% { opacity: .25; } }
 main { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(440px, 1fr); grid-template-rows: minmax(0, 1fr) 236px;
   gap: 14px; padding: 8px 20px 12px; min-height: 0; }
@@ -143,6 +144,7 @@ const IMPL = {
 };
 const LINK_WINDOW_S = 2.5;   // a link rate older than this no longer counts
 const STALL_S = 1.5;         // a viewer with no objects for this long is stalled
+const NO_DATA_S = 5;         // live data older than this says nothing about now
 const SPARK_S = 120;
 const $ = id => document.getElementById(id);
 const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -155,6 +157,15 @@ function fresh(h) {
     subs: new Map(), done: new Map(), pub: [], events: [], derived: [], sessionState: new Map(), tmin: null, tmax: null, T: null,
     playing: true, speed: 1, last: performance.now(), derivedTo: null, prevPaths: new Map(), stalled: new Set(),
     maxRate: 0, layout: null };
+}
+
+// Seconds since live data last came, once that is too long; 0 while it flows. Timed here, so it grows even when the
+// server is gone.
+function heard(idle_s) { S.heardAt = performance.now() - idle_s * 1000; }
+function noData() {
+  if (S.mode !== 'live' || !S.view.order || S.view.ended) return 0;
+  const idle = (performance.now() - S.heardAt) / 1000;
+  return idle > NO_DATA_S ? idle : 0;
 }
 
 function put(arr, row) {
@@ -380,6 +391,7 @@ function nodeDown(node, T) {
 function viewerState(name, T) {
   const arr = S.subs.get(name), r = at(arr, T);
   if (!r) return { cls: 'wait', icon: '○', word: 'Waiting', rate: null, row: null };
+  if (noData()) return { cls: 'wait', icon: '○', word: 'No data', rate: null, row: r };
   const quiet = T - (r.last_t || r.t);
   if (quiet <= STALL_S) return { cls: 'good', icon: '●', word: 'Receiving', rate: r.n, row: r };
   const done = S.done.get(name), who = name.slice(name.indexOf('-') + 1);
@@ -657,6 +669,7 @@ function drawHeader(T) {
   if (S.mode === 'replay') { mode.className = 'pill replay'; mode.textContent = 'REPLAY'; }
   else if (!v.order) { mode.className = 'pill idle'; mode.textContent = 'WAITING FOR A TEST'; }
   else if (v.ended) { mode.className = 'pill idle'; mode.textContent = 'ENDED'; }
+  else if (noData()) { mode.className = 'pill stale'; mode.textContent = `NO DATA FOR ${Math.floor(noData())} S`; }
   else { mode.className = 'pill live'; mode.textContent = 'LIVE'; }
   $('label').textContent = v.label ? `${v.deployment || ''} · ${v.label}` : '';
   $('desc').textContent = v.description || '';
@@ -678,7 +691,7 @@ function tick() {
     const pos = $('pos');
     if (document.activeElement !== pos) pos.value = S.T;
   } else {
-    S.T = S.tmax;
+    S.T = S.tmax + noData();
   }
   if (!S.layout) S.layout = layout();
   const T = S.T;
@@ -709,6 +722,7 @@ async function load() {
   let h;
   try { h = await (await fetch('/history')).json(); } catch (e) { setTimeout(load, 3000); return; }
   S = fresh(h);
+  heard(h.idle_s);
   delete $('ticker').dataset.key;
   ingest(h.rows);
   if (S.mode === 'replay') { S.T = S.tmin; controls(); }
@@ -718,6 +732,7 @@ async function load() {
     source.onmessage = ev => {
       const m = JSON.parse(ev.data);
       if (m.epoch !== S.epoch) { load(); return; }
+      heard(m.idle_s);
       ingest(m.rows);
     };
     source.onerror = () => { source.close(); source = null; setTimeout(load, 3000); };

@@ -14,6 +14,7 @@ import argparse
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 from pathlib import Path
 import re
 import shlex
@@ -34,6 +35,8 @@ RESULTS = ROOT / 'results' / 'fabric'
 MAX_ROWS = 400000  # several hours of a five-relay fabric's per-second rows
 LIST_S = 2         # how often live mode looks for new files and a newer test
 STALE_S = 1.2      # an open second of arrivals is sent once its log has been quiet this long
+HOLD_S = 1.0       # a skipped object this late counts as lost
+MAX_SKIP = 100000
 CONNECTED = ('connected', 'kConnected')
 
 
@@ -250,9 +253,22 @@ def missing(prev, cur, group_size):
     return (group_size - 1 - o0) + o1 + (g1 - g0 - 1) * group_size
 
 
+def between(prev, cur, group_size):
+    """The objects missing() counts."""
+    g, o = prev
+    while True:
+        o += 1
+        if o >= group_size:
+            g, o = g + 1, 0
+        if (g, o) >= cur:
+            return
+        yield g, o
+
+
 class Arrivals:
     """Objects a client's log shows sent (pub) or received (sub), per second: how many, the longest wait for
-    one, how many the sequence skipped, and the latest group and object."""
+    one, how many are missing, and the latest group and object. A skipped object counts as lost once it is
+    HOLD_S late, and no longer if it still arrives, so a test's total is the report's."""
 
     def __init__(self, kind, name, node, group_size):
         self.kind, self.name, self.node, self.group_size = kind, name, node, group_size
@@ -260,6 +276,34 @@ class Arrivals:
         self.n = self.lost = 0
         self.gap = 0.0
         self.prev = self.prev_t = None
+        self.seen, self.low, self.high = set(), None, None
+        self.skipped, self.counted = {}, set()
+
+    def account(self, t, cur):
+        if cur not in self.seen:
+            self.seen.add(cur)
+            if cur in self.counted:
+                self.counted.discard(cur)
+                self.lost -= 1
+            self.skipped.pop(cur, None)
+            if self.high is None:
+                self.low = self.high = cur
+            ends = None
+            if cur > self.high:
+                ends, self.high = (self.high, cur), cur
+            elif cur < self.low:
+                ends, self.low = (cur, self.low), cur
+            # A longer jump is another publisher's numbering, not loss.
+            if ends and missing(*ends, self.group_size) <= MAX_SKIP:
+                self.skipped.update(dict.fromkeys(between(*ends, self.group_size), t))
+        self.settle(t - HOLD_S)
+
+    def settle(self, before):
+        late = [k for k, t in self.skipped.items() if t <= before]
+        for k in late:
+            del self.skipped[k]
+        self.counted.update(late)
+        self.lost += len(late)
 
     def match(self, text):
         if self.kind == 'pub':
@@ -273,7 +317,7 @@ class Arrivals:
             return []
         if self.kind == 'sub' and SUMMARY['objects'].search(text):
             # sub_bench prints its summary as it exits.
-            return self.flush() + [dict(k='done', name=self.name, node=self.node, t=t)]
+            return self.finish() + [dict(k='done', name=self.name, node=self.node, t=t)]
         m = self.match(text)
         if not m:
             return []
@@ -282,8 +326,8 @@ class Arrivals:
         cur = (int(m[1]), int(m[2]))
         if self.prev_t is not None:
             self.gap = max(self.gap, t - self.prev_t)
-            if self.group_size:
-                self.lost += missing(self.prev, cur, self.group_size)
+        if self.kind == 'sub' and self.group_size:
+            self.account(t, cur)
         self.prev, self.prev_t = cur, t
         self.n += 1
         return out
@@ -291,8 +335,13 @@ class Arrivals:
     def pending(self):
         return self.n > 0
 
+    def finish(self):
+        """The last rows: what is still missing is lost."""
+        self.settle(math.inf)
+        return self.flush()
+
     def flush(self):
-        if not self.n:
+        if not self.n and not self.lost:
             return []
         row = dict(k=self.kind, name=self.name, node=self.node, t=self.sec + 1, last_t=self.prev_t, n=self.n,
                    lost=self.lost, gap_ms=round(self.gap * 1000, 1), g=self.prev[0], o=self.prev[1])
@@ -349,10 +398,16 @@ class Store:
         self.epoch = 0
         self.view = None
         self.mode = mode
+        self.heard = time.monotonic()
+
+    def idle_s(self):
+        """Seconds since the test's last row, or its start."""
+        return round(time.monotonic() - self.heard, 1)
 
     def start(self, view):
         with self.cond:
             self.rows.clear()
+            self.heard = time.monotonic()
             self.view = view
             self.epoch += 1
             self.cond.notify_all()
@@ -367,6 +422,7 @@ class Store:
         if not rows:
             return
         with self.cond:
+            self.heard = time.monotonic()
             for r in rows:
                 self.seq += 1
                 self.rows.append(dict(r, seq=self.seq))
@@ -396,7 +452,7 @@ def replay(test_dir, store):
             for line in f:
                 rows += feed(p, line)
         if isinstance(p, Arrivals):
-            rows += p.flush()
+            rows += p.finish()
     rows.sort(key=lambda r: r['t'])
     store.start(ctx['view'])
     store.extend(rows)
@@ -585,7 +641,7 @@ class Handler(BaseHTTPRequestHandler):
         elif url.path == '/history':
             s = self.store
             with s.cond:
-                body = dict(mode=s.mode, epoch=s.epoch, view=s.view, rows=list(s.rows))
+                body = dict(mode=s.mode, epoch=s.epoch, view=s.view, idle_s=s.idle_s(), rows=list(s.rows))
             self.send_body(json.dumps(body).encode(), 'application/json')
         elif url.path == '/events':
             self.events(int(parse_qs(url.query).get('since', ['0'])[0]))
@@ -605,7 +661,7 @@ class Handler(BaseHTTPRequestHandler):
                 rows = self.store.since(seq)
                 if rows:
                     seq = rows[-1]['seq']
-                msg = json.dumps(dict(epoch=epoch, rows=rows))
+                msg = json.dumps(dict(epoch=epoch, idle_s=self.store.idle_s(), rows=rows))
                 self.wfile.write(f'data: {msg}\n\n'.encode())
                 self.wfile.flush()
         except OSError:

@@ -291,6 +291,9 @@ implementation, and shows:
 - **Events**: the scenario's events beside what the data shows: a session lost or regained, a viewer moving
   onto a new path, a stall and its loss.
 
+A skipped object counts as missing once it is a second late, and no longer if it still arrives, so a test's total is
+the report's. When live data stops coming, the page says so and for how long, and shows no viewer as receiving.
+
 Live mode starts once the test's fabric is up and its partial `meta.json` exists. It reads that file and
 `faults.jsonl` from the test's results folder. It follows the clients' logs and the pollers' files on the Docker
 host, or on every VM, with a niced `tail -F` over the harness's ssh connections. It starts nothing on a host, and

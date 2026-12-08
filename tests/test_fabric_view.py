@@ -2,6 +2,9 @@ import importlib.machinery
 import importlib.util
 import json
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -11,6 +14,8 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 loader = importlib.machinery.SourceFileLoader('fabric_view', str(ROOT / 'bin/fabric-view'))
 spec = importlib.util.spec_from_loader('fabric_view', loader)
+sys.path.insert(0, str(ROOT / 'lib'))
+from fabric import report  # noqa: E402
 fv = importlib.util.module_from_spec(spec)
 loader.exec_module(fv)
 
@@ -61,10 +66,30 @@ class Parsers(unittest.TestCase):
                      '103.5   Objects:     5\n']:
             rows += a.feed(line)
         subs = [r for r in rows if r['k'] == 'sub']
-        self.assertEqual([(r['t'], r['n'], r['lost']) for r in subs], [(101, 3, 1), (102, 1, 0), (104, 1, 1)])
+        self.assertEqual([(r['t'], r['n'], r['lost']) for r in subs], [(101, 3, 0), (102, 1, 0), (104, 1, 2)])
         self.assertAlmostEqual(subs[0]['gap_ms'], 700, delta=1)
         self.assertAlmostEqual(subs[2]['gap_ms'], 2000, delta=1)
         self.assertEqual(rows[-1], dict(k='done', name='sub-c', node='c', t=103.5))
+
+    def lost(self, *arrivals):
+        """Each row's lost count, then their sum and the report's count for the same log."""
+        a, text = fv.Arrivals('sub', 'sub-c', 'c', 5), [recv(*x) for x in arrivals]
+        rows = [r for line in text for r in a.feed(line)] + a.finish()
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / 'sub-c.log'
+            log.write_text(''.join(text))
+            sent = {(g, o): 100.0 + g + o / 10 for g in range(9) for o in range(5)}
+            return [r['lost'] for r in rows], sum(r['lost'] for r in rows), report.delivery(report.subscriber(log), sent)['missing']
+
+    def test_out_of_order_is_not_loss(self):
+        # 1.0 overtakes the end of group 0.
+        self.assertEqual(self.lost((100.1, 0, 2), (100.2, 1, 0), (100.3, 0, 3), (100.4, 0, 4), (101.6, 1, 1)), ([0, 0], 0, 0))
+        # An object older than the first one seen widens the range.
+        self.assertEqual(self.lost((100.1, 1, 0), (100.2, 0, 3), (102.0, 1, 1))[1:], (1, 1))
+
+    def test_late_arrival_takes_its_loss_back(self):
+        rows, total, missing = self.lost((100.1, 0, 0), (100.2, 0, 2), (101.5, 0, 3), (102.5, 0, 1), (103.5, 1, 1))
+        self.assertEqual((rows, total, missing), ([0, 1, -1, 2], 2, 2))
 
     def test_publisher_counts_sends(self):
         p = fv.parser_for('pub.log', ctx())
@@ -264,9 +289,24 @@ class Page(unittest.TestCase):
             with urllib.request.urlopen(base + '/history') as r:
                 history = json.loads(r.read())
             self.assertEqual((history['mode'], history['view']['publisher'], len(history['rows'])), ('replay', 'a', 1))
+            store.heard -= 600
+            with urllib.request.urlopen(base + '/events?since=0') as r:
+                self.assertGreaterEqual(json.loads(r.readline().decode().removeprefix('data: '))['idle_s'], 600)
+            store.extend([dict(k='event', t=2.0, verb='node.start', on='b')])
+            self.assertLess(store.idle_s(), 5)
         finally:
             server.shutdown()
             server.server_close()
+
+    @unittest.skipUnless(shutil.which('node'), 'needs node')
+    def test_says_when_its_data_has_stopped(self):
+        def shown(*args):
+            out = subprocess.run(['node', str(ROOT / 'tests/fabric_view_page.cjs'), str(ROOT / 'lib/fabric-view.html'), *args],
+                                 capture_output=True, text=True, check=True)
+            return json.loads(out.stdout)
+        self.assertEqual(shown('1', ''), ['LIVE', 'Receiving'])
+        self.assertEqual(shown('600', ''), ['NO DATA FOR 600 S', 'No data'])
+        self.assertEqual(shown('600', 'ended')[0], 'ENDED')
 
 
 if __name__ == '__main__':
