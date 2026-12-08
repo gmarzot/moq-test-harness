@@ -103,6 +103,17 @@ variable "extra_udp_ports" {
   default     = []
 }
 
+// Hosts of the same fabric in other regions, as /32s: they reach the relays'
+// client and peering ports over the Internet gateway, and nothing else.
+variable "fabric_peers" {
+  type    = list(string)
+  default = []
+  validation {
+    condition     = alltrue([for c in var.fabric_peers : can(cidrnetmask(c)) && endswith(c, "/32")])
+    error_message = "fabric_peers must be single IPv4 addresses, as /32."
+  }
+}
+
 variable "ssh_key_file" {
   type        = string
   description = "Path to your SSH private key, e.g. ~/.ssh/id_ed25519; <path>.pub must exist."
@@ -181,7 +192,8 @@ variable "probe_memory_gb" { default = 8 }
 // Linux 9 (glibc 2.34) with os = "oraclelinux".
 variable "image_ocid" {
   type        = string
-  description = "Image OCID for your region: Canonical-Ubuntu-22.04, or Oracle-Linux-9 with os = oraclelinux"
+  default     = ""
+  description = "Image OCID for your region: Canonical-Ubuntu-22.04, or Oracle-Linux-9 with os = oraclelinux. Empty takes the region's newest Ubuntu 24.04 or Oracle Linux 9."
 }
 
 // The image's distribution: its login user and first-boot packages.
@@ -209,6 +221,19 @@ locals {
   // Ports the harness uses: SSH, MoQ relay range, relay admin, node_exporter, plus the extras.
   ingress_tcp = distinct(concat([22, 4433, 4533, 4500, 9100, 5201], var.extra_tcp_ports))
   ingress_udp = distinct(concat([443, 4433, 4533, 5201], var.extra_udp_ports))
+  // MoQT clients and moq-fabric peering.
+  fabric_udp = [4433, 33434]
+  image      = var.image_ocid != "" ? var.image_ocid : data.oci_core_images.newest[0].images[0].id
+}
+
+data "oci_core_images" "newest" {
+  count                    = var.image_ocid == "" ? 1 : 0
+  compartment_id           = local.target_tenancy
+  operating_system         = var.os == "oraclelinux" ? "Oracle Linux" : "Canonical Ubuntu"
+  operating_system_version = var.os == "oraclelinux" ? "9" : "24.04"
+  shape                    = var.relay_shape
+  sort_by                  = "TIMECREATED"
+  sort_order               = "DESC"
 }
 
 data "oci_identity_availability_domains" "ads" {
@@ -309,6 +334,18 @@ resource "oci_core_security_list" "sl" {
     }
   }
 
+  dynamic "ingress_security_rules" {
+    for_each = setproduct(var.fabric_peers, local.fabric_udp)
+    content {
+      source   = ingress_security_rules.value[0]
+      protocol = "17" // UDP
+      udp_options {
+        min = ingress_security_rules.value[1]
+        max = ingress_security_rules.value[1]
+      }
+    }
+  }
+
   ingress_security_rules {
     source   = "0.0.0.0/0"
     protocol = "1" // ICMP
@@ -319,7 +356,7 @@ resource "oci_core_security_list" "sl" {
   }
 
   dynamic "ingress_security_rules" {
-    for_each = var.allowed_cidrs
+    for_each = concat(var.allowed_cidrs, var.fabric_peers)
     content {
       source   = ingress_security_rules.value
       protocol = "1" // ICMP echo, for RTT checks
@@ -385,7 +422,7 @@ resource "oci_core_instance" "relay" {
 
   source_details {
     source_type             = "image"
-    source_id               = var.image_ocid
+    source_id               = local.image
     boot_volume_size_in_gbs = 100
   }
 
@@ -429,7 +466,7 @@ resource "oci_core_instance" "client" {
 
   source_details {
     source_type             = "image"
-    source_id               = var.image_ocid
+    source_id               = local.image
     boot_volume_size_in_gbs = 60
   }
 
@@ -471,7 +508,7 @@ resource "oci_core_instance" "probe" {
 
   source_details {
     source_type             = "image"
-    source_id               = var.image_ocid
+    source_id               = local.image
     boot_volume_size_in_gbs = 60
   }
 

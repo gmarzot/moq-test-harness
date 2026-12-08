@@ -4,7 +4,12 @@ Hosts come from the selected testbed's inventory (.testbed/inventory.json): its
 relays in order are the fabric's relay nodes in deployment order, the first
 probe is the reference host (one clock for every reference client), and the
 clients are the load hosts. Relays run the adapter's image with host
-networking; fabric links are the relays' private addresses.
+networking; fabric links are the relays' private addresses, or in a fabric
+across regions their public ones.
+
+A relay node with the subscriber role runs its own reference subscriber, so a
+viewer's delay is that of one in the relay's region. Those hosts have their own
+clocks; chronyc's record of each is in the results.
 
 An impairment never touches the NIC's tuned qdiscs: a flower filter on the
 peer's address, on the NIC's clsact egress hook (sending side) or ingress hook
@@ -107,10 +112,10 @@ class VMFabric:
         self.bin_dir = f'{self.root}/bin'
         self.python = self.spec.client_python
         self.local_dir = ROOT / '.testbed' / 'fabric' / deployment.name
-        self.addr = {'access': {'subnet': None, 'hosts': {t: h['private'] for t, h in self.hosts.items()}},
-                     'links': {pair: {'name': '-'.join(pair), pair[0]: self.hosts[pair[0]]['private'],
-                                      pair[1]: self.hosts[pair[1]]['private']}
-                               for pair in topology.links('full', self.order)}}
+        self.across = len({self.hosts[n].get('region') for n in self.order}) > 1
+        self.addr = {'access': {'subnet': None, 'hosts': {t: self.address(t, 'ref') for t in self.hosts}},
+                     'links': {(a, b): {'name': f'{a}-{b}', a: self.address(a, b), b: self.address(b, a)}
+                               for a, b in topology.links('full', self.order)}}
         self.host = self.hostfor('ref')
         self.user = None
 
@@ -138,18 +143,27 @@ class VMFabric:
     def results_dir(self, label):
         return f'{self.root}/results/{label}'
 
+    def address(self, node, seen_from):
+        """node's address for another host: private within a region. Regions' private ranges overlap."""
+        a, b = self.hosts[node], self.hosts[seen_from]
+        return a['private'] if not self.across or a.get('region') == b.get('region') else a['public']
+
     def access(self, node):
-        return self.hosts[node]['private']
+        return self.address(node, 'ref')
 
     def link_address(self, node, peer):
-        return self.hosts[peer]['private']
+        return self.address(peer, node)
 
     def names_by_address(self):
-        return {h['private']: t for t, h in self.hosts.items()}
+        return {h['public' if self.across else 'private']: t for t, h in self.hosts.items()}
 
-    def client_url(self, node):
+    def client_url(self, node, where=None):
         a = self.adapter_for(node)
-        return f'moqt://{self.access(node)}:{a.client_port}{a.client_path}'
+        return f'moqt://{self.address(node, where or "ref")}:{a.client_port}{a.client_path}'
+
+    def sub_target(self, node):
+        """Where node's reference subscriber runs: on the relay's own host if it has the subscriber role."""
+        return node if 'subscriber' in self.nodes[node]['roles'] else self.client()
 
     def ctx(self):
         roles = {n: self.nodes[n].get('fabric_role', 'edge') for n in self.order}
@@ -230,7 +244,7 @@ class VMFabric:
                 raise FabricError(f'{node}: no image {image}; moqbench fabric deploy {self.dep.name}')
 
     def counters(self, node):
-        peers = {p: self.hosts[p]['private'] for p in self.order if p != node}
+        peers = {p: self.link_address(node, p) for p in self.order if p != node}
         self.hostfor(node).sh(f'printf %s {shlex.quote(nft_rules(peers))} | sudo nft -f -')
 
     def up(self, wait_s=90):
@@ -448,7 +462,7 @@ class VMFabric:
         """Impair the traffic sender sends to peer: on sender's egress (send) or peer's ingress (receive)."""
         at, other = (sender, peer) if side == 'send' else (peer, sender)
         index = self.order.index(other) + 1
-        own, far = self.hosts[at]['private'], self.hosts[other]['private']
+        own, far = self.hosts[at]['private'], self.link_address(at, other)
         # The static delay shares the sending side's ifb: an event there keeps it, a clear restores it.
         ms = self.spec.link_delay(sender, peer) if side == 'send' else 0
         if verb == 'link.clear':

@@ -265,8 +265,8 @@ class Run:
         announce = {True: ['--pub-ns'], 'both': ['--pub-both']}.get(pub_ns, [])
         return argv + announce + (['-D'] if self.scen.get('datagram') else []) + list(extra)
 
-    def sub_argv(self, node, seconds, ns=None):
-        return [*self.tool('aiomoqt.tools.sub_bench'), self.fab.client_url(node), '-k', '--draft', self.sub_draft,
+    def sub_argv(self, node, seconds, ns=None, where=None):
+        return [*self.tool('aiomoqt.tools.sub_bench'), self.fab.client_url(node, where), '-k', '--draft', self.sub_draft,
                 '-N', ns or self.ns, '-T', self.track, '-t', int(seconds), '-i', 1, '--log', 'data=trace']
 
     def discover_argv(self, node, seconds):
@@ -290,7 +290,8 @@ class Run:
         if verb == 'sub.start':
             left = self.test['seconds'] - (time.monotonic() - self.t_start) - 2
             t0 = self.fab.now()
-            self.launch(log, self.sub_argv(node, max(1, left)), pidfile=pidfile)
+            where = self.fab.sub_target(node)
+            self.launch(log, self.sub_argv(node, max(1, left), where=where), where=where, pidfile=pidfile)
             return dict(on=node, t0=t0, t1=self.fab.now(), rc=0)
         signal = 'INT' if verb == 'sub.stop' else 'KILL'
         r = self.fab.exec(self.where[log], faults.timed(f'kill -{signal} "$(cat {pidfile})"'))
@@ -366,9 +367,11 @@ class Run:
                 self.start_peers(secs)
                 continue
             for n in subs:
-                self.launch(f'sub-{n}', self.sub_argv(n, sub_end - sub_start))
+                where = self.fab.sub_target(n)
+                self.launch(f'sub-{n}', self.sub_argv(n, sub_end - sub_start, where=where), where=where)
                 if self.back:
-                    self.launch(f'back-{n}', self.sub_argv(n, sub_end - sub_start, ns=self.back_ns))
+                    self.launch(f'back-{n}', self.sub_argv(n, sub_end - sub_start, ns=self.back_ns, where=where),
+                                where=where)
             if self.scen['population']:
                 self.populations(sub_end - sub_start - 2)
         self.events = faults.Timeline(self.scen['event'], self.out / 'faults.jsonl').run(self.fab, start,
@@ -630,6 +633,8 @@ class Run:
                     metrics={f'{a}>{b}': m for (a, b), m in fab.spec.metrics.items()},
                     link_delays={'-'.join(p): ms for p, ms in link_delays(fab).items()},
                     peers=list(getattr(fab, 'peers', [])),
+                    regions={n: r for n in fab.order if (r := fab.nodes[n].get('region', self.dep.region))},
+                    sub_targets={n: fab.sub_target(n) for n in fab.order},
                     tuples=self.tuple_spec() if self.scen['mode'] == 'tuples' else None,
                     named_subscribers=self.subs,
                     expect_path=self.paths,
