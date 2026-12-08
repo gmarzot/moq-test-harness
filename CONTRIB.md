@@ -198,29 +198,33 @@ direction = "fwd"
 ```
 
 **Anchored events.** With a file source the run picks an anchor 3 s ahead on the src host's
-CLOCK_MONOTONIC. The source starts there (below) and every event is timed from it, `at_s` and `at_ms`
-being source-relative. On docker a waiter process in `wan`, started before the anchor, sleeps until
-each action's time on the same clock and issues it itself: outages and drop arms are nft set changes
-sent as one nfnetlink batch each (about 0.1 ms, acknowledged), step and rate changes run `tc` from
-there (a few ms). Cross traffic stays on the controller's timeline. On VMs every event runs from the
-controller, as for synthetic sources, and drop events are PENDING.
+CLOCK_MONOTONIC, and the source starts there (below). On docker a waiter process in `wan`, started
+before the anchor, runs the events: the source tap sends it the receive time of the first source
+datagram, and it sleeps until that time + `at_s` or `at_ms` on the same clock and issues each action
+itself. Outages and drop arms are nft set changes sent as one acknowledged nfnetlink batch each; step
+and rate changes run `tc` from there. If the tap reports nothing within 1 s of the anchor, events are
+timed from the anchor and `anchor_end` says so. Cross traffic stays on the controller's timeline, timed
+from the anchor. On VMs every event runs from the controller, as for synthetic sources, and drop events
+are PENDING.
 
 **Drop event.** Each point has its own rule after the outage rule:
 `iifname @armK limit rate 1/day burst 1 packets counter name "dropK" drop`. Its set `armK` is empty
 until the point, when the waiter adds the direction's ingress interfaces (both of them for `both`);
 the one-packet token bucket, which refills once a day, then passes exactly one packet to the drop:
-the first datagram at the wan ingress after the arm (after an outage ends, if one is on). The rule is
-never removed during the run; spent, it matches nothing more. A packet socket on the ingress
-interfaces records the first datagrams after each arm.
+the first datagram at the wan ingress after the arm (after an outage ends, if one is on), cross traffic
+apart. The rule is never removed during the run; spent, it matches nothing more. A packet socket on the
+ingress interfaces records the first datagrams after each arm, without holding up the next event. The
+point fixes the time of the drop, not the media in the datagram: that depends on the sender.
 
 **faults.jsonl** for an anchored run holds the waiter's records: `anchor_ready` (anchor on both clocks,
-lead, whether nfnetlink and the packet socket are available); one per action with `at_s` (planned,
-from the anchor), `t_s` (when it was issued, from the anchor), `arm_s` (the set change's start and
-acknowledgement, from the anchor), `t0`, `t1` (CLOCK_REALTIME) and `via` (`netlink`, or `nft` when
-falling back); for drops also `dropped_packets` and `size` (from the rule's counter: 1 and the IP
-length of the datagram taken), `seen` (the first datagrams after the arm: time from the anchor,
-interface, length) and `drop_s`, the first of them with the counted size; and `anchor_end` with any
-errors.
+lead, whether nfnetlink and the packet socket are available); `first_datagram` (`origin`, the time
+events count from, its `offset_ms` after the anchor, and `seen`, false when it is the anchor itself);
+one per action with `at_s` (planned), `t_s` (when it was issued), `arm_s` (the set change's start and
+acknowledgement), `t0`, `t1` (CLOCK_REALTIME) and `via` (`netlink`, or `nft` when falling back); for
+drops also `dropped_packets` and `size` (from the rule's counter: 1 and the IP length of the datagram
+taken), `seen` (the first datagrams after the arm: time, interface, length) and `drop_s`, the first of
+them with the counted size; and `anchor_end` with any errors. Times in seconds count from the first
+source datagram.
 
 ## Source
 
@@ -402,6 +406,7 @@ The input tap sits on the source group in `src`; output taps sit on the output g
 | late or lost at owd + D | on arrival taps (`raw`, the LOC frame log): units missing, or with delay above the one-way delay + D (`late_or_lost_abs`: pct, late, total) |
 | SRT from the captures | `srt_pcap`, see below |
 | lossless pictures | per output with frames (`pictures`): pictures lossless, damaged GOPs, their media seconds, and the longest damaged run, see below |
+| first byte, first picture | per output with frames (`start`): from the source's first video byte to the output's first video byte (`ttfb_ms`) and to the last byte of its first whole keyframe (`ttff_ms`), and the source pictures before that keyframe (`skipped_pictures`); `output` is `arrival`, or `held` after a receive or playout buffer, see below |
 | short run | `short_run`: the window holds under 90 % of the input units its seconds imply at the source's PCR interval (`units`: observed, expected) |
 | wire bytes, goodput | bytes each way on the WAN over the scored seconds (nft, before any qdisc) against the source's; on-time source bytes per forward wire byte at each D (`wire` in `summary.json`; the run line prints both ratios) |
 | applied impairment | netem, cap, AQM and outage drops per direction, and cross-traffic packets; the events as applied, with host times |
@@ -415,7 +420,7 @@ The input tap sits on the source group in `src`; output taps sit on the output g
 | CPU | each container's CPU time over the window, from its cgroup v2 `cpu.stat`, and cores used (CPU seconds / window seconds), per container and per role |
 
 - **Window.** The measurement window opens `join_s` after the first source datagram, for `seconds`
-  (for a file source, to the end of the file).
+  (for a file source, to the file's last datagram).
 - **CPU.** One host-side shell reads every container's `cpu.stat` as the window opens and again as it
   closes (or the source ends): the systemd driver's `system.slice/docker-<id>.scope`, else the
   cgroupfs driver's `docker/<id>`, else `docker exec <container> cat /sys/fs/cgroup/cpu.stat`. Roles:
@@ -454,6 +459,19 @@ The input tap sits on the source group in `src`; output taps sit on the output g
   shows. Each entry reports `lossless_pct` with `lossless` and `total`, `damaged_gops` of `gops`,
   `damaged_gop_s` (media seconds of damaged GOPs) and `longest_damaged_s` (the longest run of
   non-lossless pictures). The LOC lane has no picture score.
+- **First byte, first picture.** `start` times a broadcast from its first picture, not a viewer joining
+  one that is already on air. Sender and receiver processes are running before the source starts, but
+  what the figure includes differs by lane:
+  - SRT is connected before the source starts, so it has no connection set-up in it.
+  - An aiomoqt publisher announces its track only after it has read the stream's PAT and PMT, and
+    depending on its version connects only then too. Direct MoQT's figure includes that set-up, unless
+    a file source's `warmup_s` sends the tables far enough ahead.
+  - SRT's and RIST's `out` is after the receive buffer, MoQT's `raw` on arrival. Compare `out` with the
+    MoQT playout output of the same buffer (`po300` with SRT at latency 300), not with `raw`. The run line
+    gives each output and says which it is.
+
+  Left out for MoQT through a relay, where the receiver starts 3 s after the source, and for the LOC lane.
+  `first_good` in Regrade is the same measure on decoded pictures, from the first source datagram.
 - **Clock steps.** Taps, the playout and the calibration probe run on CLOCK_MONOTONIC (on VMs the
   taps stamp CLOCK_REALTIME; see VM deployments). The LOC
   lane matches against `sub_media`'s wall-clock frame log, so its source tap stamps wall-clock time
@@ -510,31 +528,51 @@ secondary figure.
 **Capture.** `capture_ts = true` in a test makes the taps keep, per tap, `ts-<tap>.ts` (every byte
 received, in order) and `ts-<tap>.times` (one 12-byte record per datagram: little-endian int64
 receive time in ns on the tap's clock, then uint32 byte count). A TS packet takes the time of the
-datagram that completes it. The source tap (`in`; its times are the source offer times) and the
-arrival outputs are kept: `out` for SRT and RIST (after TSBPD or the RIST buffer), `raw` for MoQT
+datagram that completes it. The source tap (`in`; its times are the source offer times) and each
+lane's own output are kept: `out` for SRT and RIST (after TSBPD or the RIST buffer), `raw` for MoQT
 lanes (what `sub_media --ts-out` or the moq2ts receiver writes, on arrival). Playout outputs are not
 kept. At 20 Mb/s each tap writes about 300 MB per 120 s; the files are collected with the rest of
-the run and are not compressed.
+the run and are not compressed. On a remote Docker host or a VM the collected originals stay in
+`<work>/runs/<run>`, captures included, until you delete them; `--delete-ts` removes only the local copy.
 
 **Command.**
 
 ```bash
-./bin/moqbench contrib regrade <results or run folder> ... [--budget-ms N ...] [--clock cadence|pes|both]
+./bin/moqbench contrib regrade <results or run folder> ... [--budget-ms N ...] [--clock cadence|pes|both|last_ts|all]
                                                            [--keep-ts | --delete-ts]
 ```
 
 Budgets are the run's own D (its variant's `D`, else the test's budgets), D plus the profile's one-way
-delay (the scoring's absolute deadline, owd + D, which SRT's latency = D needs), and each `--budget-ms`.
-`--delete-ts` removes `ts-*.ts` from each run graded without error (the `.times` files stay; a later
+delay (the scoring's absolute deadline, owd + D; on VMs with half the measured base RTT), and each
+`--budget-ms`. `--delete-ts` removes `ts-*.ts` from each run graded without error (the `.times` files stay; a later
 regrade then reuses the run's `regrade.json`). Needs PyAV (`pip install av`).
+
+**Arrival and held outputs.** `raw` is graded on arrival, at each budget. `out` has been through the
+transport's receive buffer, which sets its delay whatever the path did, so a budget counted from the
+source measures the configured latency. It is marked *held* and graded on its own schedule, as
+*Lossless pictures* above grades a playout output: a picture's TS are on time up to the output's
+live-edge delay + 50 ms after the source sent the picture's last coded TS. That delay is `limit_ms`.
+
+- A held output has no minimum budget. SRT's minimum is the lowest latency in an `srt_latency_ms` sweep
+  that still delivers everything: no TS missing and every picture exact on its own schedule.
+- **Between a held and an arrival output use the `last_ts` clock** (*exact (last TS)* in `regrade.md`, beside
+  *exact (own schedule)*): both count from the source's last TS of the picture. MoQT's deadline at owd + D is
+  when SRT at latency D releases that TS; the held rule allows 50 ms more. Regrade MoQT with `--budget-ms`
+  at the SRT run's `limit_ms` and the two rules are the same. `cadence` and `pes` count from the picture's
+  start, so they also charge it its own sending time.
+- A held output's figures on `cadence` and `pes`, its buffer's delay included, are in `regrade.json` as
+  `buffer_included`. Don't compare them with an arrival output's.
 
 **Rules.**
 
-- **Alignment.** Each output TS packet maps to the next source packet on its PID, at or after that
-  PID's cursor, with identical 188 bytes, and the cursor moves past it. A repeat of the packet just
-  matched on its PID counts as a duplicate. Other unmatched output packets (PSI a receiver adds,
-  corrupt packets) are counted and not graded. A source packet passed over is missing, so delivery
-  must be in order per PID. Null packets are counted apart and left out of every scope.
+- **Alignment.** An output TS packet is the source packet after the last one placed when the 188 bytes
+  agree and the source had sent it. Otherwise a packet of an elementary stream whose bytes occur once in
+  the source is placed there. Any other (PSI, stuffing, whose bytes recur) never moves the position: it
+  waits for the next packet that does, and takes a place leading up to it. A placed packet counts when it
+  is ahead of its PID's last one; behind it, it is a duplicate, or out of order when the source packet had
+  not arrived. A source packet passed over is missing, so delivery must be in order per PID. Packets the
+  source does not have (PSI a receiver makes, corrupt packets) are unmatched: counted and not graded.
+  Null packets are counted apart and left out of every scope.
 - **Scope.** The window is the measurement window (first source datagram + `join_s`, for `seconds`).
   The **acquired** scope, the primary one, starts at the first coded TS of the first random-access
   picture (MPEG-2 I, H.264 IDR, HEVC IRAP) whose first TS falls in the window, and holds every
@@ -544,16 +582,20 @@ regrade then reuses the run's `regrade.json`). Needs PyAV (`pip install av`).
   on time at budget B when delivered with lag ≤ B.
 - **Clocks.** A picture starts, on **cadence** (its presentation slot), at anchor + (PTS − PTS₀) /
   90 kHz, where the anchor is the offer time of the first coded TS of the scope's first picture and
-  PTS₀ its PTS (PTS wrap handled); on **pes**, at the offer time of its own first coded TS. Its
+  PTS₀ its PTS (PTS wrap handled); on **pes**, at the offer time of its own first coded TS; on
+  **last_ts**, at the offer time of its last, when the source has sent all of it. Its
   deadline at B is start + B, and its bytes are on time when every coded TS arrived by then.
+- **Pictures without a PTS** are decoded and graded like the others. They have no presentation slot, so
+  on cadence they start at their offer time; `no_pts` counts them, and the printed line and `regrade.md`
+  name the count. A PES that starts no picture belongs to the picture before it.
 - **Pixel-exact.** At each B and clock, each scope picture's video PES is rebuilt from its output TS
   that arrived by the picture's deadline (a picture whose first TS is missing or late is not fed)
   and the pictures go, in decode order, to one decoder. The reference is the source's scope decoded
-  the same way. A picture is exact when the sha1 of its decoded planes (visible bytes of each row),
-  matched on PTS, equals the reference's; a picture the decoder never emits is not exact. Pictures
+  the same way. A picture is exact when the sha1 of its decoded planes (visible bytes of each row)
+  equals the reference's; a picture the decoder never emits is not exact. Pictures
   the reference decoder does not emit (leading pictures of an open GOP) are left out of the
   denominator and counted in `reference_missing`.
-- **Minimum budgets.** `complete`: when every non-null scope TS was delivered, max(largest TS lag,
+- **Minimum budgets** (arrival outputs). `complete`: when every non-null scope TS was delivered, max(largest TS lag,
   largest last-coded-TS arrival − picture start), per clock; otherwise null, with `missing` and the
   first missing packet. `pictures`: the same over pictures alone, null unless every picture decodes
   exact from all delivered bytes.
@@ -572,15 +614,19 @@ regrade then reuses the run's `regrade.json`). Needs PyAV (`pip install av`).
 
 | key | holds |
 |---|---|
-| `alignment` | output packets, matched, duplicates, unmatched (and by PID), output nulls, sync losses |
+| `output` | `arrival` or `held` |
+| `alignment` | output packets, matched, duplicates, out of order, unmatched (and by PID), output nulls, sync losses |
 | `window`, `acquired` | `ts` (non-null in scope), `delivered`, `missing`, `first_missing` (source packet index, and ms after the scope start), `late` and `on_time` per B, `max_lag_ms`, `nulls`; `acquired` adds `start_index` and `start_after_window_ms` |
-| `pictures` | `in_scope`, `reference_missing`, `complete`, `exact_all_delivered`, `on_time` per clock and B, `exact` per clock and B (`n`, `pct`) |
-| `min_budget_ms` | `complete` and `pictures`, per clock (null as above) |
+| `pictures` | `in_scope`, `reference_missing`, `no_pts`, `complete`, `exact_all_delivered`, `on_time` per clock and B, `exact` per clock and B (`n`, `pct`); for a held output, `playout` in place of the clocks |
+| `min_budget_ms` | `complete` and `pictures`, per clock (null as above); null for a held output |
+| `playout` (held) | `rule`, `live_edge_ms`, `limit_ms` |
+| `buffer_included` (held) | `on_time`, `exact`, `first_good_at` and `min_budget_ms` per clock and B, the buffer's delay included |
 | `decode` | seconds, decodes run, reference decode errors |
 
-Each folder argument gets `regrade.md`: a row per run (TS missing / in scope, exact pictures per B on
-each clock with counts, minimum budgets cadence/pes, wire ratio, late-or-lost) and, per profile,
-lane and variant, the median and min–max of each metric across repeats with the repeat count.
+Each folder argument gets `regrade.md`: a row per run (TS missing / in scope; for an arrival output,
+exact pictures per B on each clock with counts and minimum budgets cadence/pes/last TS; for a held one, exact
+pictures on its own schedule; wire ratio, late-or-lost) and, per profile, lane and variant, the median
+and min–max of each metric across repeats with the repeat count.
 
 **Cost.** One reference decode plus one per budget and clock; identical inputs share a decode, and a
 clean run needs only the reference. Run it on the lab host after a suite; on VM deployments the taps

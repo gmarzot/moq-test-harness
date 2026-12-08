@@ -4,12 +4,14 @@ ports, or every read of stdin, and logs PCRs, video frames, output gaps and per-
 --clock real keeps wall-clock stamps, to match another process's wall-clock log.
 
   tstap.py --udp NAME=GROUP:PORT [...] --out DIR [--frames] [--hash] [--gap-ms 50] [--duration S] [--capture NAME ...]
+           [--notify NAME=HOST:PORT]
   tstap.py --stdin NAME --annexb --out DIR      (an H.264 elementary-stream pipe)
 
 Files per NAME in DIR: NAME-pcr.csv (pid,pcr,t_ns, n = non-null packets so far), NAME-frames.csv, NAME-gaps.csv (t_before_ns,
 t_after_ns), NAME-sec.csv and NAME-summary.json, written on SIGINT, SIGTERM or at --duration.
 --capture NAME also keeps ts-NAME.ts, every byte received in order, and ts-NAME.times, one 12-byte
 record per datagram or read: little-endian int64 receive time (ns, the tap's clock) and uint32 length.
+--notify sends the receive time of NAME's first datagram (CLOCK_MONOTONIC ns, as text) to HOST:PORT.
 """
 import argparse
 import json
@@ -29,8 +31,10 @@ CAPTURE_RECORD = struct.Struct('<qI')
 
 
 class Sink:
-    def __init__(self, name, out, frames, hashes, gap_ms, annexb=False, form='vcl', capture=False):
+    def __init__(self, name, out, frames, hashes, gap_ms, annexb=False, form='vcl', capture=False,
+                 on_first=None):
         self.name, self.out = name, out
+        self.on_first = on_first
         self.f_ts = self.f_tm = None
         if capture:
             self.f_ts = open(os.path.join(out, f'ts-{name}.ts'), 'wb', buffering=1 << 20)
@@ -85,6 +89,8 @@ class Sink:
             self.max_gap_ns = max(self.max_gap_ns, gap)
         else:
             self.first = t
+            if self.on_first is not None:
+                self.on_first(t)
         self.last = t
         self.datagrams += 1
         self.bytes += len(data)
@@ -138,6 +144,20 @@ class Sink:
             json.dump(summary, f, indent=1)
 
 
+def notifier(dest, real):
+    """Sends a receive time (real: on CLOCK_REALTIME) to HOST:PORT as CLOCK_MONOTONIC ns."""
+    host, _, port = dest.rpartition(':')
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+    def send(t):
+        mono = t - (time.time_ns() - time.monotonic_ns()) if real else t
+        try:
+            sock.sendto(str(mono).encode(), (host, int(port)))
+        except OSError as e:
+            print(f'notify {dest}: {e}', file=sys.stderr)
+    return send
+
+
 def udp_socket(spec):
     host, _, port = spec.rpartition(':')
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -169,8 +189,11 @@ def main(argv=None):
     p.add_argument('--clock', choices=('mono', 'real'), default='mono')
     p.add_argument('--capture', action='append', default=[], metavar='NAME',
                    help='keep the bytes and receive times of this tap (ts-NAME.ts, ts-NAME.times)')
+    p.add_argument('--notify', default='', metavar='NAME=HOST:PORT',
+                   help="send the time of this tap's first datagram there")
     a = p.parse_args(argv)
     real = a.clock == 'real'
+    notify, _, dest = a.notify.partition('=')
     os.makedirs(a.out, exist_ok=True)
     stop = []
     signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
@@ -197,7 +220,8 @@ def main(argv=None):
         for spec in a.udp:
             name, _, addr = spec.partition('=')
             s = udp_socket(addr)
-            socks[s] = Sink(name, a.out, a.frames, a.hash, a.gap_ms, form=a.hash_form, capture=name in a.capture)
+            socks[s] = Sink(name, a.out, a.frames, a.hash, a.gap_ms, form=a.hash_form, capture=name in a.capture,
+                            on_first=notifier(dest, real) if name == notify else None)
         sinks = list(socks.values())
         while not stop and (end is None or time.monotonic() < end):
             r, _, _ = select.select(list(socks), [], [], 0.2)

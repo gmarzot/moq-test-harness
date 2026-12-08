@@ -13,12 +13,13 @@ collection.
 On a VM deployment every tap stamps CLOCK_REALTIME, and each run's meta records both nodes' chrony
 tracking and the unimpaired RTT before and after the run.
 
-With capture_ts set, the source tap and the arrival outputs (raw, out; not the playout buffers) keep
+With capture_ts set, the source tap and the lane's own output (raw, out; not the playout buffers) keep
 their TS bytes and per-datagram receive times for `contrib regrade`.
 
-A file source plays once from an anchor ANCHOR_LEAD_S ahead on the src host's CLOCK_MONOTONIC; its
-events are timed from the anchor (at_s from the first source datagram), and on docker the wan
-actions run in a waiter inside wan, timed on the same clock. The run lasts the file plus drain_s.
+A file source plays once from an anchor ANCHOR_LEAD_S ahead on the src host's CLOCK_MONOTONIC. On
+docker the wan actions run in a waiter inside wan, timed on the same clock from the first source
+datagram, which the source tap reports to it; other events are timed from the anchor. The run lasts
+the file plus drain_s.
 """
 import dataclasses
 import gzip
@@ -144,6 +145,7 @@ class Cell:
         self.out = Path(out_root) / label
         self.tier = source or (sources.TIERS['h264-20m'] if lane.codec == 'h264' else sources.TIERS[test.source])
         self.file_source = isinstance(self.tier, sources.FileSource)
+        self.waiter = False    # wan events run in a waiter in wan
         self.seconds, self.length = source_seconds(scenario, profile, test, self.tier)
         slot = profile.forward.slot_ms
         self.ctx = lanes.Ctx(paths=prov.paths, placement=test.placement, tier=self.tier, rtt_ms=profile.rtt_ms,
@@ -166,6 +168,8 @@ class Cell:
             frames += ' --clock real'
         gap = self.scen['gap_ms']
         cap_in = ' --capture in' if self.test.capture_ts else ''
+        if self.waiter:
+            cap_in += f' --notify in={self.prov.paths.links[0]["wan_a_ip"]}:{emulator.START_PORT}'
         procs = [Proc('tap-in', 'src', 'tools',
                       f'{bin_}/tstap.py --udp in={sources.GROUP_IN}:{sources.PORT_IN} {frames} --gap-ms {gap}{cap_in} --out /out'),
                  Proc('clock-src', 'src', 'tools', f'{bin_}/clockprobe.py --out /out/clock-src.csv'),
@@ -201,7 +205,7 @@ class Cell:
         return procs
 
     def ts_captures(self):
-        """Output taps whose TS bytes are kept: arrival outputs, not playout buffers."""
+        """Output taps whose TS bytes are kept: the lane's own output, not the playout buffers."""
         if not self.test.capture_ts:
             return []
         return [name for name, (_, _, buf) in self.lane.taps(self.ctx).items() if buf is None]
@@ -305,6 +309,7 @@ class Cell:
         for fname, text in self.lane.files(self.ctx).items():
             prov.write(run_dir, fname, text)
         emu = prov.emulator(self.tier.mux_bps)
+        self.waiter = self.file_source and emu.anchored
         meta = dict(label=self.label, lane=self.lane.name, variant=self.variant, repeat=self.repeat,
                     profile=self.profile.summary(self.tier.mux_bps), profile_id=self.profile.id,
                     rtt_ms=self.profile.rtt_ms, placement=self.test.placement, ingest=self.test.ingest,
@@ -359,7 +364,7 @@ class Cell:
                     anchor = meta['anchor'] = self.anchor()
                     actions = self.profile.timeline(self.tier.duration_s)
                     local = actions
-                    if emu.anchored:
+                    if self.waiter:
                         local = [a for a in actions if a[1] not in emulator.WAN_ACTIONS]
                         emu.start_anchored([a for a in actions if a[1] in emulator.WAN_ACTIONS], anchor['mono'])
                         anchored = True
