@@ -22,7 +22,7 @@ import re
 import statistics
 import sys
 
-from contrib import capture
+from contrib import capture, cpu
 from fabric.report import pct, r3
 
 SKMEM_DROPS = re.compile(r'skmem:\([^)]*\bd(\d+)\)')
@@ -30,6 +30,9 @@ NS = 1_000_000_000
 PCR_HZ = 27_000_000
 # Taps that stamp units on arrival, before any playout buffer: the absolute deadline applies to them.
 ARRIVAL_TAPS = ('raw',)
+VIEWER_LOG = re.compile(r'viewer\d+\.log')
+# An extra viewer received the stream when it got this share of the window.
+VIEWER_FLOOR = 0.9
 # A run whose window holds fewer input units than this share of what its seconds imply is short.
 SHORT_RUN = 0.9
 # A playout output's picture is on time up to this far behind the output's own live-edge delay.
@@ -576,12 +579,53 @@ def queue_fill(run):
     return out
 
 
+def restarts(path):
+    return sum(1 for line in path.read_text(errors='replace').splitlines() if '[harness]' in line and 'reconnecting' in line)
+
+
 def reconnections(run):
-    """Receiver restarts the lane's reconnect loop logged."""
-    n = 0
-    for p in run.glob('*.log'):
-        n += sum(1 for line in p.read_text(errors='replace').splitlines() if '[harness]' in line and 'reconnecting' in line)
-    return n
+    """Receiver restarts the lane's reconnect loop logged, the extra viewers' apart."""
+    return sum(restarts(p) for p in run.glob('*.log') if not VIEWER_LOG.fullmatch(p.name))
+
+
+def viewer_received(run, name):
+    """What a viewer received over its life: TS bytes, or a LOC viewer's video objects; None without a count."""
+    f = run / f'{name}.bytes'
+    if f.is_file():
+        text = f.read_text().strip()
+        return int(text) if text.isdigit() else None
+    total = None
+    for path in run.glob(f'{name}-analyze-*.csv'):
+        video = [r for r in rows(path) if 'video' in (r.get('track') or '') and (r.get('objects') or '').isdigit()]
+        final = [r for r in video if r['kind'] == 'summary']
+        total = (total or 0) + sum(int(r['objects']) for r in final or video)
+    return total
+
+
+def viewer_stats(run, meta, w0, w1, frames):
+    """The extra viewers: how many received the stream, which did not, and their restarts. Each must have received
+    VIEWER_FLOOR of what the window held, or of what the measured subscriber got when an impaired publisher hop
+    held both back: non-null TS bytes, or frames (`frames`, the LOC lane's metrics)."""
+    v = meta['viewers']
+    if frames is None:
+        held, got = (ts_counts(run, name, w0, w1)['packets'] * 188 for name in ('in', 'raw'))
+    else:
+        held = frames['frames']
+        got = held - frames['missing']
+    floor = max(1, int(VIEWER_FLOOR * min(held, got)))
+    received = {f'viewer{i}': viewer_received(run, f'viewer{i}') for i in range(2, v['n'] + 2)}
+    short = [name for name, n in received.items() if n is None or n < floor]
+    logs = [p for p in run.glob('*.log') if VIEWER_LOG.fullmatch(p.name)]
+    return dict(n=v['n'], received=v['n'] - len(short), short=short, unit='TS bytes' if frames is None else 'video frames',
+                floor=floor, least=min((n or 0 for n in received.values()), default=None),
+                restarts=sum(map(restarts, logs)), up_s=v.get('up_s'), late=bool(v.get('late')))
+
+
+def viewers_text(v):
+    if not v:
+        return ''
+    text = f", {v['received']}/{v['n']} viewers received the stream, {v['restarts']} viewer restarts"
+    return text + (f" (viewers up only {v['up_s']} s after the source)" if v['late'] else '')
 
 
 def protocol_stats(run, lane):
@@ -734,6 +778,9 @@ def analyze(run_dir):
     out = dict(label=meta['label'], lane=meta['lane'], variant=meta['variant'], profile=meta['profile_id'],
                repeat=meta['repeat'], placement=meta['placement'], source=meta['source']['tier'],
                seconds=meta['seconds'], budgets_ms=budgets, exit=meta.get('exit'))
+    c = cpu.compact(meta.get('cpu'))
+    if c:
+        out['cpu'] = c
     if w0 is None:
         out['error'] = 'the source tap saw nothing'
         out['verdict'] = 'FAIL'
@@ -783,15 +830,19 @@ def analyze(run_dir):
         out['clock_sync'] = sync
         out['clock_disturbed'] = out['clock_disturbed'] or sync['disturbed']
     out['analyser'] = analyser(run)
+    if (meta.get('viewers') or {}).get('n'):
+        out['viewers'] = viewer_stats(run, meta, w0, w1, out.get('frames'))
     out['verdict'] = verdict(out, main, meta)
     return out
 
 
 def verdict(out, main, meta):
-    """lan must read zero errors; other profiles only fail on no delivery."""
+    """lan must read zero errors; other profiles only fail on no delivery, to the measured subscriber or to an
+    extra viewer, and on viewers that were not up when the window opened."""
     frames = main.get('frames')
     delivered = (main.get('delay_ms') or {}).get('n') or (isinstance(frames, int) and frames > (main.get('missing') or 0))
-    if not delivered:
+    v = out.get('viewers')
+    if not delivered or v and (v['short'] or v['late']):
         return 'FAIL'
     if meta['profile_id'] == 'lan':
         clean = (main.get('pcr_missing', main.get('missing', 0)) == 0 and not (main.get('ts') or {}).get('cc_errors')
@@ -866,7 +917,7 @@ def line(s):
             text += f", pcap owd+D {scored(sp['pcr_units'])}"
         text += lossless(sc.get('pictures') or main.get('pictures'))
         text += started(s['outputs'])
-        return f'{text}{wire_txt}  {s["verdict"]}{flags}'
+        return f'{text}{wire_txt}{viewers_text(s.get("viewers"))}{cpu.text(s.get("cpu"))}  {s["verdict"]}{flags}'
     f = s.get('frames') or {}
     missing_n = f" ({f.get('missing', 0) + f.get('broken', 0)}/{f.get('frames')})" if f.get('frames') else ''
     abs_txt = f", owd+D {scored(f['late_or_lost_abs'])}" if f.get('late_or_lost_abs') else ''
@@ -874,7 +925,7 @@ def line(s):
             f"{(f.get('key_delay_ms') or {}).get('p50')}/{(f.get('key_delay_ms') or {}).get('p99')} ms, other "
             f"{(f.get('other_delay_ms') or {}).get('p50')}/{(f.get('other_delay_ms') or {}).get('p99')} ms, "
             f"late|lost@D {scored(f.get('late_or_lost_pct'), f.get('late_or_lost_n'), f.get('frames'))}{abs_txt}"
-            f"{wire_txt}  {s['verdict']}{flags}")
+            f"{wire_txt}{viewers_text(s.get('viewers'))}{cpu.text(s.get('cpu'))}  {s['verdict']}{flags}")
 
 
 def main(paths):

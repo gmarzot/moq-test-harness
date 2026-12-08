@@ -29,7 +29,9 @@ Results land in `results/contrib/<deployment>-<stamp>/<NNN>-<lane>-<profile>-<va
 with `suite.json` and `host.json` beside them. `results/` is ignored by git. Each run prints one
 line: delay, PCR loss and breaks at its first output (for a MoQT lane, the first playout buffer), late
 or lost at each D from raw arrivals when the lane has them, the anchor's offset over the one-way delay,
-the absolute score (for SRT, from the captures) and lossless pictures, each with its counts. A short run
+the absolute score (for SRT, from the captures) and lossless pictures, each with its counts, then the
+publisher, relay, subscriber and playout CPU in cores (and the extra viewers' delivery, restarts and CPU,
+see Many subscribers). A short run
 is flagged `SHORT` and warned about.
 
 ## Topology
@@ -63,6 +65,43 @@ the sender calling the receiver, as SRT's caller and listener do. The publisher'
 that hop.
 
 SRT and RIST are one hop either way.
+
+**Many subscribers.** `subscribers = N` in a test (default 1, up to 200) runs N − 1 extra viewers on
+each MoQT lane with a relay, each subscribing to the lane's track through it, to measure relay fan-out
+cost and the measured subscriber's delay at N viewers. Only the first subscriber feeds the output
+taps, the playout and the scores; the viewers discard what they receive.
+
+- They run in the relay's namespace and dial it on `127.0.0.1`, so their traffic never crosses the
+  impaired hop: in `first-mile` that is `dst`, beside the measured subscriber; in `last-mile`, `src`,
+  beside the publisher. They share that namespace's cores unless the docker deployment defines a
+  `viewers` node, whose `cpus` they take instead:
+
+  ```toml
+  [[nodes]]
+  name  = "viewers"
+  roles = ["viewers"]
+  cpus  = "12-15"     # required
+  ```
+
+- `viewer` picks the program: `moq2ts` (default), `moq2ts-receiver`, with its statistics in
+  `viewer<i>.json`; or `sub_media --ts-out -`, a Python process per viewer and so heavier. Their TS goes
+  to a byte counter (`viewer<i>.bytes`). `moq2ts-receiver` reads TS tracks on draft 18 only, so the LOC
+  lane and other `draft`s run `sub_media` viewers instead (LOC: `--analyze`, its report in
+  `viewer<i>-analyze-*.csv`).
+- Viewers start after the measured subscriber, 16 at a time, one container each (`viewer2` …
+  `viewerN`), and reconnect like it. The measurement window, and with it the fault timeline, opens
+  `join_s` after the source starts or 3 s after the last viewer is up, whichever is later; the fixture is
+  60 s longer to allow for it, and `join_s` in `meta.json` is the one used. A file source plays once, with
+  its events timed from its first datagram, so its window cannot wait: set `join_s` long enough.
+- **A run fails** when a viewer did not receive the stream, or when the viewers were up too late for the
+  window (`late`). Each viewer must have received 90 % of what the window held, or of what the measured
+  subscriber got when the publisher's hop held both back, in non-null TS bytes (LOC: video frames).
+- `summary.json` has `viewers`: `n`, `received`, `short` (the viewers that fell short), `floor` and
+  `least` (what each owed and the least any got, in `unit`), `restarts`, `up_s` and `late`. Viewer restarts
+  are not in `reconnections`, which counts the measured receiver's. `capture` writes no qlog for
+  viewers. `meta.json` records `viewers`: count, program (and why it differs from `viewer`), namespace, the
+  node whose cpus they use, and the URL. Lanes without a relay run none, and a test whose lanes have no
+  relay is rejected.
 
 ## Impairment
 
@@ -284,7 +323,8 @@ least 25 ms (more than the profile's slot), and `bandwidth` = 1.5 × the multipl
 the aiomoqt image, with `--cc-algo` from `relay_cc` (default `bbr`). The relay-admin sampler runs
 only for moqx. `relay = "none"` takes no `relay_cc`; its runs carry the variant key `relay=none`.
 
-**moq2ts** is built from pinned commits against moqxr v0.4.18, and the receiver against moq5.
+**moq2ts** is built from pinned commits (v1.4.0-rc5) against moqxr v0.4.25, and the receiver against moq5.
+That receiver reads the catalog aiomoqt 0.15 publishes.
 
 - **Carriage.** Transparent (`--transparent`, an alias of `--unmodified`): every source packet is
   forwarded unchanged, null packets included, so the output TS equals the source.
@@ -386,12 +426,28 @@ The input tap sits on the source group in `src`; output taps sit on the output g
 | cross traffic | iperf3 JSON per flow from the client (`cross-<event>.json`: per-second rate, retransmissions, cwnd, RTT) and the server |
 | relay | moqx admin counters, first to last sample (sent, losses, retransmissions, PTO, cwnd-blocked, pacer lag, RTT) |
 | publisher | moq2ts objects and SRT ingest loss and drops; aiomoqt `--stats-json`; SRT and RIST JSON statistics |
-| receiver | playout buffer depth against target, late packets, reconnections, socket drops (`ss -uamn`) |
+| receiver | playout buffer depth against target, late packets, reconnections (the measured receiver's), socket drops (`ss -uamn`) |
 | analyser | `tsp -I ip <out> -P continuity -P pcrverify -O drop` on the main output |
 | clock | 1 ms timer probe in `src` and `dst`: pauses, and wall-clock steps |
+| CPU | each container's CPU time over the window, from its cgroup v2 `cpu.stat`, and cores used (CPU seconds / window seconds), per container and per role |
 
 - **Window.** The measurement window opens `join_s` after the first source datagram, for `seconds`
   (for a file source, to the file's last datagram).
+- **CPU.** One host-side shell reads every container's `cpu.stat` as the window opens and again as it
+  closes (or the source ends): the systemd driver's `system.slice/docker-<id>.scope`, else the
+  cgroupfs driver's `docker/<id>`, else `docker exec <container> cat /sys/fs/cgroup/cpu.stat`. Roles:
+  `publisher` (sender stage, ingest included), `relay`, `subscriber` (the receiver), `playout`, `viewers`,
+  `source`, `probes` (taps, analyser, samplers, captures) and `cross`. The window is timed on the host's
+  uptime, which a clock step does not move.
+  - `playout` is the harness's own PCR-locked stage on MoQT lanes, writing every output; SRT and RIST have
+    none. With `sub_media` it has its own container. `moq2ts-receiver` pipes into it inside `moq2ts-rcv`, so
+    that lane's `subscriber` holds both, marked `includes: "playout"`, and the run line says so: don't
+    compare it with another lane's subscriber.
+  - `meta.json` has `cpu: {available, window_s, methods, procs: {name: {role, usage_s, user_s, system_s,
+    cores, includes?}}, roles: {role: {usage_s, cores, n, includes?}}}`; a container started inside the
+    window counts from zero and is marked `late`, one gone by the end is marked `missing`. `summary.json`
+    has `cpu: {window_s, cores: {role: cores}, includes?, viewers: {n, max}}`. VM deployments record
+    `cpu: {available: false, reason}`.
 - **Two scores.** The anchor-relative score measures each unit against the least-delayed unit 3 to 5 s
   into the run, as a playout locked at the live edge would; a sender that carries a standing backlog
   moves that edge, and the score hides the backlog. The absolute score measures against the one-way
