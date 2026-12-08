@@ -351,6 +351,23 @@ class PeerSession(unittest.TestCase):
         self.assertEqual(v["session r2-r3: r2 sees r3's node_id and contact as r3 reports them"], 'SKIP')
         self.assertEqual(v["session r2-r3: r3 sees r2's node_id and contact as r2 reports them"], 'PASS')
 
+    def test_a_relay_that_did_not_answer_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.write(Path(tmp))
+            (Path(tmp) / 'sessions-r2.json').write_text(json.dumps(session_doc(None)))
+            v = {k: x['status'] for k, x in verdicts(Path(tmp)).items()}
+        self.assertEqual(v['session r1-r2: both ends connected'], 'FAIL')
+        self.assertEqual(v["session r1-r2: r1 sees r2's node_id and contact as r2 reports them"], 'FAIL')
+        self.assertEqual(v["session r2-r3: r2 sees r3's node_id and contact as r3 reports them"], 'FAIL')
+
+    def test_an_adapter_without_peer_state_skips(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.write(Path(tmp))
+            doc = session_doc(None, peers_skipped='x: peer state', identity_skipped='x: node identity')
+            (Path(tmp) / 'sessions-r2.json').write_text(json.dumps(doc))
+            v = {k: x['status'] for k, x in verdicts(Path(tmp)).items()}
+        self.assertEqual({v[k] for k in v if k.startswith('session r1-r2')}, {'SKIP'})
+
     def test_wrong_origin_and_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.write(Path(tmp), r2_origin='dialed')
@@ -510,6 +527,41 @@ class PeerVerbs(unittest.TestCase):
         self.assertEqual(v['peer.add r1-r3: refused'], 'FAIL')
         self.assertEqual(v['peer.restart r1-r3: accepted'], 'SKIP')
         self.assertFalse(any(k.startswith('peer.metric') for k in v))
+
+
+    def test_no_answer_is_not_a_refusal(self):
+        for status in (0, None, 500, 503):
+            row = report.event_status([dict(verb='peer.add', on='r1', peer='r2', accept=False, status=status)])[0]
+            self.assertEqual(row['status'], 'FAIL', status)
+
+    def test_nothing_after_the_event_is_not_hitless(self):
+        # The stream ends with the relay at 110 s: nothing sent afterwards, so nothing lost.
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            write_meta(folder)
+            write_stream(folder, {'sub-r3': (0, 100)}, n=100)
+            events = [dict(verb='peer.add', on='r1', peer='r2', accept=False, status=409, t0=t0, t1=t0 + 0.1,
+                           expect=expect, label=label)
+                      for t0, expect, label in ((105.0, 'hitless', 'alive'), (112.0, 'hitless', 'dead'),
+                                                (124.0, 'group-loss', 'dead'))]
+            (folder / 'faults.jsonl').write_text('\n'.join(json.dumps(e) for e in events) + '\n')
+            v = {k: x['status'] for k, x in verdicts(folder).items()}
+        self.assertEqual(v['sub-r3 peer.add r1-r2 (alive): hitless'], 'PASS')
+        self.assertEqual(v['sub-r3 peer.add r1-r2 (dead): hitless'], 'FAIL')
+        self.assertEqual(v['sub-r3 peer.add r1-r2 (dead): group-loss'], 'FAIL')
+
+    def test_laps_tells_a_refusal_from_no_answer(self):
+        fab = mock.Mock()
+        answers = {200: (0, {'results': {'add-peer': {'action': 'added'}}}),
+                   400: (1, {'results': {'add-peer': {'error': {'message': 'duplicate peer 10.0.0.2:33434'}}}})}
+        for status, (rc, doc) in answers.items():
+            fab.sidecar_exec.return_value = dict(t0=1, t1=2, rc=rc, out=json.dumps(doc))
+            self.assertEqual(laps.Laps().call(fab, 'r1', 'add-peer', '10.0.0.2:33434')['status'], status)
+        for rc, out in ((1, ''), (1, '{}'), (124, '')):
+            fab.sidecar_exec.return_value = dict(t0=1, t1=2, rc=rc, out=out)
+            self.assertEqual(laps.Laps().call(fab, 'r1', 'peers')['status'], 0)
+        with self.assertRaises(Unsupported):
+            laps.Laps().peer_add(fab, 'r1', 'r2', host='http://192.0.2.10/fabric')
 
 
 class BothWays(unittest.TestCase):

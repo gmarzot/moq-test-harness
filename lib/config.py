@@ -157,8 +157,8 @@ class Fabric:
         self.threads = data.get('threads', 2)
         self.check_interval_ms = data.get('check_interval_ms', 5000)
         self.draft = data.get('draft', 18)
-        self.aiomoqt = data.get('aiomoqt', '0.15.0rc1')
-        self.aiopquic = data.get('aiopquic', '0.8.0rc1')
+        self.aiomoqt = data.get('aiomoqt', '0.15.0rc4')
+        self.aiopquic = data.get('aiopquic', '0.8.0rc3')
         self.lab_image = data.get('lab_image') or f'moqbench-lab:{self.aiomoqt}-{self.aiopquic}'
         self.stack_dir = data.get('stack_dir', 'moqbench-fabric')
         self.client_python = data.get('client_python', 'Projects/aiomoqt/.venv/bin/python')
