@@ -1,0 +1,3 @@
+description = "Peer sessions once the links are up: on each link, both ends connected, the end the harness chose dialed and the other accepted, a round trip measured and the peer identified at both ends, and the node id and contact each end shows for its peer equal to what the peer reports of itself."
+mode     = "sessions"
+settle_s = 5

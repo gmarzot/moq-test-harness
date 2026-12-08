@@ -1,4 +1,4 @@
-description = "Example: a mixed fabric (moqx, LAPS, moqx in a triangle, with aiomoqt peer nodes) at MoQT draft 18. Steady delivery, namespace propagation and subscribe setup, path changes through each relay's control API, and datagrams from and through the LAPS relay."
+description = "Example: a mixed fabric (moqx, LAPS, moqx in a triangle, with aiomoqt peer nodes) at MoQT draft 18. Steady delivery, namespace propagation and subscribe setup, path changes through each relay's control API, datagrams from and through the LAPS relay, then config validation on the moqx relays, peer sessions, announcement delivery, subscribes that race the announcement, peer verbs and their refusals, a restart of the LAPS relay with traffic both ways, publishers on drafts 16 and 22 with draft-18 subscribers, and an empty track name."
 requires    = { relay = 3, subscriber = 1 }
 
 [[test]]
@@ -41,4 +41,71 @@ type     = "fabric"
 scenario = "datagram-through-transit-control"
 topology = "full"
 seconds  = 30
+draft    = 18
+
+[[test]]
+type     = "fabric"
+scenario = "config-check"
+topology = "full"
+seconds  = 60
+draft    = 18
+
+[[test]]
+type     = "fabric"
+scenario = "peer-session"
+topology = "full"
+seconds  = 20
+draft    = 18
+
+[[test]]
+type     = "fabric"
+scenario = "announce-delivery"
+topology = "full"
+seconds  = 30
+draft    = 18
+
+[[test]]
+type     = "fabric"
+scenario = "subscribe-race"
+topology = "full"
+seconds  = 60
+draft    = 18
+
+[[test]]
+type     = "fabric"
+scenario = "peer-verbs"
+topology = "full"
+seconds  = 125
+draft    = 18
+
+[[test]]
+type     = "fabric"
+scenario = "relay-restart-both-ways"
+topology = "full"
+seconds  = 45
+draft    = 18
+
+[[test]]
+type      = "fabric"
+scenario  = "cross-draft"
+topology  = "full"
+seconds   = 30
+draft     = 18
+pub_draft = 16
+suffix    = "16-18"
+
+[[test]]
+type      = "fabric"
+scenario  = "cross-draft"
+topology  = "full"
+seconds   = 30
+draft     = 18
+pub_draft = 22
+suffix    = "22-18"
+
+[[test]]
+type     = "fabric"
+scenario = "empty-track-name"
+topology = "full"
+seconds  = 60
 draft    = 18

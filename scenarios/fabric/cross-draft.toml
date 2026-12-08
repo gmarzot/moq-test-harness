@@ -1,0 +1,6 @@
+description = "Steady delivery with the publisher and the subscribers on different MoQT drafts (the test's pub_draft and sub_draft): one publisher on the ingest relay, one subscriber on every relay. Each relay a client connects to must take that client's draft."
+mode        = "stream"
+publisher   = "ingest"
+subscribers = ["all"]
+sub_start_s = 2
+peering_poll_s = 5

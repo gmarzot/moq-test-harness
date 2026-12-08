@@ -1,0 +1,20 @@
+description = "The transit relay stopped (SIGTERM) and started 10 s later with traffic in both directions: a publisher on the ingest relay and one on the egress relay, each track received on both. Per event and subscriber, the outage, the objects lost and whether delivery recovers without the client reconnecting; a subscriber whose publisher's relay restarts is SKIP."
+mode           = "stream"
+publisher      = "ingest"
+back_publisher = "egress"
+subscribers    = ["ingest", "egress"]
+sub_start_s    = 2
+peering_poll_s = 5
+
+[[event]]
+at_s    = 15
+verb    = "node.stop"
+on      = "transit"
+expect  = "recovers"
+grace_s = 5
+
+[[event]]
+at_s   = 25
+verb   = "node.start"
+on     = "transit"
+expect = "recovers"

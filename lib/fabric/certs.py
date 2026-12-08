@@ -6,8 +6,26 @@ for `days`, with the node's name, <name>.fabric.test and its addresses as SANs.
 import datetime
 from pathlib import Path
 import subprocess
+import tempfile
 
 DAYS = 30
+# openssl ca, which can date a certificate in the past.
+EXPIRED_CA = """[ca]
+default_ca = testbed
+[testbed]
+database = index.txt
+new_certs_dir = .
+serial = serial
+default_md = sha256
+policy = any
+unique_subject = no
+[any]
+commonName = supplied
+[leaf]
+basicConstraints = CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = serverAuth,clientAuth
+"""
 
 
 def run(*args, cwd):
@@ -57,4 +75,22 @@ def ensure_leaf(folder, name, addresses, days=DAYS):
         '-days', str(days), '-sha256', '-extfile', ext.name, '-out', pem.name, cwd=folder)
     key.chmod(0o600)
     (folder / f'{name}.csr').unlink()
+    return pem, key
+
+
+def expired_leaf(folder, name):
+    """<folder>/<name>.pem and .key: a leaf from the testbed CA whose validity ended in 2020."""
+    folder = Path(folder).resolve()
+    ensure_ca(folder)
+    pem, key = folder / f'{name}.pem', folder / f'{name}.key'
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        (Path(tmp) / 'ca.cnf').write_text(EXPIRED_CA)
+        (Path(tmp) / 'index.txt').write_text('')
+        (Path(tmp) / 'serial').write_text('01\n')
+        run('req', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-keyout', str(key),
+            '-out', 'leaf.csr', '-subj', f'/CN={name}', cwd=tmp)
+        run('ca', '-batch', '-config', 'ca.cnf', '-cert', str(folder / 'ca.pem'), '-keyfile', str(folder / 'ca.key'),
+            '-in', 'leaf.csr', '-out', str(pem), '-startdate', '20200101000000Z', '-enddate', '20200102000000Z',
+            '-extensions', 'leaf', '-notext', cwd=tmp)
+    key.chmod(0o600)
     return pem, key

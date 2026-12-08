@@ -65,9 +65,12 @@ A per-testbed CA and one EC P-256 leaf per relay are made with openssl under the
 ignored `.testbed/fabric/<deployment>/certs/`. Each relay's certificate directory
 is writable by the relay.
 
-For moqx, every listener offers drafts 16 and 18, the cache is on, the admin
-server binds 127.0.0.1:8000, peering listens on UDP 33434, `node_id` is the node
-name, and MoQ Cluster is not configured.
+For moqx, every listener offers drafts 16, 18 and 22, the cache is on, the admin
+server binds 127.0.0.1:8000, `peering.method` is `fabric` with the node in a
+top-level `fabric` block, peering listens on UDP 33434, `node_id` is the node
+name, and MoQ Cluster is not configured. `bin/moqx-peering-build.sh` applies the
+local patches in the ignored `patches/local/moqx-peering/`; set `PATCH_DIR` to an
+empty folder to build without them.
 
 ## Scenarios
 
@@ -82,7 +85,11 @@ seconds  = 165
 ```
 
 Test keys: `object_size`, `rate`, `group_size` (default 1000 B, 30/s, 30 per
-group), `draft`, `peering_poll_s`, `slo_ms`, `links` (custom), `suffix`, `note`.
+group), `draft`, `pub_draft` and `sub_draft` (the publishers' and the
+subscribers' MoQT draft, by default `draft`), `pub_ns` (overrides the
+scenario's), `peering_poll_s`, `slo_ms`, `links` (custom), `suffix`, `note`. A
+relay that takes only some drafts (LAPS: 18) refuses the run when a client of
+another draft connects to it.
 
 | scenario | measures | verdicts |
 |---|---|---|
@@ -104,30 +111,51 @@ group), `draft`, `peering_poll_s`, `slo_ms`, `links` (custom), `suffix`, `note`.
 | `relay-restart`, `relay-restart-kill` | the transit, egress and ingest relay stopped (or killed) and started again in turn, a reference subscriber on every relay | per event and subscriber: outage, loss and `recovers` (delivery resumes without the client reconnecting); a subscriber on the restarted relay, and every subscriber when the publisher's relay restarts, is SKIP |
 | `namespace-tuples` | two publishers on the ingest relay whose namespaces concatenate alike (`<ns>/a/bc`, `<ns>/ab/c`, object sizes 300 B apart), then a subscriber to each on every relay | each subscriber receives only its own track (by object size) |
 | `fetch-peer` | a joining FETCH (aiomoqt's join example) on the publisher's relay and on every other relay, while a subscriber on the publisher's relay keeps the publisher sending | FETCH_OK on the publisher's relay; across peering, `expect_across = "fail"` reports a refusal as XFAIL and a success as XPASS |
+| `config-check` | the relay's config validator (`moqx validate-config`) run in its image, once per image, on the rendered config and on variants: `peering.method` fabric without the `fabric` block, the block with `cluster.enabled: true`, the cluster method or no method with the block, an expired certificate, `check_interval_ms` 1000, a URL as a peer host, a duplicate peer, a localhost peer on the node's own listen port, and a key readable by its group; then the image started beside the relay with no `peering` block, and its `/peering`, add-peer, remove-peer and restart-peer | per case: the stock config loads, the group-readable key loads with its warning, every other variant is refused with its reason in the output; the node without `peering` reports `method: cluster` and answers each POST 409; a relay with no validator (LAPS, aiomoqt-relay) is SKIP |
+| `peer-session` | each relay's peer sessions and its own identity, read through its control API once the links are up | per link: both ends `connected`, the end the harness chose `dialed` and the other `accepted`, `srtt_us` above 0 and the peer identified at both ends; per end: the peer's node id and contact as that end shows them equal the peer's own; what a relay does not report is SKIP, and a relay that does not answer is FAIL |
+| `announce-delivery` | a discovery client (`remote/fabric/discover.py`: SUBSCRIBE_NAMESPACE, and SUBSCRIBE_TRACKS from draft 18) on every relay, then on the ingest relay a PUBLISH_NAMESPACE publisher (`<ns>/namespace`) and a PUBLISH publisher (`<ns>/track`); after they end, a late discovery client on every relay | each client told of the namespace and of the track, with the time from each announcement; each late client told of nothing under the run's namespace (names announced back between relays would keep each other alive; an echo the relay de-duplicates is not visible to clients) |
+| `subscribe-race` | subscribers on every relay but the publisher's started 4 s before the publisher; they leave at 30 s while it keeps sending | each subscriber gets every object from its first, with the time from the announcement to its first object; the links carry the track while subscribers run and carry nothing after the last left. Run with the test's `pub_ns = true` for a PUBLISH_NAMESPACE publisher |
+| `peer-verbs` | on a triangle, the ingest relay removes, adds back, restarts and re-prices its egress peer, removes it again, then adds a peer already present, removes the absent one and adds a peer whose host is a URL | per event: accepted (2xx) or refused (4xx, or a LAPS error result) as the event's `accept` says, and no answer fails either; `recovers` after each accepted change, `hitless` across each refusal |
+| `relay-restart-both-ways` | the transit relay of a line stopped and started, with a publisher on the ingest relay and one on the egress relay (`back_publisher`) and both tracks received on both | per direction, event and subscriber: `recovers`, as in `relay-restart` |
+| `cross-draft` | steady delivery with the test's `pub_draft` and `sub_draft` | every subscriber gets every object once |
+| `empty-track-name` | a track with an empty name, announced with PUBLISH_NAMESPACE and PUBLISH, a subscriber on every relay; the egress relay stopped and started, then a new subscriber on it | each subscriber complete from its first object, the one after the restart included |
 
 The gate for an audience: over its steady samples (from the first at the full
 population to three before the end), at least 95% have the full population,
 at least 90% of the expected receive rate and a p90 at or under the test's
 `slo_ms` (default 500), and load_sim exits 0.
 
-Scenario keys: `mode` (`stream`, `setup`, `media`, `fetch` or `tuples`), `publisher`, `subscribers`
-(`["all"]` or node names and roles), `pub_ns`, `sub_start_s`, `peering_poll_s`,
-`state_poll_ms`, `netdev_s`, `settle_s`, `gap_s`, `warm_s`, `cold_order`,
-`namespace_check`, `datagram` (the publisher sends ObjectDatagrams),
-`audio_frames_per_group` (media), `fetch_history` and `expect_across` (fetch),
-`[[event]]` tables (an event may carry a `label` for the report), and
-`[[population]]` tables (`edge`: a node, a role or `each`; `subs`;
-`subs_per_proc`) for load_sim audiences on the load hosts.
+Scenario keys: `mode` (`stream`, `setup`, `media`, `fetch`, `tuples`,
+`announce`, `sessions` or `config`), `publisher`, `subscribers` (`["all"]`,
+`["others"]` for every relay but the publisher's, or node names and roles),
+`pub_ns` (`true` announces the namespace only, `"both"` the namespace and the
+track), `track` (the track name, by default `probe`; it may be empty),
+`sub_start_s`, `peering_poll_s`, `state_poll_ms`, `netdev_s`, `settle_s`,
+`gap_s`, `warm_s`, `late_s` (announce), `cold_order`, `namespace_check`,
+`datagram` (the publisher sends ObjectDatagrams), `audio_frames_per_group`
+(media), `fetch_history` and `expect_across` (fetch), `[[event]]` tables (an
+event may carry a `label` for the report), and `[[population]]` tables (`edge`:
+a node, a role or `each`; `subs`; `subs_per_proc`) for load_sim audiences on
+the load hosts.
 
-Stream scenarios may also name subscribers and path expectations:
+`announce` runs discovery clients and two publishers (see `announce-delivery`),
+`sessions` reads each relay's peer sessions and identity `settle_s` after the
+links are up, and `config` runs each relay image's config validation; the
+last two start no clients.
+
+Stream scenarios may also start the publisher at `pub_start_s` (default 0)
+and end the reference subscribers at `sub_stop_s` (default two seconds before
+the end), run a second publisher on `back_publisher` (a node or role) whose
+track (namespace `<ns>-back`) every subscriber relay also receives as
+`back-<node>`, and name subscribers and path expectations.
 
 - `[[subscriber]]`: `name`, `on` (a node or role) and `expect` (`complete`,
   the default, or `none`). `sub.*` events start and end it; it runs as
   `sub-<name>`. Its loss is counted over the time it ran: `complete` passes
   when it received every object from its first to its last, once. Events are
   analysed for a named subscriber only while it runs.
-- `[[expect_path]]`: `node`, a window `from_s`-`to_s` (seconds from the
-  publisher's start), `label`, and one or more of `carries` (the relay sends the
+- `[[expect_path]]`: `node`, a window `from_s`-`to_s` (seconds from the run
+  start), `label`, and one or more of `carries` (the relay sends the
   track to a peer at half its rate or more), `subscribed` (it holds a fabric
   subscribe for the track, its own or one it forwards) and `own_subscribe` (its
   own, for local viewers), each `true` or `false`. They are read from the
@@ -135,6 +163,9 @@ Stream scenarios may also name subscribers and path expectations:
   sent to peers for aiomoqt-relay, data streams open on peer sessions for moqx.
   Where the state cannot tell (LAPS, whose state is not polled), `carries` comes
   from the relay's link send rates; a state nothing reports is SKIP.
+- `[[expect_links]]`: a window `from_s`-`to_s`, `label`, and `carries`: whether
+  any relay sends the track to a peer at half its rate or more, from the link
+  counters alone.
 
 `[expect_remote]` marks a known defect: when the publisher's relay runs
 `publisher_adapter`, subscribers on every other relay are expected to fail
@@ -144,12 +175,13 @@ the expectation gets updated.
 
 ## Faults
 
-An event is `at_s` seconds from the publisher's start, a verb, and nodes by name
-or role (`ingest`, `egress`, `transit`):
+An event is `at_s` seconds from the run start (the publisher's start unless
+`pub_start_s` delays it), a verb, and nodes by name or role (`ingest`,
+`egress`, `transit`):
 
 | verb | arguments | does |
 |---|---|---|
-| `peer.add`, `peer.remove`, `peer.restart` | `on`, `peer` | through the adapter, from `on` toward `peer` |
+| `peer.add`, `peer.remove`, `peer.restart` | `on`, `peer`, `host` (`peer.add`) | through the adapter, from `on` toward `peer`, or toward `host` instead of the peer's address |
 | `peer.metric` | `on`, `peer`, `metric` | the session metric `on` uses for `peer` |
 | `link.impair` | `on`, `peer`, `netem`, `direction` | `tc netem` on the link's interfaces: both ends, or only `on`'s or `peer`'s sending side |
 | `link.down`, `link.clear` | `on`, `peer`, `direction` | 100% loss on the link; remove its impairment |
@@ -160,15 +192,18 @@ or role (`ingest`, `egress`, `transit`):
 
 The same verbs are commands: `moqbench fabric peer|link|node <deployment> ...`.
 Each applied event records host-clock times bracketing it in `faults.jsonl`. An
-event `expect` sets that event's verdict: `hitless` (no loss, no duplicates),
+event `expect` sets that event's verdict, which needs objects after the event:
+`hitless` (no loss, no duplicates),
 `group-loss` (at most one group lost, no duplicates), `no-gap` (hitless, and no
 inter-arrival gap over `max_gap_ms`, by default twice the object interval) or
 `bounded-gap` (delivery resumed within `max_gap_ms`, which it needs) or
 `recovers` (delivery resumed without a reconnect, for each subscriber that was
-receiving; on a node event, a subscriber of the restarted relay or of the
+receiving; on a node event, a subscriber of the restarted relay or of its
 publisher's relay is SKIP). `subs` limits the verdict to the named subscribers
 it lists. Delivery that stops for good while the publisher still sends has no
-recovery.
+recovery. A peer.* event's `accept` (`true` or `false`) adds a verdict on its
+answer: accepted is a 2xx status, refused a 4xx or a LAPS error result, and no
+answer fails either; an adapter that lacks the verb is SKIP.
 `moqbench fabric check` lists impairments left on any relay namespace and
 `--clear` removes them; every run checks before it ends and clears what it finds.
 A static link delay is not counted as left over: on a delayed link, `link.impair` without its own
@@ -201,11 +236,16 @@ object IDs.
   The summary also reports each directed link's mean send rate.
 - **Setup**: connect to SUBSCRIBE_OK and connect to first object, from the
   subscriber's own output.
+- **Announcements**: each discovery client's JSON lines (`ready`, `namespace`,
+  `publish`, `namespace-done`, `error`), timed against the publisher's own
+  PUBLISH_NAMESPACE or PUBLISH as it logs writing it.
 
 A run folder holds the client logs, `faults.jsonl`, the pollers' JSONL (a body is
 stored only when it changed; `poll-net-*` holds interface counters), each relay's log and final `/peering` and
 `/state`, the rendered stack, `meta.json` (images, versions, addresses) and
-`summary.json` from `./bin/fabric-report.py`.
+`summary.json` from `./bin/fabric-report.py`. A `sessions` run adds
+`sessions-<node>.json`; a `config` run adds `config-check.json`, each case's exit
+status and output.
 
 Polling a relay's control API is not free and can change what it measures:
 `peering_poll_s` sets the rate, and the steady scenario polls every 5 s.
@@ -220,7 +260,7 @@ is three relays, two load hosts and a reference host.
 
 ```bash
 ./bin/moqbench up <deployment>                             # Terraform: relays, load hosts, reference host
-AIOMOQT_VERSION=0.15.0rc1 TOOLS=aiomoqt RELAYS=none ./bin/testbed-provision.sh
+AIOMOQT_VERSION=0.15.0rc4 TOOLS=aiomoqt RELAYS=none ./bin/testbed-provision.sh
 ./bin/testbed-tune.sh                                      # every relay, client and probe
 ./bin/testbed-chrony.sh                                    # the reference host as everyone's time source
 ./bin/bw-baseline.sh                                       # every node to relay 1, then every relay pair
@@ -398,10 +438,14 @@ after a restart; in the ingest rotation the ingest relay restarts last.
 
 `lib/fabric/adapter.py` is the relay-neutral interface: render a node's config
 and container (and a control sidecar when it needs one), report readiness, add,
-remove, restart and re-price a peer, and read peer state, namespaces, raw state
-and metrics. A verb the relay lacks raises `Unsupported` and the event is
-reported as skipped. `lib/fabric/moqx_peering.py` implements it for moqx,
-`lib/fabric/laps.py` for LAPS and `lib/fabric/aiomoqt_relay.py` for aiomoqt-relay.
+remove, restart and re-price a peer, and read peer state, the node's own
+identity, namespaces, raw state and metrics; a relay with a config validator
+also gives the config variants it must refuse and its other peering method. A
+verb the relay lacks raises `Unsupported` and the event is reported as skipped.
+A node's identity is moqx's `/peering` top level, aiomoqt-relay's
+`/moq-fabric` node id and label, and LAPS's node id and relay id.
+`lib/fabric/moqx_peering.py` implements it for moqx, `lib/fabric/laps.py` for
+LAPS and `lib/fabric/aiomoqt_relay.py` for aiomoqt-relay.
 
 ## Limits
 
