@@ -29,7 +29,7 @@ SCENARIO_KEYS = {'description', 'mode', 'publisher', 'subscribers', 'pub_ns', 's
                  'state_poll_ms', 'settle_s', 'gap_s', 'warm_s', 'cold_order', 'namespace_check', 'netdev_s',
                  'event', 'population', 'audio_frames_per_group', 'fetch_history', 'expect_across', 'datagram',
                  'expect_remote', 'subscriber', 'expect_path', 'pub_start_s', 'sub_stop_s', 'expect_links',
-                 'back_publisher', 'track', 'late_s', 'video', 'relay_events'}
+                 'back_publisher', 'track', 'late_s', 'rendezvous_s', 'video', 'relay_events'}
 EXPECT_REMOTE_KEYS = {'publisher_adapter', 'expect', 'defect'}
 POPULATION_KEYS = {'edge', 'subs', 'subs_per_proc'}
 SUBSCRIBER_KEYS = {'name', 'on', 'expect'}
@@ -108,7 +108,7 @@ def load_scenario(name):
         if not isinstance(data.get(key, False), bool):
             raise config.ConfigError(f'{where}: {key} must be true or false')
     stream_only = [k for k in ('subscriber', 'expect_path', 'expect_links', 'back_publisher', 'pub_start_s',
-                               'sub_stop_s', 'video', 'relay_events') if data.get(k)]
+                               'sub_stop_s', 'rendezvous_s', 'video', 'relay_events') if data.get(k)]
     if stream_only and data['mode'] != 'stream':
         raise config.ConfigError(f'{where}: {", ".join(stream_only)} need mode = "stream"')
     if data.get('pub_ns', False) not in (True, False, 'both'):
@@ -120,8 +120,9 @@ def load_scenario(name):
             raise config.ConfigError(f'{where}: {key} must be seconds from the run start')
     if 'sub_stop_s' in data and data['sub_stop_s'] <= data.get('sub_start_s', 2):
         raise config.ConfigError(f'{where}: sub_stop_s must come after sub_start_s')
-    if 'late_s' in data and not seconds(data['late_s'], positive=True):
-        raise config.ConfigError(f'{where}: late_s must be seconds above 0')
+    for key in ('late_s', 'rendezvous_s'):
+        if key in data and not seconds(data[key], positive=True):
+            raise config.ConfigError(f'{where}: {key} must be seconds above 0')
     if not isinstance(data.get('back_publisher', ''), str):
         raise config.ConfigError(f'{where}: back_publisher must name a relay or a role')
     for key in ('event', 'population', 'subscriber', 'expect_path', 'expect_links'):
@@ -264,8 +265,11 @@ class Run:
         return argv + announce + (['-D'] if self.scen.get('datagram') else []) + list(extra)
 
     def sub_argv(self, node, seconds, ns=None, where=None):
+        """sub_bench on node; with rendezvous_s its SUBSCRIBE carries RENDEZVOUS_TIMEOUT, which draft 18 added."""
+        wait = self.scen.get('rendezvous_s')
         return [*self.tool('aiomoqt.tools.sub_bench'), self.fab.client_url(node, where), '-k', '--draft', self.sub_draft,
-                '-N', ns or self.ns, '-T', self.track, '-t', int(seconds), '-i', 1, '--log', 'data=trace']
+                '-N', ns or self.ns, '-T', self.track, '-t', int(seconds), '-i', 1, '--log', 'data=trace',
+                *(['--rendezvous-timeout', wait] if wait and int(self.sub_draft) >= 18 else [])]
 
     def discover_argv(self, node, seconds):
         return [self.fab.python, f'{self.fab.bin_dir}/discover.py', self.fab.client_url(node), '-k',

@@ -88,7 +88,9 @@ class Scenarios(unittest.TestCase):
                      ('mode = "stream"\n[[expect_links]]\nfrom_s = 1\nto_s = 2\ncarries = true\nnode = "r1"\n',
                       'unknown'),
                      ('mode = "setup"\nback_publisher = "egress"\n', 'need mode = "stream"'),
-                     ('mode = "announce"\nlate_s = 0\n', 'late_s'))
+                     ('mode = "announce"\nlate_s = 0\n', 'late_s'),
+                     ('mode = "stream"\nrendezvous_s = 0\n', 'rendezvous_s'),
+                     ('mode = "setup"\nrendezvous_s = 10\n', 'need mode = "stream"'))
             for text, msg in cases:
                 path.write_text(text)
                 with self.subTest(msg=msg), mock.patch.object(config, 'need', lambda kind, names, root=None: path), \
@@ -496,8 +498,11 @@ class SubscribeRace(unittest.TestCase):
         self.assertEqual([n for n, _ in launched], ['sub-r2', 'sub-r3', 'pub'])
         d = dict(launched)
         self.assertEqual((arg(d['sub-r2'], '-t'), arg(d['pub'], '-t')), (30, 61))
+        self.assertEqual(arg(d['sub-r2'], '--rendezvous-timeout'), 10)
         run = fabric_run('subscribe-race', pub_ns=True)
         self.assertIn('--pub-ns', dict(drive(run, 'stream'))['pub'])
+        for run in (fabric_run('subscribe-race', sub_draft=16), fabric_run('steady')):
+            self.assertNotIn('--rendezvous-timeout', run.sub_argv('r2', 10))
 
     def test_links_stop_carrying(self):
         with tempfile.TemporaryDirectory() as tmp:
