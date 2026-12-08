@@ -484,7 +484,7 @@ the run and are not compressed. On a remote Docker host or a VM the collected or
 **Command.**
 
 ```bash
-./bin/moqbench contrib regrade <results or run folder> ... [--budget-ms N ...] [--clock cadence|pes|both]
+./bin/moqbench contrib regrade <results or run folder> ... [--budget-ms N ...] [--clock cadence|pes|both|last_ts|all]
                                                            [--keep-ts | --delete-ts]
 ```
 
@@ -501,11 +501,13 @@ live-edge delay + 50 ms after the source sent the picture's last coded TS. That 
 
 - A held output has no minimum budget. SRT's minimum is the lowest latency in an `srt_latency_ms` sweep
   that still delivers everything: no TS missing and every picture exact on its own schedule.
-- To set MoQT beside an SRT run at the same delay, regrade MoQT with `--budget-ms` at that run's
-  `limit_ms`. A budget counts from the start of a picture and the held rule from its last TS, so MoQT
-  still has the picture's own sending time less.
-- A held output's figures against the source's clock, as regrade gave them before it graded held outputs
-  apart, are in `regrade.json` as `buffer_included`.
+- **Between a held and an arrival output use the `last_ts` clock** (*exact (last TS)* in `regrade.md`, beside
+  *exact (own schedule)*): both count from the source's last TS of the picture. MoQT's deadline at owd + D is
+  when SRT at latency D releases that TS; the held rule allows 50 ms more. Regrade MoQT with `--budget-ms`
+  at the SRT run's `limit_ms` and the two rules are the same. `cadence` and `pes` count from the picture's
+  start, so they also charge it its own sending time.
+- A held output's figures on `cadence` and `pes`, its buffer's delay included, are in `regrade.json` as
+  `buffer_included`. Don't compare them with an arrival output's.
 
 **Rules.**
 
@@ -526,7 +528,8 @@ live-edge delay + 50 ms after the source sent the picture's last coded TS. That 
   on time at budget B when delivered with lag ≤ B.
 - **Clocks.** A picture starts, on **cadence** (its presentation slot), at anchor + (PTS − PTS₀) /
   90 kHz, where the anchor is the offer time of the first coded TS of the scope's first picture and
-  PTS₀ its PTS (PTS wrap handled); on **pes**, at the offer time of its own first coded TS. Its
+  PTS₀ its PTS (PTS wrap handled); on **pes**, at the offer time of its own first coded TS; on
+  **last_ts**, at the offer time of its last, when the source has sent all of it. Its
   deadline at B is start + B, and its bytes are on time when every coded TS arrived by then.
 - **Pictures without a PTS** are decoded and graded like the others. They have no presentation slot, so
   on cadence they start at their offer time; `no_pts` counts them, and the printed line and `regrade.md`
@@ -567,7 +570,7 @@ live-edge delay + 50 ms after the source sent the picture's last coded TS. That 
 | `decode` | seconds, decodes run, reference decode errors |
 
 Each folder argument gets `regrade.md`: a row per run (TS missing / in scope; for an arrival output,
-exact pictures per B on each clock with counts and minimum budgets cadence/pes; for a held one, exact
+exact pictures per B on each clock with counts and minimum budgets cadence/pes/last TS; for a held one, exact
 pictures on its own schedule; wire ratio, late-or-lost) and, per profile, lane and variant, the median
 and min–max of each metric across repeats with the repeat count.
 

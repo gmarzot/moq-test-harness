@@ -174,8 +174,8 @@ class Regrade(unittest.TestCase):
         self.assertEqual(exact(res, 'cadence', 1000), n - (next_key(pics, k) - k))
         self.assertEqual(res['acquired']['missing'], 1)
         self.assertEqual(res['acquired']['first_missing'], drop)
-        self.assertEqual(res['min_budget_ms']['complete'], {'cadence': None, 'pes': None})
-        self.assertEqual(res['min_budget_ms']['pictures'], {'cadence': None, 'pes': None})
+        self.assertEqual(res['min_budget_ms']['complete'], dict.fromkeys(regrade.CLOCKS))
+        self.assertEqual(res['min_budget_ms']['pictures'], dict.fromkeys(regrade.CLOCKS))
 
     def test_a_late_ts_fails_its_budget_and_passes_a_larger_one(self):
         pkts = self.mpeg2_noise
@@ -291,12 +291,13 @@ class Regrade(unittest.TestCase):
         self.assertEqual(res['pictures']['exact'], {'playout': dict(n=n, pct=100.0)})
         self.assertEqual(res['pictures']['on_time'], {'playout': n})
         self.assertIsNone(res['min_budget_ms'])
-        old = grade(pkts, offer, pkts, held, [200, 225])
+        old = grade(pkts, offer, pkts, held, [200, 225], clocks=('cadence', 'pes'))
         self.assertEqual(old['output'], 'arrival')
         self.assertEqual(old['pictures']['exact']['pes']['225']['n'], 0)
         self.assertEqual(res['buffer_included'], dict(on_time=old['pictures']['on_time'], exact=old['pictures']['exact'],
                                                       first_good_at=old['pictures']['first_good_at'],
                                                       min_budget_ms=old['min_budget_ms']))
+        self.assertEqual(list(res['buffer_included']['exact']), ['cadence', 'pes'])
         # A buffer that drifts later than the slack delivers late pictures.
         k = next_key(pics, next_key(pics, 0))
         for drift, want in ((40, n), (60, k)):
@@ -304,6 +305,34 @@ class Regrade(unittest.TestCase):
                 late = [t + (drift * MS if i >= pics[k]['first'] else 0) for i, t in enumerate(held)]
                 got = grade(pkts, offer, pkts, late, [200], held=True)['pictures']['exact']['playout']['n']
                 self.assertEqual(got, want)
+
+    def test_the_same_delay_gives_a_held_and_an_arrival_output_the_same_grade(self):
+        pkts = self.mpeg2_noise
+        pics = pictures(pkts)
+        k = next_key(pics, 0) + 5
+        src = regrade.Source(capture(pkts, [0] * len(pkts)))
+        lost = src.vid[(pics[k]['p0'] + pics[k]['p1']) // 2]
+        offer = [T0 + i * 3 * MS for i in range(len(pkts))]
+        clean = [t + 225 * MS for t in offer]
+        drift = [t + (i >= pics[60]['first']) * 60 * MS for i, t in enumerate(clean)]
+        for name, arrival, drop in (('clean', clean, None), ('lost', clean, lost), ('drift', drift, None)):
+            with self.subTest(name=name):
+                keep = [i for i in range(len(pkts)) if i != drop]
+                args = pkts, offer, [pkts[i] for i in keep], [arrival[i] for i in keep], [225, 275]
+                held, arrived = grade(*args, held=True), grade(*args)
+                self.assertEqual(held['playout']['limit_ms'], 275.0)
+                for field in ('exact', 'on_time', 'first_good_at'):
+                    self.assertEqual(held['pictures'][field]['playout'], arrived['pictures'][field]['last_ts']['275'])
+                n = exact(arrived, 'last_ts', 275)
+                self.assertEqual(n, {'clean': 75, 'lost': 75 - (next_key(pics, k) - k), 'drift': 60}[name])
+                # From a picture's start the same delivery also pays for the picture's own sending time.
+                self.assertLess(exact(arrived, 'pes', 225), exact(arrived, 'last_ts', 225))
+        self.assertEqual(grade(pkts, offer, pkts, clean, [225])['min_budget_ms']['complete']['last_ts'], 225.0)
+        rec = dict(label='r', primary='raw', clocks=list(regrade.CLOCKS), outputs={'raw': grade(pkts, offer, pkts, clean, [225])})
+        header, row = (next(ln for ln in regrade.markdown([rec]).splitlines() if ln.startswith(x)).split(' | ') for x in ('| run', '| r '))
+        self.assertEqual(row[header.index('exact (last TS)')], '225: 100.0% (75/75)')
+        self.assertEqual(header.index('exact (own schedule)'), header.index('exact (last TS)') + 1)
+        self.assertIn('last TS 225: 100.0% (75/75)', regrade.line(rec))
 
     def test_pictures_without_a_pts_are_graded_and_counted(self):
         psi, pid, es = coded(self.mpeg2_noise)
@@ -351,7 +380,7 @@ class Regrade(unittest.TestCase):
         n = res['pictures']['in_scope']
         self.assertEqual(exact(res, 'pes', 50), n)
         self.assertEqual(exact(res, 'cadence', 50), n - (next_key(pics, m) - m))
-        self.assertEqual(res['min_budget_ms']['complete'], {'cadence': 70.0, 'pes': 30.0})
+        self.assertEqual(res['min_budget_ms']['complete'], {'cadence': 70.0, 'pes': 30.0, 'last_ts': 30.0})
 
     def test_a_run_folder_gets_regrade_json_and_md(self):
         pkts = self.mpeg2
@@ -379,7 +408,7 @@ class Regrade(unittest.TestCase):
             self.assertEqual(res['buffer_included']['exact']['cadence']['200']['n'], 75)
             md = (root / 'regrade.md').read_text()
             row = next(ln for ln in md.splitlines() if ln.startswith('| 001-srt-x-D200-r1 | out (held) | 0/'))
-            self.assertIn(' | held | held | 100.0% (75/75) by 80.0 ms | held | held | 1.15 | ', row)
+            self.assertIn(' | held | held | held | 100.0% (75/75) by 80.0 ms | held | held | 1.15 | ', row)
             self.assertIn('| exact % own schedule | 100.0 (100.0–100.0, n=1) |', md)
             self.assertNotIn('| min ', md.split('## Across repeats')[1])
             self.assertIn('wire ratio | 1.15 (1.15–1.15, n=1) |', md)
@@ -388,7 +417,7 @@ class Regrade(unittest.TestCase):
             # A record from before held outputs were graded apart shows no figure against the source's clock.
             old = dict(rec, outputs={'out': dict(acquired=res['acquired'], pictures=dict(
                 res['pictures'], exact=res['buffer_included']['exact']), min_budget_ms=res['buffer_included']['min_budget_ms'])})
-            self.assertIn('| held | held | - | held | held |', regrade.markdown([old]))
+            self.assertIn('| held | held | held | - | held | held |', regrade.markdown([old]))
             self.assertEqual(list(cell.glob('ts-*.ts')), [])
             self.assertEqual(regrade.main([str(root)]), 1)
             self.assertTrue((root / 'regrade.md').is_file())
