@@ -181,14 +181,16 @@ def oci_known(deployment):
     records = {p.name: p for p in (ROOT / '.testbed/deployments').glob('*')}
     states = {p.parent.name: p for p in (ROOT / 'oci/terraform.tfstate.d').glob('*/terraform.tfstate')}
     for name in sorted({*records, *states, *now}):
-        where, own = region.fullmatch(name), name in now or name == deployment.name
-        if name in made or not (own or where):
+        where, own = region.fullmatch(name), name in made or name in now or name == deployment.name
+        env = records[name].read_text().split() if name in records else None
+        if (name in made and env in (None, ['oci', name])) or not (own or where):
             continue
+        made.pop(name, None)  # its settings file is left over: the hosts are bin/testbed.sh's
         settings = ROOT / 'oci/envs' / f'{name}.local.tfvars'
-        owner, env = config.tfvars_owner(settings), records[name].read_text().split() if name in records else None
+        owner = config.tfvars_owner(settings)
         if owner is None and (ROOT / 'oci/envs' / f'{name}.tfvars').exists():
             owner = ''
-        if owner:
+        if owner and owner != deployment.name:
             if own:
                 others[name] = f'{name} belongs to deployments/{owner}.toml; rename deployments/{deployment.name}.toml'
         elif env and (owner == '' or env != ['oci', name]):

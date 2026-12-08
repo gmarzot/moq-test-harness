@@ -326,6 +326,18 @@ class UpAndDown(unittest.TestCase):
         self.assertIn(f'made with bin/testbed.sh: remove it with ./bin/testbed.sh {name} destroy', self.out.getvalue())
         self.assertEqual(self.calls, [])
 
+    def test_hosts_made_with_testbed_sh_under_a_name_once_ours(self):
+        self.quiet(moqbench.do_up, self.dep, False)
+        name = 'fab-us-phoenix-1'
+        (self.root / '.testbed/deployments' / name).write_text('oci my-tenancy\n')
+        self.calls.clear()
+        self.assertEqual(self.quiet(moqbench.do_up, self.dep, False), 1)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.quiet(moqbench.do_down, self.dep, False), 1)
+        self.assertIn(f'made with bin/testbed.sh: remove it with ./bin/testbed.sh {name} destroy', self.out.getvalue())
+        self.assertNotIn((name, 'destroy'), self.calls)
+        self.assertEqual(self.running(), [f'us-phoenix-1/{name}'])
+
     def test_an_environment_of_its_own_name(self):
         (self.root / '.testbed/deployments/fab').write_text('oci fab\n')
         (self.root / 'oci/envs/fab.local.tfvars').write_text('region = "us-ashburn-1"\n')
