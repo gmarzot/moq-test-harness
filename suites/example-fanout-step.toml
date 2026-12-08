@@ -1,0 +1,34 @@
+description = "Example: one relay's audience grown step by step. egress-fanout on a line with 500, 1,000, 2,000 and 4,000 load_sim subscribers on the egress relay, each step held to the latency gate, with every relay's and load client's CPU and memory in the report. Rotate which relay is the egress to compare implementations. Run with moqbench fabric run."
+requires    = { relay = 2, subscriber = 1 }
+
+[[test]]
+type     = "fabric"
+scenario = "egress-fanout"
+topology = "line"
+seconds  = 90
+subs     = 500
+suffix   = "500"
+
+[[test]]
+type     = "fabric"
+scenario = "egress-fanout"
+topology = "line"
+seconds  = 90
+subs     = 1000
+suffix   = "1000"
+
+[[test]]
+type     = "fabric"
+scenario = "egress-fanout"
+topology = "line"
+seconds  = 90
+subs     = 2000
+suffix   = "2000"
+
+[[test]]
+type     = "fabric"
+scenario = "egress-fanout"
+topology = "line"
+seconds  = 90
+subs     = 4000
+suffix   = "4000"

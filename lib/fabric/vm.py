@@ -410,16 +410,18 @@ class VMFabric:
         return {Path(x).stem for x in r.stdout.split()}
 
     def telemetry(self, label, seconds, peering_s=5, netdev_s=0.25, state_ms=None, state_s=None):
-        """load-monitor on every host (relays add /peering every peering_s and the nft counters every
-        sample), and fast /state polling beside each relay when state_ms is given."""
+        """load-monitor on every host (relays add their process's CPU and memory and the nft counters every
+        sample, /peering every peering_s), and fast /state polling beside each relay when state_ms is given."""
         out = self.results_dir(label)
         interval = max(0.25, netdev_s)
 
         def start(t):
             extra = ''
             if t in self.order:
-                urls = self.adapter_for(t).poll_urls(t, self)
-                extra = (f'--comm moqx --nft {NFT_TABLE} --json-interval {peering_s} '
+                adapter = self.adapter_for(t)
+                urls = adapter.poll_urls(t, self)
+                extra = ((f'--comm {shlex.quote(adapter.process)} ' if adapter.process else '')
+                         + f'--nft {NFT_TABLE} --json-interval {peering_s} '
                          + ' '.join(f'--json-url {k}={u}' for k, u in urls.items() if k == 'peering'))
             self.exec(t, f'mkdir -p {out} && rm -f {out}/monitor.stop && python3 -u {self.bin_dir}/load-monitor.py '
                       f'--duration {int(seconds)} --interval {interval} --stop-file {out}/monitor.stop {extra} '

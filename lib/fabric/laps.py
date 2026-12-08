@@ -32,6 +32,7 @@ class Laps(Adapter):
     client_port = CLIENT_PORT
     client_path = ''
     drafts = (18,)
+    process = 'lapsRelay'
 
     def command(self, node, ctx):
         fab = ctx['fabric']
