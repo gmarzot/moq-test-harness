@@ -13,7 +13,7 @@ collection.
 On a VM deployment every tap stamps CLOCK_REALTIME, and each run's meta records both nodes' chrony
 tracking and the unimpaired RTT before and after the run.
 
-With capture_ts set, the source tap and the arrival outputs (raw, out; not the playout buffers) keep
+With capture_ts set, the source tap and the lane's own output (raw, out; not the playout buffers) keep
 their TS bytes and per-datagram receive times for `contrib regrade`.
 
 A file source plays once from an anchor ANCHOR_LEAD_S ahead on the src host's CLOCK_MONOTONIC. On
@@ -197,7 +197,7 @@ class Cell:
         return procs
 
     def ts_captures(self):
-        """Output taps whose TS bytes are kept: arrival outputs, not playout buffers."""
+        """Output taps whose TS bytes are kept: the lane's own output, not the playout buffers."""
         if not self.test.capture_ts:
             return []
         return [name for name, (_, _, buf) in self.lane.taps(self.ctx).items() if buf is None]

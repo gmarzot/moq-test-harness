@@ -474,8 +474,8 @@ secondary figure.
 **Capture.** `capture_ts = true` in a test makes the taps keep, per tap, `ts-<tap>.ts` (every byte
 received, in order) and `ts-<tap>.times` (one 12-byte record per datagram: little-endian int64
 receive time in ns on the tap's clock, then uint32 byte count). A TS packet takes the time of the
-datagram that completes it. The source tap (`in`; its times are the source offer times) and the
-arrival outputs are kept: `out` for SRT and RIST (after TSBPD or the RIST buffer), `raw` for MoQT
+datagram that completes it. The source tap (`in`; its times are the source offer times) and each
+lane's own output are kept: `out` for SRT and RIST (after TSBPD or the RIST buffer), `raw` for MoQT
 lanes (what `sub_media --ts-out` or the moq2ts receiver writes, on arrival). Playout outputs are not
 kept. At 20 Mb/s each tap writes about 300 MB per 120 s; the files are collected with the rest of
 the run and are not compressed. On a remote Docker host or a VM the collected originals stay in
