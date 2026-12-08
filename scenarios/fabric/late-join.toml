@@ -1,4 +1,4 @@
-description = "Late join with a catalog: an MSF publisher (catalog and audio) on the ingest relay, then one late sub_media --analyze per relay, nearest first. Time to catalog and to the first frame of each track."
+description = "Late join with a catalog: an MSF publisher (catalog and audio) on the ingest relay, then one late sub_media --analyze per relay, nearest first. Time to catalog and to the first frame of each track. The catalog's joining FETCH is expected to be refused across peering while FETCH is not carried over peering; the catalog then arrives when the publisher republishes it."
 mode        = "media"
 publisher   = "ingest"
 subscribers = ["all"]
@@ -6,3 +6,4 @@ settle_s    = 6
 gap_s       = 2
 warm_s      = 10
 audio_frames_per_group = 50
+expect_across = "fail"

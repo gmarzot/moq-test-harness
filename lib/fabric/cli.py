@@ -26,7 +26,7 @@ import sys
 import config
 from fabric import faults, report, topology
 from fabric.docker import FabricError
-from fabric.run import Run, load_scenario, provider
+from fabric.run import DraftRefused, Run, load_scenario, provider
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -53,7 +53,7 @@ def cmd_run(a):
         raise config.ConfigError(f'suite {a.suite} has no fabric tests')
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S')
     root = ROOT / 'results' / 'fabric' / f'{dep.name}-{stamp}'
-    status = 0
+    status, skipped = 0, []
     for i, test in enumerate(tests, 1):
         if a.only and i not in a.only:
             continue
@@ -62,12 +62,20 @@ def cmd_run(a):
         if test.get('suffix'):
             label += f'-{test["suffix"]}'
         print(f'-- {label}: {test.get("note", "")}', flush=True)
-        out = Run(dep, test, label, root).execute(keep=a.keep)
+        try:
+            run = Run(dep, test, label, root)
+        except DraftRefused as exc:
+            print(f'SKIP  {label}: {exc}', flush=True)
+            skipped.append(label)
+            continue
+        out = run.execute(keep=a.keep)
         summary = report.analyze(out)
         (out / 'summary.json').write_text(json.dumps(summary, indent=1) + '\n')
         print(report.text(summary), flush=True)
         if any(v['status'] in ('FAIL', 'XPASS') for v in summary['verdicts']):
             status = 1
+    if skipped:
+        print(f'skipped (MoQT draft): {", ".join(skipped)}')
     print(f'results in {root}')
     return status
 

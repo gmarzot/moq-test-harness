@@ -88,8 +88,8 @@ Test keys: `object_size`, `rate`, `group_size` (default 1000 B, 30/s, 30 per
 group), `draft`, `pub_draft` and `sub_draft` (the publishers' and the
 subscribers' MoQT draft, by default `draft`), `pub_ns` (overrides the
 scenario's), `peering_poll_s`, `slo_ms`, `links` (custom), `suffix`, `note`. A
-relay that takes only some drafts (LAPS: 18) refuses the run when a client of
-another draft connects to it.
+test whose clients would use a draft one of its relays does not take (LAPS: 18)
+is reported as SKIP, and the suite goes on.
 
 | scenario | measures | verdicts |
 |---|---|---|
@@ -99,7 +99,7 @@ another draft connects to it.
 | `peer-churn` | gap, loss, duplicates, recovery and latency before and after each peer change during live delivery | per event: `hitless` (no loss, no duplicates) or `group-loss` (at most one group lost, no duplicates) |
 | `egress-fanout` | a load_sim audience on the egress relay beside the reference subscribers; each link's send rate | the audience holds the gate; each link carrying the track carries it once (0.5–1.6 times its payload rate) |
 | `edge-scale` | one load_sim audience per relay | every audience holds the gate on its own |
-| `late-join` | an MSF publisher (pub_media: catalog and audio), then one late `sub_media --analyze` per relay: time to catalog and to each track's first frame | catalog received, every track delivered without duplicates |
+| `late-join` | an MSF publisher (pub_media: catalog and audio), then one late `sub_media --analyze` per relay: time to catalog and to each track's first frame | catalog received, every track delivered without duplicates; a refused catalog joining FETCH across peering is XFAIL (`expect_across`) |
 | `metric-flip` | path changes through each relay's own control API: onto the direct link at a group's end and mid-group, then by the transit relay, each followed by a change back | per event: `hitless`; each event is labelled with where in its group the publisher was |
 | `datagram-transit-origin` | datagrams published on the transit relay, a subscriber on every relay | every subscriber gets every datagram once |
 | `datagram-through-transit` | datagrams from the ingest relay while the transit relay has a local subscriber | every subscriber, the egress relay's included, gets every datagram once |
@@ -107,8 +107,8 @@ another draft connects to it.
 | `via-sub-churn`, `via-sub-churn-reverse` | four named subscribers joining and leaving, staggered and overlapping, past a via | each is complete from its first object; after the last leaves the via carries nothing and holds no subscribe |
 | `via-local-sub` | a subscriber on the via joining and leaving while one past it runs throughout | hitless for the far subscriber at both transitions; the via's subscriber complete; afterwards the via holds no subscribe of its own and still carries the track |
 | `via-edge-sub-kill` | SIGKILL of the subscriber past the via, then of the relay past it | at both, `no-gap` for the via's subscriber |
-| `via-pair-failover`, `via-pair-failover-reverse`, `via-pair-failover-kill` | the cheaper of two vias on a ring stopped (or killed), then started | only the cheaper via carries the track before and after; the other carries it meanwhile; `group-loss` on the stop, `bounded-gap` on the kill |
-| `relay-restart`, `relay-restart-kill` | the transit, egress and ingest relay stopped (or killed) and started again in turn, a reference subscriber on every relay | per event and subscriber: outage, loss and `recovers` (delivery resumes without the client reconnecting); a subscriber on the restarted relay, and every subscriber when the publisher's relay restarts, is SKIP |
+| `via-pair-failover`, `via-pair-failover-reverse`, `via-pair-failover-kill` | the cheaper of two vias on a ring stopped (or killed), then started | only the cheaper via carries the track before and after; the other carries it meanwhile; `group-loss` on the stop, `bounded-gap` on the kill (moq-fabric's 20 s idle timeout plus one group) |
+| `relay-restart`, `relay-restart-kill` | the transit, egress and ingest relay stopped (or killed) and started again in turn, 30 s apart so a relay that goes without closing its sessions is detected (20 s idle timeout) before the next, a reference subscriber on every relay | per event and subscriber: outage, loss and `recovers` (delivery resumes without the client reconnecting); a subscriber on the restarted relay, and every subscriber when the publisher's relay restarts, is SKIP |
 | `namespace-tuples` | two publishers on the ingest relay whose namespaces concatenate alike (`<ns>/a/bc`, `<ns>/ab/c`, object sizes 300 B apart), then a subscriber to each on every relay | each subscriber receives only its own track (by object size) |
 | `fetch-peer` | a joining FETCH (aiomoqt's join example) on the publisher's relay and on every other relay, while a subscriber on the publisher's relay keeps the publisher sending | FETCH_OK on the publisher's relay; across peering, `expect_across = "fail"` reports a refusal as XFAIL and a success as XPASS |
 | `config-check` | the relay's config validator (`moqx validate-config`) run in its image, once per image, on the rendered config and on variants: `peering.method` fabric without the `fabric` block, the block with `cluster.enabled: true`, the cluster method or no method with the block, an expired certificate, `check_interval_ms` 1000, a URL as a peer host, a duplicate peer, a localhost peer on the node's own listen port, and a key readable by its group; then the image started beside the relay with no `peering` block, and its `/peering`, add-peer, remove-peer and restart-peer | per case: the stock config loads, the group-readable key loads with its warning, every other variant is refused with its reason in the output; the node without `peering` reports `method: cluster` and answers each POST 409; a relay with no validator (LAPS, aiomoqt-relay) is SKIP |
@@ -119,6 +119,10 @@ another draft connects to it.
 | `relay-restart-both-ways` | the transit relay of a line stopped and started, with a publisher on the ingest relay and one on the egress relay (`back_publisher`) and both tracks received on both | per direction, event and subscriber: `recovers`, as in `relay-restart` |
 | `cross-draft` | steady delivery with the test's `pub_draft` and `sub_draft` | every subscriber gets every object once |
 | `empty-track-name` | a track with an empty name, announced with PUBLISH_NAMESPACE and PUBLISH, a subscriber on every relay; the egress relay stopped and started, then a new subscriber on it | each subscriber complete from its first object, the one after the restart included |
+
+A subscriber gets every object once when nothing is missing or duplicated from
+its first object until a second before it was due to end: objects sent after its
+last one count, so a subscriber that ends early fails.
 
 The gate for an audience: over its steady samples (from the first at the full
 population to three before the end), at least 95% have the full population,
@@ -133,7 +137,8 @@ track), `track` (the track name, by default `probe`; it may be empty),
 `sub_start_s`, `peering_poll_s`, `state_poll_ms`, `netdev_s`, `settle_s`,
 `gap_s`, `warm_s`, `late_s` (announce), `cold_order`, `namespace_check`,
 `datagram` (the publisher sends ObjectDatagrams), `audio_frames_per_group`
-(media), `fetch_history` and `expect_across` (fetch), `[[event]]` tables (an
+(media), `fetch_history` (fetch), `expect_across` (fetch and media: whether a
+joining FETCH across peering passes or fails), `[[event]]` tables (an
 event may carry a `label` for the report), and `[[population]]` tables (`edge`:
 a node, a role or `each`; `subs`; `subs_per_proc`) for load_sim audiences on
 the load hosts.
@@ -152,7 +157,7 @@ track (namespace `<ns>-back`) every subscriber relay also receives as
 - `[[subscriber]]`: `name`, `on` (a node or role) and `expect` (`complete`,
   the default, or `none`). `sub.*` events start and end it; it runs as
   `sub-<name>`. Its loss is counted over the time it ran: `complete` passes
-  when it received every object from its first to its last, once. Events are
+  when it received every object once from its first until it ended. Events are
   analysed for a named subscriber only while it runs.
 - `[[expect_path]]`: `node`, a window `from_s`-`to_s` (seconds from the run
   start), `label`, and one or more of `carries` (the relay sends the
@@ -313,10 +318,11 @@ and a path change through each relay's control API (`metric-flip`).
 **LAPS** runs `lapsRelay` with its peers on the command line: `-b 0.0.0.0` (it
 binds loopback otherwise), `-p 33435` for clients, `-e <node>` as its peering
 label, `--peer_port 33434`, one `--peer` per link it dials, and the node's
-certificate. Its clients speak MoQT draft 18 only, so a run refuses any other
-draft when a fabric has a LAPS relay. It has no peer-metric flag (a `metrics`
-entry on a link LAPS dials is refused; use a `peer.metric` event), checks its
-peers every 5 s, and ignores SIGTERM, so its container stops after 2 s. Control
+certificate. Its clients speak MoQT draft 18 only, so a test whose clients
+would use another draft on a LAPS relay is SKIP. It has no peer-metric flag (a
+`metrics` entry on a link LAPS dials is refused; use a `peer.metric` event),
+checks its peers every 5 s, and ignores SIGTERM, so its container's stop signal
+is SIGINT, on which it closes its peer sessions. Control
 is lapsAdmin (JSON-RPC over MoQ) in a sidecar container in the relay's namespace,
 from `admin_image`, by default the image's builder tag (`laps:X` -> `laps:builder-X`),
 which carries lapsAdmin. Every call is MoQ traffic that floods the fabric, so the

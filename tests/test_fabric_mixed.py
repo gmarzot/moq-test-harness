@@ -86,7 +86,7 @@ class Rendering(unittest.TestCase):
         fab = DockerFabric(deployment(laps={'admin_image': 'laps:builder-t'}, peer={'dials': ['ingest', 'laps']}))
         c = fab.compose(1000, 1000)['services']
         self.assertEqual(c['laps-relay']['image'], 'laps:t')
-        self.assertEqual(c['laps-relay']['stop_grace_period'], '2s')
+        self.assertEqual((c['laps-relay']['stop_signal'], c['laps-relay']['stop_grace_period']), ('SIGINT', '2s'))
         self.assertEqual(c['laps-admin']['network_mode'], 'service:laps')
         self.assertEqual(c['laps-admin']['image'], 'laps:builder-t')
         self.assertNotIn('moqx-a-admin', c)

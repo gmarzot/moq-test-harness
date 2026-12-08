@@ -265,7 +265,7 @@ class NamedSubscribers(unittest.TestCase):
                          [('via-1', True, None), ('via-1', False, False)])
         kill = load_scenario('via-pair-failover-kill')
         ev = next(e for e in kill['event'] if e['verb'] == 'node.kill')
-        self.assertEqual((ev['on'], ev['expect'], ev['max_gap_ms'], ev['subs']), ('via-1', 'bounded-gap', 6000, ['far']))
+        self.assertEqual((ev['on'], ev['expect'], ev['max_gap_ms'], ev['subs']), ('via-1', 'bounded-gap', 21000, ['far']))
 
     def test_validation(self):
         ok = [dict(at_s=1, verb='sub.start', sub='a'), dict(at_s=5, verb='sub.stop', sub='a')]

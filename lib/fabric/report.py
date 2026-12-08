@@ -28,6 +28,8 @@ SUMMARY = {
 INTERVAL = re.compile(r'^\s+(\d+)-(\d+)s\s.*?\s([\d.]+)(us|ms|s) p99:([\d.]+)(us|ms|s)')
 UNIT = {'us': 1e-3, 'ms': 1.0, 's': 1e3}
 ANNOUNCE_SENT = re.compile(r'MOQT send: Publish(?:Namespace)?\(')
+PLANNED = re.compile(r'^\s+duration:\s+(\d+)s')
+FETCH_REFUSED = re.compile(r'catalog joining FETCH refused \((.*?)\); keeping')
 CONNECTED = ('connected', 'kConnected')
 
 
@@ -96,8 +98,8 @@ def discovered(path):
 
 
 def subscriber(path):
-    """Arrivals, markers and the tool's own summary from one sub_bench log."""
-    arrivals, markers, summary, intervals = [], {}, {}, []
+    """Arrivals, markers, planned duration and the tool's own summary from one sub_bench log."""
+    arrivals, markers, summary, intervals, planned = [], {}, {}, [], None
     for t, text in lines(path):
         m = RECV.search(text) or DGRAM.search(text)
         if m:
@@ -113,11 +115,14 @@ def subscriber(path):
         im = INTERVAL.match(text)
         if im:
             intervals.append(dict(t=t, avg_ms=float(im[3]) * UNIT[im[4]], p99_ms=float(im[5]) * UNIT[im[6]]))
+        pm = PLANNED.match(text)
+        if pm and planned is None:
+            planned = float(pm[1])
         for key, rx in SUMMARY.items():
             sm = rx.search(text)
             if sm and key not in summary:
                 summary[key] = float(sm[1].replace(',', ''))
-    return dict(arrivals=arrivals, markers=markers, summary=summary, intervals=intervals)
+    return dict(arrivals=arrivals, markers=markers, summary=summary, intervals=intervals, planned_s=planned)
 
 
 def delivery(sub, sent, t_from=None, t_to=None):
@@ -143,6 +148,14 @@ def delivery(sub, sent, t_from=None, t_to=None):
     out.update(lat_p50=r3(pct(lat, 50)), lat_p90=r3(pct(lat, 90)), lat_p99=r3(pct(lat, 99)),
                lat_mean=r3(statistics.fmean(lat)) if lat else None)
     return out
+
+
+def cut_short(sub, sent, end):
+    """Objects sent after the subscriber's last one and over a second before end, when it was due to stop."""
+    if not sub['arrivals'] or end is None:
+        return None
+    last = max((g, o) for _, g, o in sub['arrivals'])
+    return sum(1 for k, ts in sent.items() if k > last and ts <= end - 1)
 
 
 def phase(sent, t, group_size):
@@ -315,9 +328,10 @@ def population(run_dir, name, opts, slo_ms):
 
 
 def media(run_dir, name):
-    """One sub_media --analyze late joiner: time to catalog and to each track's first frame, and its summary."""
+    """One sub_media --analyze late joiner: time to catalog and to each track's first frame, a refused catalog
+    joining FETCH, and its summary."""
     lines_ = lines(Path(run_dir) / f'{name}.log')
-    out = dict(catalog_ms=None, first_frame_ms={}, fail=[], tracks={})
+    out = dict(catalog_ms=None, first_frame_ms={}, fail=[], tracks={}, fetch_refused=None)
     if not lines_:
         return out
     t0 = lines_[0][0]
@@ -327,7 +341,10 @@ def media(run_dir, name):
         m = re.match(r'\s+\[([^\]]+)\] g(\d+)\.o(\d+) ', text)
         if m and m[1] not in out['first_frame_ms']:
             out['first_frame_ms'][m[1]] = (r3((t - t0) * 1000), f'{m[2]}.{m[3]}')
-        if 'FAIL' in text or 'error:' in text:
+        refused = FETCH_REFUSED.search(text)
+        if refused:
+            out['fetch_refused'] = refused[1]
+        elif 'FAIL' in text or 'error:' in text:
             out['fail'].append(text.strip()[:160])
     path = Path(run_dir) / f'{name}.csv'
     if path.is_file():
@@ -469,6 +486,9 @@ def analyze(run_dir):
         if own:
             row.update(named=True, expect=own.get('expect', 'complete'), life=life.get(name[len('sub-'):]))
         mk = s['markers']
+        due = [t for t in ((row.get('life') or [None, None])[1],
+                           mk['connecting'] + s['planned_s'] if 'connecting' in mk and s['planned_s'] else None) if t]
+        row['tail_missing'] = cut_short(s, own_sent, min(due)) if due else None
         if 'connecting' in mk:
             if 'subscribed' in mk:
                 row['markers']['subscribed_ms'] = r3((mk['subscribed'] - mk['connecting']) * 1000)
@@ -817,13 +837,14 @@ def verdicts(out, meta):
     for name, s in out['subscribers'].items():
         if s.get('named'):
             if s.get('expect') == 'complete':
-                ok = s['unique'] > 0 and s['dups'] == 0 and (s['missing'] or 0) == 0
+                ok = s['unique'] > 0 and s['dups'] == 0 and (s['missing'] or 0) == 0 and not s.get('tail_missing')
                 res.append(dict(check=f'{name} complete from its first object', status='PASS' if ok else 'FAIL',
-                                objects=s['unique'], missing=s['missing'], dups=s['dups']))
+                                objects=s['unique'], missing=s['missing'], dups=s['dups'],
+                                tail_missing=s.get('tail_missing')))
         elif not s.get('events'):
-            ok = s['unique'] > 0 and s['dups'] == 0 and (s['missing'] or 0) == 0
+            ok = s['unique'] > 0 and s['dups'] == 0 and (s['missing'] or 0) == 0 and not s.get('tail_missing')
             row = dict(check=f'{name} delivered every object once', status='PASS' if ok else 'FAIL',
-                       objects=s['unique'], missing=s['missing'], dups=s['dups'])
+                       objects=s['unique'], missing=s['missing'], dups=s['dups'], tail_missing=s.get('tail_missing'))
             if remote and s['node'] != ingest:
                 row.update(status=expect(ok, 'fail'), defect=remote['defect'])
             res.append(row)
@@ -873,6 +894,11 @@ def verdicts(out, meta):
               and all(int(t['objects'] or 0) > 0 and int(t['dups'] or 0) == 0 for t in m['tracks'].values()))
         res.append(dict(check=f'{name}: catalog and every track after a late join', status=expect(ok, None),
                         catalog_ms=m['catalog_ms']))
+        if m.get('fetch_refused'):
+            across = name.split('-', 1)[1] != ingest
+            place = 'across peering' if across else 'on the publisher relay'
+            res.append(dict(check=f'{name}: catalog joining FETCH {place}', response=m['fetch_refused'],
+                            status=expect(False, scen.get('expect_across', 'pass') if across else None)))
     for name, f in (out.get('fetch') or {}).items():
         node = name.split('-', 1)[1]
         across = node != ingest
@@ -1049,7 +1075,8 @@ def text(summary):
         if 'after_announce_ms' in mk:
             setup += f' ({mk["after_announce_ms"]} after the announcement)'
         hops = r.get('path_hops', r['hops_at_start'])
-        lines_.append(f'  {name:<12}{str(hops):>5}{r["unique"]:>7}{str(r["missing"]):>6}{r["dups"]:>6}  '
+        miss = f'{r["missing"]}+{r["tail_missing"]}' if r.get('tail_missing') else str(r['missing'])
+        lines_.append(f'  {name:<12}{str(hops):>5}{r["unique"]:>7}{miss:>6}{r["dups"]:>6}  '
                       f'{tl:<24}{tool:<22}{t.get("jitter_ms", "-")!s:>7}  {setup}')
         for ev in r.get('events', []):
             lost = f' {ev["lost_ids"]}' if ev.get('lost_ids') else ''
@@ -1073,7 +1100,9 @@ def text(summary):
         lines_.append(f'  {name}: target {p["target"]}, {p["good"]}/{p["steady"]} steady samples at the gate, '
                       f'p90 max {p["p90_max_ms"]} ms, rx min {p["rx_mbps_min"]} Mbps, exit {p["rc"]}')
     for name, m in (s.get('media') or {}).items():
-        lines_.append(f'  {name}: catalog {m["catalog_ms"]} ms, first frames {m["first_frame_ms"]}, tracks {m["tracks"]}')
+        refused = f'; catalog joining FETCH refused ({m["fetch_refused"]})' if m.get('fetch_refused') else ''
+        lines_.append(f'  {name}: catalog {m["catalog_ms"]} ms, first frames {m["first_frame_ms"]}, tracks {m["tracks"]}'
+                      f'{refused}')
     for name, t in (s.get('tuples') or {}).items():
         lines_.append(f'  {name}: {t["namespace"]} on {t["node"]}: {t["objects"]} objects, {t["foreign"]} of the '
                       'other track')

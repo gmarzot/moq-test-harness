@@ -51,5 +51,5 @@ draft    = 18
 type     = "fabric"
 scenario = "via-pair-failover-kill"
 topology = "ring"
-seconds  = 75
+seconds  = 100
 draft    = 18

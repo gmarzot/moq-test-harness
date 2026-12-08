@@ -75,6 +75,8 @@ class Provider(unittest.TestCase):
             self.assertIn(part, cmd)
         self.assertEqual(run_args({'image': 'img', 'volumes': ['/a:/b'], 'environment': {'X': '1'}, 'command': ['a b']},
                                   'root'), ['-v', '/a:/b', '-e', 'X=1', 'img', "'a b'"])
+        self.assertEqual(run_args({'image': 'img', 'stop_signal': 'SIGINT', 'stop_grace_period': '2s'}, 'root'),
+                         ['--stop-signal', 'SIGINT', '--stop-timeout', '2', 'img'])
 
     def test_nft_counts_each_peer_both_ways(self):
         text = nft_rules({'r2': '10.42.1.12', 'r3': '10.42.1.13'})
@@ -200,6 +202,26 @@ class Telemetry(unittest.TestCase):
             meta = {'order': ['r1', 'r2', 'r3'], 'options': {}, 'scenario': {'publisher': 'ingest', 'expect_across': 'fail'}}
             self.assertEqual([v['status'] for v in report.verdicts(out, meta)], ['PASS', 'XFAIL'])
             self.assertEqual(report.expect(True, 'fail'), 'XPASS')
+
+    def test_refused_catalog_fetch_is_reported_on_its_own(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            refusal = ('WARNING: MediaSubscriber: catalog joining FETCH refused (request error: code=17 reason=No '
+                       'objects published for track); keeping the subscription.')
+            for node in ('r1', 'r3'):
+                (run / f'media-{node}.log').write_text(f'10.0   relay: x\n10.1 {refusal}\n10.9   catalog: [\'audio\']\n'
+                                                       '11.0   [audio] g3.o0 640B key=True ts_skew_ms=1\n')
+                (run / f'media-{node}.csv').write_text('kind,track,objects,lost,dups\nsummary,audio,450,0,0\n')
+            m = report.media(run, 'media-r3')
+            self.assertEqual((m['fail'], m['fetch_refused']),
+                             ([], 'request error: code=17 reason=No objects published for track'))
+            out = {'subscribers': {}, 'media': {n: report.media(run, n) for n in ('media-r1', 'media-r3')}}
+            meta = {'order': ['r1', 'r2', 'r3'], 'options': {}, 'scenario': {'publisher': 'ingest', 'expect_across': 'fail'}}
+            self.assertEqual({v['check']: v['status'] for v in report.verdicts(out, meta)}, {
+                'media-r1: catalog and every track after a late join': 'PASS',
+                'media-r1: catalog joining FETCH on the publisher relay': 'FAIL',
+                'media-r3: catalog and every track after a late join': 'PASS',
+                'media-r3: catalog joining FETCH across peering': 'XFAIL'})
 
 
 class AiomoqtRelayOnVM(unittest.TestCase):

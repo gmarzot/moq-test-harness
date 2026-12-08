@@ -6,7 +6,8 @@ sub_start_s = 2
 peering_poll_s = 5
 
 # Transit first, while the egress subscriber can show the reroute; then egress; then ingest,
-# whose restart ends the publisher.
+# whose restart ends the publisher. 30 s apart, so a relay gone without closing its sessions is
+# detected (moq-fabric's 20 s idle timeout) before the next event.
 
 [[event]]
 at_s   = 15
@@ -21,25 +22,25 @@ on     = "transit"
 expect = "recovers"
 
 [[event]]
-at_s   = 40
+at_s   = 45
 verb   = "node.kill"
 on     = "egress"
 expect = "recovers"
 
 [[event]]
-at_s   = 50
+at_s   = 55
 verb   = "node.start"
 on     = "egress"
 expect = "recovers"
 
 [[event]]
-at_s   = 65
+at_s   = 75
 verb   = "node.kill"
 on     = "ingest"
 expect = "recovers"
 
 [[event]]
-at_s   = 75
+at_s   = 85
 verb   = "node.start"
 on     = "ingest"
 expect = "recovers"

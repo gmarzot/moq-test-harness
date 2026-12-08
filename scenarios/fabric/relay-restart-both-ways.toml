@@ -1,4 +1,4 @@
-description = "The transit relay stopped (SIGTERM) and started 10 s later with traffic in both directions: a publisher on the ingest relay and one on the egress relay, each track received on both. Per event and subscriber, the outage, the objects lost and whether delivery recovers without the client reconnecting; a subscriber whose publisher's relay restarts is SKIP."
+description = "The transit relay stopped (docker stop: SIGTERM, SIGINT for LAPS) and started 10 s later with traffic in both directions: a publisher on the ingest relay and one on the egress relay, each track received on both. Per event and subscriber, the outage, the objects lost and whether delivery recovers without the client reconnecting; a subscriber whose publisher's relay restarts is SKIP."
 mode           = "stream"
 publisher      = "ingest"
 back_publisher = "egress"

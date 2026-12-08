@@ -1,4 +1,4 @@
-description = "Relay restarts during steady delivery: the transit, egress and ingest relay in turn are stopped (SIGTERM) and started 10 s later, with a reference subscriber on every relay. Per event and subscriber: the outage, the objects lost, and whether delivery recovers without the client reconnecting. Subscribers on the restarted relay, and every subscriber once the publisher's relay restarts, need a reconnect and are reported as SKIP."
+description = "Relay restarts during steady delivery: the transit, egress and ingest relay in turn are stopped (docker stop: SIGTERM, SIGINT for LAPS) and started 10 s later, with a reference subscriber on every relay. Per event and subscriber: the outage, the objects lost, and whether delivery recovers without the client reconnecting. Subscribers on the restarted relay, and every subscriber once the publisher's relay restarts, need a reconnect and are reported as SKIP."
 mode        = "stream"
 publisher   = "ingest"
 subscribers = ["all"]
@@ -6,7 +6,8 @@ sub_start_s = 2
 peering_poll_s = 5
 
 # Transit first, while the egress subscriber can show the reroute; then egress; then ingest,
-# whose restart ends the publisher.
+# whose restart ends the publisher. 30 s apart, so a relay gone without closing its sessions is
+# detected (moq-fabric's 20 s idle timeout) before the next event.
 
 [[event]]
 at_s   = 15
@@ -22,27 +23,27 @@ on     = "transit"
 expect = "recovers"
 
 [[event]]
-at_s   = 40
+at_s   = 45
 verb   = "node.stop"
 on     = "egress"
 expect = "recovers"
 grace_s = 5
 
 [[event]]
-at_s   = 50
+at_s   = 55
 verb   = "node.start"
 on     = "egress"
 expect = "recovers"
 
 [[event]]
-at_s   = 65
+at_s   = 75
 verb   = "node.stop"
 on     = "ingest"
 expect = "recovers"
 grace_s = 5
 
 [[event]]
-at_s   = 75
+at_s   = 85
 verb   = "node.start"
 on     = "ingest"
 expect = "recovers"

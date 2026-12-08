@@ -1,4 +1,4 @@
-description = "via-pair-failover with via-1 killed (SIGKILL) instead of stopped: the outage is bounded by the moq-fabric 5 s idle timeout plus one group (max_gap_ms), and the report gives the measured gap."
+description = "via-pair-failover with via-1 killed (SIGKILL) instead of stopped: the outage is bounded by moq-fabric's 20 s idle timeout plus one group (max_gap_ms), and the report gives the measured gap."
 mode        = "stream"
 publisher   = "laps"
 subscribers = []
@@ -20,10 +20,10 @@ verb   = "node.kill"
 on     = "via-1"
 expect = "bounded-gap"
 subs   = ["far"]
-max_gap_ms = 6000
+max_gap_ms = 21000
 
 [[event]]
-at_s = 45
+at_s = 70
 verb = "node.start"
 on   = "via-1"
 
@@ -43,21 +43,21 @@ label   = "via-1 is the cheaper via"
 
 [[expect_path]]
 node    = "via-2"
-from_s  = 34
-to_s    = 44
+from_s  = 50
+to_s    = 68
 carries = true
 label   = "via-1 is down"
 
 [[expect_path]]
 node    = "via-1"
-from_s  = 58
-to_s    = 72
+from_s  = 83
+to_s    = 97
 carries = true
 label   = "via-1 is back"
 
 [[expect_path]]
 node    = "via-2"
-from_s  = 58
-to_s    = 72
+from_s  = 83
+to_s    = 97
 carries = false
 label   = "via-1 is back"

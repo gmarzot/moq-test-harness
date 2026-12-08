@@ -52,7 +52,8 @@ class Laps(Adapter):
             'image': ctx['images'][node],
             'command': self.command(node, ctx),
             'volumes': [f'./nodes/{node}/certs:{CERT_DIR}'],
-            # LAPS ignores SIGTERM.
+            # lapsRelay ignores SIGTERM; SIGINT closes its peer sessions.
+            'stop_signal': 'SIGINT',
             'stop_grace_period': '2s',
         }
 

@@ -40,6 +40,10 @@ DEFAULTS = dict(object_size=1000, rate=30, group_size=30)
 CHECK_DIR = '/check'
 
 
+class DraftRefused(config.ConfigError):
+    """A relay in the test does not take a MoQT draft its clients would use there."""
+
+
 def seconds(value, positive=False):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and (value > 0 if positive else value >= 0)
 
@@ -176,8 +180,8 @@ class Run:
             drafts = self.fab.adapter_for(n).drafts
             bad = sorted(d for d in want if drafts and d not in drafts)
             if bad:
-                raise config.ConfigError(f'test {test["scenario"]}: {n} ({self.fab.adapter_for(n).name}) takes '
-                                         f'MoQT draft {", ".join(map(str, drafts))} only, not {bad[0]}')
+                raise DraftRefused(f'test {test["scenario"]}: {n} ({self.fab.adapter_for(n).name}) takes '
+                                   f'MoQT draft {", ".join(map(str, drafts))} only, not {bad[0]}')
         self.out = Path(out_root) / label
         self.dir = self.fab.results_dir(label)
         self.ns = f'fab-{uuid.uuid4().hex[:6]}'
