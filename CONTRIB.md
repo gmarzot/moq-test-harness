@@ -323,7 +323,8 @@ least 25 ms (more than the profile's slot), and `bandwidth` = 1.5 × the multipl
 the aiomoqt image, with `--cc-algo` from `relay_cc` (default `bbr`). The relay-admin sampler runs
 only for moqx. `relay = "none"` takes no `relay_cc`; its runs carry the variant key `relay=none`.
 
-**moq2ts** is built from pinned commits against moqxr v0.4.18, and the receiver against moq5.
+**moq2ts** is built from pinned commits (v1.4.0-rc5) against moqxr v0.4.25, and the receiver against moq5.
+That receiver reads the catalog aiomoqt 0.15 publishes.
 
 - **Carriage.** Transparent (`--transparent`, an alias of `--unmodified`): every source packet is
   forwarded unchanged, null packets included, so the output TS equals the source.
