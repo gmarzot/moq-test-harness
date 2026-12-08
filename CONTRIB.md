@@ -374,6 +374,7 @@ The input tap sits on the source group in `src`; output taps sit on the output g
 | late or lost at owd + D | on arrival taps (`raw`, the LOC frame log): units missing, or with delay above the one-way delay + D (`late_or_lost_abs`: pct, late, total) |
 | SRT from the captures | `srt_pcap`, see below |
 | lossless pictures | per output with frames (`pictures`): pictures lossless, damaged GOPs, their media seconds, and the longest damaged run, see below |
+| first byte, first picture | per output with frames (`start`): from the source's first video byte to the output's first video byte (`ttfb_ms`) and to the last byte of its first whole keyframe (`ttff_ms`), and the source pictures before that keyframe (`skipped_pictures`), see below |
 | short run | `short_run`: the window holds under 90 % of the input units its seconds imply at the source's PCR interval (`units`: observed, expected) |
 | wire bytes, goodput | bytes each way on the WAN over the scored seconds (nft, before any qdisc) against the source's; on-time source bytes per forward wire byte at each D (`wire` in `summary.json`; the run line prints both ratios) |
 | applied impairment | netem, cap, AQM and outage drops per direction, and cross-traffic packets; the events as applied, with host times |
@@ -414,6 +415,11 @@ The input tap sits on the source group in `src`; output taps sit on the output g
   shows. Each entry reports `lossless_pct` with `lossless` and `total`, `damaged_gops` of `gops`,
   `damaged_gop_s` (media seconds of damaged GOPs) and `longest_damaged_s` (the longest run of
   non-lossless pictures). The LOC lane has no picture score.
+- **First byte, first picture.** Sender and receiver are running before the source starts, so `start`
+  times a broadcast from its first picture, not a connection or a viewer joining one that is already
+  on air. SRT's output includes its latency. Left out for MoQT through a relay, where the receiver
+  starts 3 s after the source, and for the LOC lane. `first_good` in Regrade is the same measure on
+  decoded pictures, from the first source datagram.
 - **Clock steps.** Taps, the playout and the calibration probe run on CLOCK_MONOTONIC (on VMs the
   taps stamp CLOCK_REALTIME; see VM deployments). The LOC
   lane matches against `sub_media`'s wall-clock frame log, so its source tap stamps wall-clock time
