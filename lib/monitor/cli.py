@@ -4,7 +4,8 @@
   moqbench monitor status <spec>                                       units and the newest scores
   moqbench monitor stop <spec> [--sender] | start <spec>               stop (and mark paused) or start units
   moqbench monitor remove <spec>                                       stop and delete the units; data stays
-  moqbench monitor event <spec> START END LANES LABEL                  record a source event (END - = open)
+  moqbench monitor event <spec> START END LANES LABEL [--planned]      record a source event, or a planned
+                                                                       restart (END - = open)
   moqbench monitor tunnel <spec>                                       the ssh command for the dashboard
 
 <spec> is a path or a name under monitors/ (monitors/<name>.local.toml). MONITOR.md has the details.
@@ -61,8 +62,8 @@ def events_path(mon):
     return f'{deploy.path(home, mon.receiver.dir)}/events.tsv'
 
 
-def add_event(mon, start, end, lanes, label):
-    line = '\t'.join((str(start), str(end), lanes, label))
+def add_event(mon, start, end, lanes, label, planned=False):
+    line = '\t'.join((str(start), str(end), lanes, label, *(['planned'] if planned else [])))
     deploy.ssh(mon.receiver.ssh, f'cat >> {events_path(mon)}', (line + '\n').encode())
     print(line)
 
@@ -88,6 +89,8 @@ def main(argv):
     e.add_argument('end')
     e.add_argument('lanes', help='* or a comma list')
     e.add_argument('label')
+    e.add_argument('--planned', action='store_true',
+                   help='a restart of what is measured: stays in availability, left out of the second figure')
     a = p.parse_args(argv)
     try:
         mon = spec.load(find(a.spec))
@@ -130,7 +133,7 @@ def main(argv):
             print(f'{host}: removed {len(units)} units; {rdir} left in place')
         return 0
     if a.verb == 'event':
-        add_event(mon, a.start, a.end, a.lanes, a.label)
+        add_event(mon, a.start, a.end, a.lanes, a.label, a.planned)
         return 0
     for role, host, rdir, files, units in hosts(mon):
         state = deploy.ssh(host, 'systemctl is-active ' + ' '.join(units) + '; true', check=False).split()

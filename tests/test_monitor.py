@@ -9,12 +9,13 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'lib'))
 sys.path.insert(0, str(ROOT / 'remote' / 'monitor'))
 
-from monitor import deploy, spec  # noqa: E402
+from monitor import cli, deploy, spec  # noqa: E402
 import rollup  # noqa: E402
 
 SPEC = '''
@@ -381,6 +382,102 @@ class RollupTest(RollupFixture):
         self.assertEqual((w['observed'], w['errored'], w['source']), (35, 0, 25))
         self.assertEqual(rollup.union([(5, 9), (0, 3), (2, 4), (9, 10)]), [(0, 4), (5, 10)])
 
+    def short_gap(self, *exits):
+        """40 s of reports without seconds 20 and 21, and exit rows at the given offsets."""
+        rows = [interval(T0 + i + 1.002) for i in range(40) if i not in (20, 21)]
+        rows += [dict(type='exit', rc=1, wall=T0 + x) for x in exits]
+        self.rows('relay-a', sorted(rows, key=lambda r: r['wall']))
+        out = self.run_rollup(T0 + 40 + rollup.EDGE_S)
+        strip = out['seconds']['views']['relay-a@500']
+        return self.view(out, 'relay-a@500'), strip[len(strip) - (out['seconds']['edge'] - T0):]
+
+    def test_a_short_gap_after_an_exit_is_down(self):
+        for at in (20.1, 20.9, 21.8):                    # just after the last report, and inside the gap
+            with self.subTest(exit=at):
+                self.tearDown()
+                self.setUp()
+                w, strip = self.short_gap(at)
+                self.assertEqual((w['observed'], w['errored'], w['causes']['down']), (40, 2, 2))
+                self.assertEqual(strip[18:24], '..DD..')
+
+    def test_a_short_gap_without_an_exit_is_a_late_report(self):
+        for exits in ((), (10.6,), (30.6,)):             # none, or not in the gap
+            with self.subTest(exits=exits):
+                self.tearDown()
+                self.setUp()
+                w, _ = self.short_gap(*exits)
+                self.assertEqual((w['observed'], w['errored']), (40, 0))
+
+    def test_an_exit_is_remembered_across_a_rollup_restart(self):
+        self.rows('relay-a', [interval(T0 + i + 1.002) for i in range(20)] + [dict(type='exit', rc=1, wall=T0 + 20.4)])
+        r = rollup.Rollup(str(self.root))
+        r.step(T0 + 21)
+        r.save()
+        self.rows('relay-a', [interval(T0 + i + 1.002) for i in range(22, 40)])
+        r = rollup.Rollup(str(self.root))
+        r.load()
+        r.step(T0 + 40 + rollup.EDGE_S)
+        self.assertEqual([i for i, x in enumerate(self.bits(r, 'relay-a@500', 0, 40)) if x & rollup.ERR], [20, 21])
+
+    def outage(self, events, secs=100, down=(50, 60)):
+        """100 s of reports with 10 s down, scored with an events.tsv."""
+        self.rows('relay-a', [interval(T0 + i + 1.002) for i in range(secs) if not down[0] <= i < down[1]])
+        self.tap('srt-500', 'out', [(T0 + i, 0) for i in range(secs)])
+        if events is not None:
+            (self.root / 'events.tsv').write_text(events)
+        return self.run_rollup(T0 + secs + rollup.EDGE_S)
+
+    def test_a_planned_event_stays_in_availability(self):
+        plain = self.view(self.outage(None), 'relay-a@500')
+        self.assertEqual((plain['observed'], plain['errored'], plain['availability']), (100, 10, 0.9))
+        (self.root / 'events.tsv').write_text(f'{T0 + 48}\t{T0 + 62}\trelay-a\trelay upgrade\tplanned\n')
+        out = self.run_rollup(T0 + 100 + rollup.EDGE_S)
+        w = self.view(out, 'relay-a@500')
+        second = w.pop('without_planned')
+        self.assertEqual(w, plain)
+        self.assertEqual((second['observed'], second['errored'], second['planned'], second['availability']), (86, 0, 14, 1.0))
+        self.assertNotIn('source', second)
+        self.assertNotIn('without_planned', self.view(out, 'srt-500@500'))      # another lane
+        self.assertEqual(out['status']['sources'], [dict(start=T0 + 48, end=T0 + 62, lanes=['relay-a'],
+                                                         label='relay upgrade', planned=True)])
+        self.assertIn('D' * 10, out['seconds']['views']['relay-a@500'])
+        self.assertNotIn('S', out['seconds']['views']['relay-a@500'])
+        self.assertEqual(sum(out['minutes']['views']['relay-a@500']['es']), 10)
+        self.assertEqual([e['source'] for e in out['events'] if e['view'] == 'relay-a@500'], [False])
+
+    def test_only_planned_seconds_leave_the_second_figure(self):
+        out = self.outage(f'{T0 + 50}\t{T0 + 54}\t*\trelay upgrade\tplanned\n')
+        w = self.view(out, 'relay-a@500')
+        self.assertEqual((w['errored'], w['without_planned']['errored'], w['without_planned']['observed']), (10, 6, 96))
+        srt = self.view(out, 'srt-500@500')                                     # planned, and it lost nothing
+        self.assertEqual((srt['errored'], srt['without_planned']['errored'], srt['without_planned']['planned']), (0, 0, 4))
+
+    def test_the_second_figure_only_in_windows_with_a_planned_event(self):
+        out = self.outage(f'{T0 + 50}\t{T0 + 60}\trelay-a\trelay upgrade\tplanned\n', secs=4000)
+        self.assertNotIn('without_planned', self.view(out, 'relay-a@500', '1h'))
+        for window in ('24h', '7d', 'all'):
+            self.assertEqual(self.view(out, 'relay-a@500', window)['without_planned']['errored'], 0)
+
+    def test_planned_and_source_events_that_overlap_count_once(self):
+        out = self.outage(f'{T0 + 40}\t{T0 + 55}\trelay-a\tpublisher restart\n'
+                          f'{T0 + 50}\t{T0 + 60}\trelay-a\trelay upgrade\tplanned\n'
+                          f'{T0 + 58}\t{T0 + 65}\trelay-a\trelay upgrade, second try\tplanned\n')
+        w = self.view(out, 'relay-a@500')
+        self.assertEqual((w['observed'], w['errored'], w['source']), (85, 5, 15))
+        second = w['without_planned']
+        self.assertEqual((second['observed'], second['errored'], second['planned']), (75, 0, 10))
+
+    def test_files_without_planned_events_read_as_before(self):
+        out = self.outage('# comment\n'
+                          f'{T0 + 50}\t{T0 + 52}\trelay-a\tplanned\n'            # only the fifth column says planned
+                          f'{T0 + 52} {T0 + 54} * restart of the source planned\n'
+                          f'{T0 + 54}\t{T0 + 56}\trelay-a\tsource\tnote\n')
+        w = self.view(out, 'relay-a@500')
+        self.assertEqual((w['observed'], w['errored'], w['source']), (94, 4, 6))
+        self.assertTrue(all('without_planned' not in x for v in out['status']['views'] for x in v['windows'].values()))
+        self.assertEqual([x['label'] for x in out['status']['sources']], ['planned', 'restart of the source planned', 'source'])
+        self.assertTrue(all(set(x) == {'start', 'end', 'lanes', 'label'} for x in out['status']['sources']))
+
     def test_labels_reach_outputs(self):
         self.rows('relay-a', [interval(T0 + i + 1.002) for i in range(30)])
         out = self.run_rollup(T0 + 30 + rollup.EDGE_S + 1)
@@ -468,6 +565,35 @@ def srt_stats(t, sid=7, ms=None, lost=0, retrans=0, rtt=20.0, msbuf=480):
                            link=dict(rtt=rtt, bandwidth=100.0),
                            recv=dict(packetsLost=lost, packetsRetransmitted=retrans, packetsDropped=0,
                                      packetsBelated=1, msBuf=msbuf, mbitRate=10.0, msTsbPdDelay=500))) + '\n'
+
+
+class EventCommandTest(unittest.TestCase):
+    def run_cli(self, *argv, existing=''):
+        """The text each ssh command wrote, with events.tsv holding `existing`."""
+        written = []
+
+        def ssh(host, cmd, data=None, check=True):
+            if data is not None:
+                written.append((cmd, data.decode()))
+            return existing if cmd.startswith('cat ') and data is None else ''
+        with tempfile.NamedTemporaryFile('w', suffix='.toml') as f, mock.patch.object(deploy, 'ssh', ssh), \
+                mock.patch.object(deploy, 'remote_home', lambda host: ('/home/u', 'u')), mock.patch('builtins.print'):
+            f.write(SPEC)
+            f.flush()
+            self.assertEqual(cli.main([argv[0], f.name, *argv[1:]]), 0)
+        return written
+
+    def test_event_lines(self):
+        args = ('event', '100', '200', 'relay-a', 'relay upgrade')
+        self.assertEqual(self.run_cli(*args), [('cat >> /home/u/mon/events.tsv', '100\t200\trelay-a\trelay upgrade\n')])
+        self.assertEqual(self.run_cli(*args, '--planned')[0][1], '100\t200\trelay-a\trelay upgrade\tplanned\n')
+
+    def test_start_closes_the_pause_and_keeps_planned_events(self):
+        planned = '50\t-\trelay-a\tpaused\tplanned'
+        (_, text), = self.run_cli('start', existing=f'{planned}\n100\t-\trelay-a\tpaused\n')
+        kept, closed = text.splitlines()
+        self.assertEqual(kept, planned)
+        self.assertRegex(closed, r'^100\t\d+\trelay-a\tpaused$')
 
 
 class MinutesTest(unittest.TestCase):

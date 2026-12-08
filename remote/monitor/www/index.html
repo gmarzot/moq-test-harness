@@ -121,6 +121,8 @@ td.hot { font-weight: 650; }
 .card .top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .big { font-size: 28px; font-weight: 650; margin: 6px 0 0; letter-spacing: -.01em; }
 .nines { color: var(--ink2); font-size: 13px; }
+.unplanned { border-top: 1px solid var(--grid); margin-top: 8px; padding-top: 8px; font-size: 13px; }
+.unplanned .mid { font-size: 20px; font-weight: 650; letter-spacing: -.01em; }
 .rows { margin-top: 8px; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 10px; font-size: 12px; color: var(--ink2); font-variant-numeric: tabular-nums; }
 .strip { display: grid; grid-template-columns: 190px 1fr; gap: 5px 10px; align-items: center; font-size: 12px; }
 #tip { position: fixed; z-index: 20; pointer-events: none; background: var(--surface); color: var(--ink); border: 1px solid var(--border);
@@ -205,7 +207,7 @@ td.hot { font-weight: 650; }
         <figure class="chart" data-chart="c-e2e"><figcaption><span class="t">End-to-end latency p50</span><span class="unit">ms, minute mean</span></figcaption><div class="plot" id="c-e2e"></div></figure>
       </div>
       <div class="panel"><div class="phead"><h3>Errored stretches</h3><span class="note">outside source events</span></div><div class="scroll" id="events"></div></div>
-      <div class="panel"><div class="phead"><h3>Source events</h3></div><div class="scroll" id="sources"></div></div>
+      <div class="panel"><div class="phead"><h3 id="sources-title">Source events</h3><span class="note" id="sources-note"></span></div><div class="scroll" id="sources"></div></div>
     </div>
   </section>
 </main>
@@ -580,21 +582,32 @@ function renderHa(lanes) {
 // History
 function views() { return data.status.views.filter(v => v.D === buffer()); }
 
+const ninesText = w => w.errored ? `${w.nines} nines` :
+  (w.observed ? `no errored second in ${fmtDur(w.observed)}${w.nines95 != null ? ` · ≥ ${w.nines95} nines (95 %)` : ''}` : 'no data yet');
+
+// The same figures with planned events left out, for the windows that hold one.
+function withoutPlanned(win, all) {
+  const w = win.without_planned, a = all.without_planned;
+  if (!w && !a) return '';
+  return `<div class="unplanned"><div>without planned restarts</div>${
+    w ? `<div class="mid">${fmtPct(w.availability)}</div><div class="nines">${ninesText(w)}</div>` : ''}
+    <div class="rows">${w ? `<span>errored</span><span>${w.errored} s of ${fmtDur(w.observed)}</span>` : ''}
+    ${a ? `<span>since start</span><span>${fmtPct(a.availability)} · ${a.errored} s in ${fmtDur(a.observed)}</span>` : ''}</div></div>`;
+}
+
 function renderCards() {
   const w = $('range').value, now = data.status.generated;
   $('cards').innerHTML = views().map(v => {
     const win = v.windows[w] || {}, all = v.windows.all || {};
     const ok = v.last && now - v.last < 20;
-    const nines = win.errored ? `${win.nines} nines` :
-      (win.observed ? `no errored second in ${fmtDur(win.observed)}${win.nines95 != null ? ` · ≥ ${win.nines95} nines (95 %)` : ''}` : 'no data yet');
     const causes = Object.entries(win.causes || {}).filter(([, n]) => n).map(([k, n]) => `${k} ${n}`).join(' · ') || '–';
     return `<div class="card"><div class="top"><span class="name" title="${esc(lab(v.lane))}"><span class="swatch" style="background:${laneColor(v.lane)}"></span><span>${esc(lab(v.lane))}</span></span>
       <span class="chip">${KIND[v.kind] || v.kind}</span></div>${desc(v.lane)}
-      <div class="big">${fmtPct(win.availability)}</div><div class="nines">${nines}</div>
+      <div class="big">${fmtPct(win.availability)}</div><div class="nines">${ninesText(win)}</div>
       <div class="rows"><span>errored</span><span>${win.errored ?? 0} s of ${fmtDur(win.observed || 0)}${win.source ? ` · source ${win.source} s` : ''}</span>
       <span>causes</span><span>${causes}</span>
       <span>since start</span><span>${fmtPct(all.availability)} · ${all.errored ?? 0} s in ${fmtDur(all.observed || 0)}</span>
-      <span>receiving</span><span class="state"><span class="dot" style="background:${css(ok ? '--good' : '--critical')}"></span>${ok ? 'yes' : 'no'}${v.last ? ` · ${hms(v.last)} UTC` : ''}</span></div></div>`;
+      <span>receiving</span><span class="state"><span class="dot" style="background:${css(ok ? '--good' : '--critical')}"></span>${ok ? 'yes' : 'no'}${v.last ? ` · ${hms(v.last)} UTC` : ''}</span></div>${withoutPlanned(win, all)}</div>`;
   }).join('') || '<div class="empty">No lane is scored at this buffer.</div>';
 }
 
@@ -651,9 +664,11 @@ function renderEvents() {
   $('events').innerHTML = ev.length ? `<table><thead><tr><th>Start (UTC)</th><th>Lane</th><th class="n">Seconds</th><th>Causes</th></tr></thead><tbody>${
     ev.map(e => { const l = e.view.split('@')[0]; return `<tr><td>${utc(e.start)}</td><td><span class="swatch" style="background:${laneColor(l)}"></span> ${esc(lab(l))}</td><td class="n">${e.seconds}</td><td>${e.causes.join(', ')}</td></tr>`; }).join('')}</tbody></table>`
     : '<div class="empty">No errored second in this range.</div>';
-  const src = data.status.sources || [];
+  const src = data.status.sources || [], anyPlanned = src.some(s => s.planned);
+  $('sources-title').textContent = anyPlanned ? 'Source and planned events' : 'Source events';
+  $('sources-note').textContent = anyPlanned ? 'planned ones stay in availability; the others are left out' : '';
   $('sources').innerHTML = src.length ? `<table><thead><tr><th>Start (UTC)</th><th>End</th><th>Lanes</th><th>Label</th></tr></thead><tbody>${
-    src.slice().reverse().map(s => `<tr><td>${utc(s.start)}</td><td>${utc(s.end)}</td><td>${esc(s.lanes.map(lab).join(', '))}</td><td>${esc(s.label)}</td></tr>`).join('')}</tbody></table>`
+    src.slice().reverse().map(s => `<tr><td>${utc(s.start)}</td><td>${utc(s.end)}</td><td>${esc(s.lanes.map(lab).join(', '))}</td><td>${s.planned ? '<span class="chip">planned</span> ' : ''}${esc(s.label)}</td></tr>`).join('')}</tbody></table>`
     : '<div class="empty">None recorded. Their seconds are left out of availability.</div>';
 }
 

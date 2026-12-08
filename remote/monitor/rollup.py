@@ -8,8 +8,10 @@ DIR/monitor.json (written by `moqbench monitor deploy`) lists the lanes, their d
   relay, moqt: lanes/<lane>/data/*.jsonl[.gz]  sub_media --analyze rows (-i 1), stamped with 'wall'
   moqt, srt:   lanes/<lane>/tap/<run>/<tap>-sec.csv and -gaps.csv; moqt also playout.jsonl, srt also
                srt-rcv.json (srt-live-transmit -pf:json stats)
-DIR/events.tsv holds source events, one a line: START END LANES LABEL (epoch seconds or ISO 8601 UTC, END
-- while open; LANES is * or a comma list). Their seconds are left out of availability and counted as source.
+DIR/events.tsv holds events, one a line, tab-separated: START END LANES LABEL [planned] (epoch seconds or
+ISO 8601 UTC, END - while open; LANES is * or a comma list). A source event's seconds are left out of
+availability and counted as source. A planned event's stay in; a window that holds one also gets
+without_planned, the same figures with those seconds left out.
 
 A view is one lane at one playout buffer D. A second of a view is errored when it has no data, a
 continuity error, a lost object or missing group, an output gap, a late packet or break at D, or no
@@ -41,7 +43,7 @@ WINDOWS = (('1h', 3600), ('24h', 86400), ('7d', 7 * 86400), ('all', None))
 EDGE_S = 5          # seconds at the live edge not yet scored
 STALL_S = 10        # a lane silent this long is down (or without data) up to the edge
 PROVISIONAL_S = 900  # stall marks this recent are cleared when the second's rows arrive; older ones are final
-ROW_GAP_S = 3       # a longer gap between report rows is down time
+ROW_GAP_S = 3       # a longer gap between report rows is down time, as is any gap after an exit
 STATE_VERSION = 1
 LIVE_S = 300        # seconds kept per lane for live.json
 LIVE_EDGE_S = 2     # newest seconds left out of live.json while their rows arrive
@@ -249,19 +251,29 @@ class Rollup:
 
     def mark_row(self, key, views, sec, bits):
         """Mark sec on views (bits per view), and the seconds since the stream's last row: covered by
-        this row when the gap is short, else down."""
+        this row when the gap is short and the receiver ran through it, else down."""
         prev = self.prev.get(key)
         if prev is not None and sec <= prev:
             return
         start = sec if prev is None else prev + 1
-        for s in range(start, sec):
-            for v in views:
-                self.unstall(v, s)
-                self.views[v].mark(s, (bits[v] | OBS) if sec - prev <= ROW_GAP_S else DOWN)
+        if start < sec:
+            down = sec - prev > ROW_GAP_S or self.exited(key[1], prev, sec)
+            for s in range(start, sec):
+                for v in views:
+                    self.unstall(v, s)
+                    self.views[v].mark(s, DOWN if down else bits[v] | OBS)
         for v in views:
             self.unstall(v, sec)
             self.views[v].mark(sec, bits[v] | OBS)
         self.prev[key] = sec
+
+    def exited(self, lane, start, end):
+        """True when the lane's receiver exited in [start, end); start is its last row's second, which the exit
+        can share."""
+        for sec, _ in reversed(self.exits[lane]):
+            if sec < end:
+                return sec >= start
+        return False
 
     def analyze_rows(self, lane):
         name, kind = lane['name'], lane['kind']
@@ -445,14 +457,15 @@ class Rollup:
             self.offsets.pop(path, None)
             self.offsets[path + '.gz'] = 1
 
-    def sources(self, now):
-        """{lane: [(start, end)]} from events.tsv; an open event (END -) runs to now."""
-        out = {lane['name']: [] for lane in self.spec['lanes']}
+    def read_events(self, now):
+        """(source, planned, labels) from events.tsv, the first two {lane: [(start, end)]}; an open event (END -)
+        runs to now."""
+        out, planned = ({lane['name']: [] for lane in self.spec['lanes']} for _ in range(2))
         labels = []
         try:
             lines = open(os.path.join(self.root, 'events.tsv')).read().splitlines()
         except OSError:
-            return out, labels
+            return out, planned, labels
         for line in lines:
             if not line.strip() or line.startswith('#'):
                 continue
@@ -463,12 +476,14 @@ class Rollup:
             except (IndexError, ValueError):
                 continue
             lanes = list(out) if len(parts) < 3 or parts[2].strip() == '*' else parts[2].split(',')
+            is_planned = len(parts) > 4 and parts[4].strip() == 'planned'
             for lane in lanes:
                 if lane.strip() in out:
-                    out[lane.strip()].append((s0, s1))
+                    (planned if is_planned else out)[lane.strip()].append((s0, s1))
             labels.append(dict(start=s0, end=s1, lanes=[x.strip() for x in lanes],
-                               label=parts[3].strip() if len(parts) > 3 else ''))
-        return {lane: union(ws) for lane, ws in out.items()}, labels
+                               label=parts[3].strip() if len(parts) > 3 else '',
+                               **({'planned': True} if is_planned else {})))
+        return *({lane: union(ws) for lane, ws in x.items()} for x in (out, planned)), labels
 
     def step(self, now=None, full=True, live=True):
         """Read new lines; write live.json when live, and score stalls and write the rest when full."""
@@ -535,7 +550,7 @@ class Rollup:
         out = os.path.join(self.root, 'www', 'data')
         os.makedirs(out, exist_ok=True)
         edge = int(now) - EDGE_S
-        srcs, labels = self.sources(now)
+        srcs, planned, labels = self.read_events(now)
         status = dict(generated=round(now, 1), monitor=self.spec.get('name'), run=self.spec.get('run') or {},
                       lanes=self.lanes_meta(), views=[], sources=labels,
                       buffers=sorted({d for lane in self.spec['lanes'] for d in lane['buffers']}))
@@ -546,7 +561,11 @@ class Rollup:
             if s.first is not None:
                 for wname, length in WINDOWS:
                     start = s.first if length is None else max(s.first, edge - length)
-                    wins[wname] = availability(count(s, start, edge, srcs[lane]))
+                    w = wins[wname] = availability(count(s, start, edge, srcs[lane]))
+                    if any(a < edge and z > start for a, z in planned[lane]):
+                        c = count(s, start, edge, union(srcs[lane] + planned[lane]))
+                        c['planned'] = c.pop('source') - w['source']
+                        w['without_planned'] = availability(c)
             status['views'].append(dict(view=v, lane=lane, kind=kind, D=d, first=s.first, last=s.last,
                                         windows=wins))
             strip = [letter(x) for x in s.span(edge - 3600, edge)]

@@ -8,7 +8,7 @@ over the last hour, day and week, which seconds were errored and why, and the re
 moqbench monitor deploy <spec> [--receiver | --sender] [--dry-run]
 moqbench monitor status <spec>
 moqbench monitor stop <spec> | start <spec> | remove <spec>
-moqbench monitor event <spec> START END LANES LABEL
+moqbench monitor event <spec> START END LANES LABEL [--planned]
 moqbench monitor tunnel <spec>
 ```
 
@@ -48,12 +48,23 @@ A view is one lane at one buffer D. A second of a view is errored when, in that 
 - an output gap of 200 ms or more (tap lanes);
 - a late packet or a break at D.
 
+On a relay lane, a receiver that exits is down until its next report, however soon that comes. While it keeps
+running, a report up to 3 s after the last one covers the seconds between them.
+
 Availability is 1 − errored seconds ÷ observed seconds. Nines is −log10 of the errored fraction. With no
 errored second in n seconds, the dashboard shows the 95 % confidence bound log10(n / 3) instead (the rule of
 three): claiming five nines with no errored second takes about 300,000 s, or 3.5 days.
 
-Seconds inside a source event are left out of availability and counted as source. Record one with
-`moqbench monitor event`, for example a publisher restart the relay lane saw as an outage.
+Every delivery outage counts, short or planned. `moqbench monitor event` records why one happened:
+
+- **A source event** when there was nothing to deliver, for example a publisher restart the relay lane saw as an
+  outage. Its seconds are left out of availability and counted as source.
+- **A planned event** (`--planned`) when you interrupted what is being measured, for example a relay restarted
+  for an upgrade. Viewers lost the stream, so it stays in availability. Each window that holds one also shows
+  availability *without planned restarts*: use that figure to compare protocols.
+- No event for anything else that breaks.
+
+Seconds in both a source and a planned event are source.
 
 ## Hosts
 
