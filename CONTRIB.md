@@ -108,7 +108,8 @@ measured receiver. It runs the `srt` and `moqt-aiomoqt-msfts` lanes, `last-mile`
 path is the impaired one. `suites/example-joins.toml` is an example.
 
 - When the window opens, one viewer joins every 6.05 s until it closes, so each join falls 50 ms later in a 1 s
-  group. Each is stopped with SIGTERM after 4.9 s, and the first 4 s from its first datagram are scored.
+  group. Each is stopped with SIGTERM after 4.8 s, and killed 1.2 s later if it is still running. The first 4 s
+  from its first datagram are scored.
 - **MoQT:** `sub_media --ts-playout D --deadline D` holds its output D behind live and drops what is late, as
   SRT does. It asks for the open group from its start: by a joining FETCH on draft 18, a fill on draft 22.
 - **SRT:** the sender listens and the viewer calls it, latency D. It starts where the stream is. One sender
@@ -514,10 +515,11 @@ The input tap sits on the source group in `src`; output taps sit on the output g
   | `first_picture_ms` | the end of the first whole, unbroken key frame it put out, matched to the source's |
   | `settled_ms`, `behind_ms` | when its delay stopped changing (within 20 ms, over 10 PCRs), and that delay less the one-way delay: D, if the viewer holds it |
   | `live` | pictures the source began from 100 ms after the join's place in the stream (by then it has repeated PAT and PMT): `lost`, not put out whole; `late`, more than 50 ms behind owd + D |
-  | `start`, `start_pictures` | MoQT: objects, and whole pictures, put out of the group's start, up to the Largest Object. They go out at once, behind schedule by design, so they are not in `live` |
+  | `start`, `start_pictures` | MoQT: objects, and whole pictures, put out of the group's start, up to the Largest Object. They go out at once, behind schedule by design, so they are not in `live`. A join whose live objects begin in a later group (it came at a group's end, or the publisher was paused) has no group start: `later_group` |
 
   - A join without a whole key frame is `failed`, with what was missing, and ranks behind every other: the median
-    or worst case it falls on reads `none`.
+    or worst case it falls on reads `none`. So is one whose viewer exited by itself before it was stopped, ended
+    with an error, or had to be killed.
   - The group's start reaches the output tap as one burst. Each run first sends the tap 2.5 MB at once, and reads
     its sockets' drop counters after. A join whose tap dropped anything is left unscored, and either one fails the
     run: the tap, not the transport, was too slow.

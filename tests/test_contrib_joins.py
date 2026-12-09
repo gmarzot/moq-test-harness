@@ -102,16 +102,31 @@ class Setup(unittest.TestCase):
         self.assertIn('--udp viewer2=127.0.0.1:6020', cmds['tap-in'])
         self.assertIn(f'-w /out/joins.pcap udp and src host {DST} and not portrange', cmds['pcap-joins'])
 
+    def runner(self, d, viewer, n=3):
+        """JOIN_PY at a tenth of its pace: a join every 0.605 s, SIGTERM at 0.3 s, SIGKILL 0.2 s later."""
+        py = lanes.JOIN_PY.replace('/out/', f'{d}/').replace('* 6.05', '* 0.605').replace('wait(4.8)', 'wait(0.3)')
+        subprocess.run([sys.executable, '-c', py.replace('wait(1.2)', 'wait(0.2)'), str(n), f'sh -c {shlex.quote(viewer)}'],
+                       check=True, timeout=20)
+        return report.jsonl(Path(d, 'joins.jsonl'))
+
     def test_the_runner_ends_each_viewer_before_the_next_joins(self):
         with tempfile.TemporaryDirectory() as d:
-            py = lanes.JOIN_PY.replace('/out/', f'{d}/').replace('* 6.05', '* 0.5').replace('wait(4.9)', 'wait(0.3)')
-            viewer = "trap 'sleep 0.4; echo bye {k} {port}; exit 7' TERM; echo hi; while :; do sleep 0.05; done"
-            subprocess.run([sys.executable, '-c', py, '3', f'sh -c {shlex.quote(viewer)}'], check=True, timeout=20)
-            recs = report.jsonl(Path(d, 'joins.jsonl'))
-            self.assertEqual([(r['join'], r['rc']) for r in recs], [(1, 7), (2, 7), (3, 7)])
+            recs = self.runner(d, "trap 'sleep 0.1; echo bye {k} {port}; exit 7' TERM; echo hi; while :; do sleep 0.02; done")
+            self.assertEqual([(r['join'], r['rc'], r['ended']) for r in recs], [(1, 7, 'term'), (2, 7, 'term'), (3, 7, 'term')])
             self.assertEqual(Path(d, 'join-2.log').read_text(), 'hi\nbye 2 6102\n')
             for a, b in zip(recs, recs[1:]):
-                self.assertGreater(b['start_ns'] - a['stop_ns'], 350 * MS)
+                self.assertGreater(b['start_ns'] - a['stop_ns'], 80 * MS)
+
+    def test_a_viewer_that_ignores_sigterm_is_killed_and_the_next_joins(self):
+        with tempfile.TemporaryDirectory() as d:
+            recs = self.runner(d, "trap '' TERM; while :; do sleep 0.02; done")
+            self.assertEqual([(r['join'], r['rc'], r['ended']) for r in recs], [(1, -9, 'kill'), (2, -9, 'kill'), (3, -9, 'kill')])
+
+    def test_a_viewer_that_ends_by_itself_is_recorded_so(self):
+        with tempfile.TemporaryDirectory() as d:
+            recs = self.runner(d, 'sleep 0.1; exit 3', n=1)
+            self.assertEqual((recs[0]['rc'], recs[0]['ended']), (3, 'self'))
+            self.assertLess(recs[0]['stop_ns'] - recs[0]['start_ns'], 250 * MS)
 
     @unittest.skipUnless(Path('/proc/sys/net/core/rmem_max').is_file()
                          and int(Path('/proc/sys/net/core/rmem_max').read_text()) >= 8 << 20, 'needs rmem_max of 8 MB')
@@ -158,11 +173,13 @@ class Case(unittest.TestCase):
             self.sinks[tap].take(self.data[:PSI], t)
         self.sinks[tap].take(self.data[PSI + i * OBJ:PSI + (i + 1) * OBJ - cut * 188], t)
 
-    def viewer(self, k, start, live, late=0, lose=(), head=None, cut=0, n=100, sends=True):
+    def viewer(self, k, start, live, late=0, lose=(), head=None, cut=0, n=100, sends=True, ended=('term', 4800, 0)):
         """Join k: its program starts at `start` ms, its first datagram is 100 ms later. It plays picture `live` and on at
-        D; `head` plays the pictures from there up to live at once, ahead of the first live one."""
+        D; `head` plays the pictures from there up to live at once, ahead of the first live one. `ended`: how the runner
+        saw it end, after how many ms, with which exit code."""
         t0 = T0 + start * MS
-        self.recs.append(dict(join=k, start_ns=t0, stop_ns=t0 + 4900 * MS, rc=0))
+        how, ms, rc = ended
+        self.recs.append(dict(join=k, start_ns=t0, stop_ns=t0 + ms * MS, rc=rc, **({'ended': how} if how else {})))
         if not sends:
             return
         self.pcap += [(t0 + 100 * MS, DST, SRC, b'x' * 60),
@@ -174,8 +191,9 @@ class Case(unittest.TestCase):
             if i not in lose:
                 self.out(f'j{k}', i, T0 + i * self.STEP + self.OWD + (300 + late) * MS)
 
-    def log(self, k, live, largest=None, head=None):
-        """sub_media's log and arrival log of a join whose first live object is picture `live`."""
+    def log(self, k, live, largest=None, head=None, late=0):
+        """sub_media's log and arrival log of a join whose first live object is picture `live`, `late` ms after the
+        SUBSCRIBE_OK."""
         group, obj = largest or (live // 25, live % 25 - 1)
         ok = T0 // report.NS + (live * self.STEP + self.OWD) // report.NS
         stamp = time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(ok)) + f'.{(live * self.STEP + self.OWD) % report.NS // MS:03d}'
@@ -185,7 +203,7 @@ class Case(unittest.TestCase):
             f'largest_group_id={g}, largest_object_id={o}, parameters={{}})\n'
             for r, name, g, o in ((0, 'catalog', 99, 0), (2, 'program-1', group, obj), (4, 'program-1.timeline', group, 0))))
         ev = [dict(event='received', track='program-1', group=live // 25, object=live % 25, src='live',
-                   rx_ns=T0 + live * self.STEP + self.OWD)]
+                   rx_ns=T0 + live * self.STEP + self.OWD + late * MS)]
         ev += [dict(event='output', track='program-1', group=i // 25, object=i % 25, src='fetch')
                for i in range(live if head is None else head, live)]
         (self.run / f'join-{k}.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in ev))
@@ -205,7 +223,7 @@ class Case(unittest.TestCase):
                     rtt_ms=50, source=dict(tier='mpeg2-20m', mux_bps=OBJ * 8 * 25), seconds=19, join_s=0, break_ms=200,
                     budgets_ms=[300], playout_ms=[300], taps=[], wall_clock=True, emulator_final={},
                     topology=dict(links=[dict(k=0, src_ip=SRC, dst_ip=DST, wan_a='va0', wan_b='vb0')]),
-                    joins=dict(n=n or len(self.recs), every_s=6.05, run_s=4.9, view_s=4, packets=7, port=6100, burst=1900))
+                    joins=dict(n=n or len(self.recs), every_s=6.05, run_s=4.8, view_s=4, packets=7, port=6100, burst=1900))
         if viewers:
             meta['viewers'] = viewers
         (self.run / 'meta.json').write_text(json.dumps(meta))
@@ -253,15 +271,42 @@ class Scores(Case):
         x, = j['each']
         self.assertEqual((x['first_byte_ms'], x['first_picture_ms']), (525.0, 925.0))
         # A continuity error also marks the picture after the cut one.
-        self.assertEqual((j['start'], x['start_pictures']), (dict(joins=1, whole=0, none=0), dict(whole=13, pictures=15)))
+        self.assertEqual((j['start'], x['start_pictures']), (dict(joins=1, whole=0, none=0, later_group=0), dict(whole=13, pictures=15)))
 
     def test_live_after_a_pause_starts_in_a_later_group(self):
         self.viewer(1, 1300, 50)
-        self.log(1, 50, largest=(0, 7))
-        x, = self.score(MSFTS)[1]['each']
-        self.assertEqual((x['position_ms'], x['start']), (0.0, dict(output=0, sent=8)))
+        self.log(1, 50, largest=(1, 7))
+        _, j, text = self.score(MSFTS)
+        x, = j['each']
+        # Placed by SUBSCRIBE_OK's time, at the start of the group live begins in.
+        self.assertEqual((x['position_ms'], x['start'], x['later_group']), (0.0, None, True))
         self.assertEqual((x['live']['lost'], x['first_picture_ms']), (0, 925.0))
         self.assertNotIn('start_pictures', x)
+        self.assertEqual(j['start'], dict(joins=0, whole=0, none=0, later_group=1))
+        self.assertIn("none in 0 of 0, 1 joined where live began in a later group", text)
+
+    def test_a_late_first_live_object_keeps_its_group(self):
+        self.viewer(1, 1300, 40, head=25)
+        self.log(1, 40, head=25)
+        on_time = self.score(MSFTS)[1]['each'][0]
+        for late in (950, 1200):
+            with self.subTest(late=late):
+                self.log(1, 40, head=25, late=late)
+                x = report.join_metrics(self.run, json.loads((self.run / 'meta.json').read_text()), report.pcrs(self.run, 'in'),
+                                        0, 1 << 62)['each'][0]
+                self.assertEqual((x['position_ms'], x['live'], x['start_pictures']),
+                                 (600.0, on_time['live'], on_time['start_pictures']))
+
+    def test_a_viewer_that_did_not_end_as_told_fails_its_join(self):
+        self.viewer(1, 1300, 40, ended=('self', 1300, 1))      # its first picture out, then gone
+        self.viewer(2, 7300, 190, ended=('term', 4800, 1))
+        self.viewer(3, 13300, 340, ended=('kill', 4800, -9))
+        self.viewer(4, 16300, 415, ended=(None, 2000, 0))   # a runner that wrote no `ended`
+        s, j, _ = self.score()
+        self.assertEqual([x.get('failed') for x in j['each']],
+                         ['exited early, rc 1', 'exited with rc 1', 'killed after SIGTERM', 'exited early, rc 0'])
+        self.assertIn('first_picture_ms', j['each'][0])
+        self.assertEqual((j['failed'], j['first_picture_ms']['p50'], s['verdict']), (4, None, 'FAIL'))
 
     def test_live_pictures_lost_and_late(self):
         self.viewer(1, 1300, 40, lose=(60, 61))
@@ -281,6 +326,13 @@ class Scores(Case):
         self.assertEqual(sum(x['n'] for x in j['by_position']), 4)
         self.assertIn('4 joins, 3 failed; p50/worst ms: first byte none/none', text)
         self.assertEqual(s['verdict'], 'OK')
+
+    def test_a_median_with_half_failed_is_none(self):
+        self.assertEqual(report.spread([925.0, None]), dict(p50=None, worst=None))
+        self.assertEqual(report.spread([3.0, 1.0, 2.0, 4.0]), dict(p50=3.0, worst=4.0))
+        self.viewer(1, 1300, 40)
+        self.viewer(2, 7300, 190, n=0)
+        self.assertEqual(self.score()[1]['first_picture_ms'], dict(p50=None, worst=None))
 
     def test_no_whole_key_frame_is_a_failed_join(self):
         self.viewer(1, 1300, 40, n=9)

@@ -510,7 +510,7 @@ def tap_drops(run, ns='dst'):
 def spread(values):
     """{p50, worst} in ms; a join without the value ranks after all others, so either can be None."""
     vals = sorted(values, key=lambda v: (v is None, v))
-    return dict(p50=vals[(len(vals) - 1) // 2], worst=vals[-1]) if vals else None
+    return dict(p50=vals[len(vals) // 2], worst=vals[-1]) if vals else None
 
 
 def subscribe_ok(log, track):
@@ -526,7 +526,8 @@ def subscribe_ok(log, track):
 def moqt_start(run, k, meta, keys):
     """Where a MoQT join entered the stream: dict(at: the source time live objects start from, group: when their group
     began, if the join was inside it, position: ns into the group the Largest Object of its SUBSCRIBE_OK was, start: the
-    objects from the group's first to that one, output of sent), None without objects."""
+    objects from the group's first to that one, output of sent, or None when live began in a later group), None without
+    objects. The groups are placed by SUBSCRIBE_OK's time, which no queued media holds back, and counted from there."""
     path = capture.opener(run / f'join-{k}.jsonl')
     log = run / f'join-{k}.log'
     events = [json.loads(x) for x in capture.read_bytes(path).decode().splitlines() if '"event"' in x] if path else []
@@ -534,19 +535,20 @@ def moqt_start(run, k, meta, keys):
     if live is None:
         return None
     step = meta['joins']['packets'] * 188 * 8 * NS / meta['source']['mux_bps']    # one object of the constant-rate stream
-    # The live object's own group: the newest whose object would have been sent by the time this one arrived, give or
-    # take the source's bursts.
-    key = max((t for t in keys if t + live['object'] * step <= live['rx_ns'] + PSI_NS), default=None)
-    if key is None:
-        return None
     ok, group, obj = (subscribe_ok(log.read_text(errors='replace'), live['track']) if log.is_file() else None) or (
         live['rx_ns'], live['group'], live['object'] - 1)
-    got = {e['object'] for e in events if e['event'] == 'output' and e['group'] == group and e['object'] <= obj}
-    out = dict(at=int(key + live['object'] * step), group=key, position=int((obj + 1) * step),
-               start=dict(output=len(got), sent=obj + 1))
-    if group != live['group']:
-        # Live starts in a later group (the last object ended one, or the publisher was paused): place it by time.
-        sent = ok - owd_ns(meta)
+    # The Largest Object's group: the newest whose object would have been sent by then, give or take the source's bursts.
+    sent = ok - owd_ns(meta)
+    i = max((i for i, t in enumerate(keys) if t + obj * step <= sent + PSI_NS), default=None)
+    if i is None or not 0 <= i + live['group'] - group < len(keys):
+        return None
+    key = keys[i + live['group'] - group]
+    out = dict(at=int(key + live['object'] * step), group=key, position=int((obj + 1) * step), start=None)
+    if group == live['group']:
+        got = {e['object'] for e in events if e['event'] == 'output' and e['group'] == group and e['object'] <= obj}
+        out['start'] = dict(output=len(got), sent=obj + 1)
+    else:
+        # Live starts in a later group (the last object ended one, or the publisher was paused).
         out.update(group=None, position=sent - max((t for t in keys if t <= sent), default=sent))
     return out
 
@@ -560,12 +562,28 @@ def srt_start(packets, viewer, start, stop, owd, keys):
     return dict(at=at, position=at - max(t for t in keys if t <= at), start=None)
 
 
+def stopped(rec, run_s):
+    """Why a viewer's end makes its join failed, or None: it exited by itself, failed, or ignored SIGTERM."""
+    ended = rec.get('ended') or ('self' if rec['stop_ns'] - rec['start_ns'] < (run_s - 0.05) * NS else 'term')
+    if ended == 'kill':
+        return 'killed after SIGTERM'
+    if ended == 'self':
+        return f"exited early, rc {rec['rc']}"
+    return None if rec['rc'] in (0, -15) else f"exited with rc {rec['rc']}"
+
+
 def join(run, k, rec, meta, ins, pics, packets, drops):
-    """One join, timed from the first datagram the viewer sent. `failed` says what it never got; `tap_drops` that the
-    output tap lost part of it, so it says nothing about the transport."""
-    out = dict(join=k)
+    """One join, timed from the first datagram the viewer sent. `failed` says what it never got, or how its viewer ended;
+    `tap_drops` that the output tap lost part of it, so it says nothing about the transport."""
     if rec is None:
-        return dict(out, failed='not started')
+        return dict(join=k, failed='not started')
+    out = join_scores(run, k, rec, meta, ins, pics, packets, drops)
+    why = stopped(rec, meta['joins']['run_s'])
+    return dict(out, failed=why) if why and 'failed' not in out else out
+
+
+def join_scores(run, k, rec, meta, ins, pics, packets, drops):
+    out = dict(join=k)
     if drops:
         out['tap_drops'] = drops
     j, owd = meta['joins'], owd_ns(meta)
@@ -579,6 +597,8 @@ def join(run, k, rec, meta, ins, pics, packets, drops):
     at = srt_start(packets, dst, t0, end, owd, keys) if meta['lane'] == 'srt' else moqt_start(run, k, meta, keys)
     if at:
         out.update(position_ms=r3(at['position'] / 1e6), start=at['start'])
+        if meta['lane'] != 'srt' and at['group'] is None:
+            out['later_group'] = True
     s = run / f'j{k}-summary.json'
     first = json.loads(s.read_text()).get('first_ns') if s.is_file() else None
     if first is None or first >= end:
@@ -634,11 +654,12 @@ def join_metrics(run, meta, ins, w0, w1):
     quarter = [None if 'position_ms' not in x or not group else min(3, int(4 * x['position_ms'] / group)) for x in scored]
     live = [x['live'] for x in scored if 'live' in x]
     starts = [x['start'] for x in scored if x.get('start')]
+    later = sum(1 for x in scored if x.get('later_group'))
     out = dict(over(scored), planned=j['n'],
                tap=dict(burst_sent=j['burst'] * 7, burst_got=held, joins_dropped=len(each) - len(scored)),
                live={f: sum(x[f] for x in live) for f in ('pictures', 'lost', 'late')},
                start=dict(joins=len(starts), whole=sum(s['output'] == s['sent'] for s in starts),
-                          none=sum(not s['output'] for s in starts)) if starts else None,
+                          none=sum(not s['output'] for s in starts), later_group=later) if starts or later else None,
                by_position=[dict(position_ms=[r3(group * q / 4), r3(group * (q + 1) / 4)] if q is not None else None,
                                  **over([x for x, y in zip(scored, quarter) if y == q]))
                             for q in (0, 1, 2, 3, None) if q in quarter], each=each)
@@ -660,6 +681,7 @@ def joins_text(j, d):
             f"live pictures lost {j['live']['lost']}, late {j['live']['late']} of {j['live']['pictures']}")
     if s:
         text += f"; group's start whole in {s['whole']}, none in {s['none']} of {s['joins']}"
+        text += f", {s['later_group']} joined where live began in a later group" if s['later_group'] else ''
     if v:
         text += '; first viewer delay p50/max ' + ', '.join(f"{x['p50']}/{x['max']} ms {name} joins"
                                                             for name, x in v.items())

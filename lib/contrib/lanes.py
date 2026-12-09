@@ -39,15 +39,17 @@ VIEWERS = ('moq2ts', 'sub_media')
 MOQ2TS_DRAFTS = (18,)    # drafts the moq2ts viewer runs
 STAMP = '$(date +%s%N)'
 # joins: one viewer joins every JOIN_EVERY_S, so each join falls 50 ms later in a 1 s group, and is stopped after
-# JOIN_RUN_S. JOIN_VIEW_S from its first datagram are scored; the rest is for its program to start and to end.
+# JOIN_RUN_S with SIGTERM, and JOIN_TERM_S later with SIGKILL. JOIN_VIEW_S from its first datagram are scored; the
+# rest is for its program to start.
 JOIN_LANES = ('srt', 'moqt-aiomoqt-msfts')
-JOIN_EVERY_S, JOIN_RUN_S, JOIN_VIEW_S, JOIN_MAX = 6.05, 4.9, 4, 100
+JOIN_EVERY_S, JOIN_RUN_S, JOIN_TERM_S, JOIN_VIEW_S, JOIN_MAX = 6.05, 4.8, 1.2, 4, 100
 JOIN_PORT = 6100         # the burst check's tap; join k's is JOIN_PORT + k
 FIRST_TS = 6020          # the staying viewer's output, tapped in its own namespace
 BURST_DATAGRAMS = 1900   # 2.5 MB: a 1 s group at 20 Mb/s, sent at once
 JOIN_PAUSE_S = 0.5       # with no staying viewer, aiomoqt-relay pauses the publisher this long after one leaves
 # argv: joins, command. Starts join k at (k - 1) x JOIN_EVERY_S ({k} and {port} filled in) and ends it with SIGTERM: a
-# relay may go on sending to a viewer that was killed. One JSON line per join in joins.jsonl.
+# relay may go on sending to a viewer that was killed. One JSON line per join in joins.jsonl; `ended` is self (before
+# JOIN_RUN_S), term or kill.
 JOIN_PY = f'''
 import json, subprocess, sys, time
 n, cmd, t0 = int(sys.argv[1]), sys.argv[2], time.monotonic()
@@ -60,11 +62,16 @@ with open("/out/joins.jsonl", "w", buffering=1) as out:
             p = subprocess.Popen("exec " + run, shell=True, stdout=log, stderr=log)
             try:
                 p.wait({JOIN_RUN_S})
-                stop = time.time_ns()
+                stop, ended = time.time_ns(), "self"
             except subprocess.TimeoutExpired:
-                stop = time.time_ns()
+                stop, ended = time.time_ns(), "term"
                 p.terminate()
-        out.write(json.dumps(dict(join=k, start_ns=start, stop_ns=stop, rc=p.wait())) + "\\n")
+                try:
+                    p.wait({JOIN_TERM_S})
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    ended = "kill"
+        out.write(json.dumps(dict(join=k, start_ns=start, stop_ns=stop, rc=p.wait(), ended=ended)) + "\\n")
 '''
 
 
