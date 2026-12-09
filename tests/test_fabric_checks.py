@@ -491,6 +491,29 @@ class EndsEarly(unittest.TestCase):
         self.assertEqual(v['sub-r1 delivered every object once']['status'], 'PASS')
         self.assertIn('0+256', report.text(s))
 
+    def test_events_are_judged_until_the_planned_stop(self):
+        # Both subscribers are due to stop at 127 s; the publisher sends until 130 s.
+        def run(*events):
+            with tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                write_meta(folder)
+                write_stream(folder, {'sub-r2': (0, 280), 'sub-r3': (0, 280)})
+                for name in ('sub-r2', 'sub-r3'):
+                    rows = (folder / f'{name}.log').read_text().splitlines()
+                    if name == 'sub-r2':
+                        rows = [x for x in rows if 'object 20.5 ' not in x]
+                    (folder / f'{name}.log').write_text('\n'.join(['98.500000   duration:    28s', *rows]) + '\n')
+                rows = [dict(verb='peer.metric', on='r1', peer='r3', metric=5, status=200, t0=t0, t1=t0 + 0.1,
+                             expect='hitless', label=label) for t0, label in events]
+                (folder / 'faults.jsonl').write_text('\n'.join(json.dumps(e) for e in rows) + '\n')
+                return verdicts(folder)
+        v = run((110.0, 'mid'), (120.0, 'last'))
+        self.assertEqual(v['sub-r3 peer.metric r1-r3 (last): hitless']['status'], 'PASS')
+        self.assertEqual((v['sub-r2 peer.metric r1-r3 (last): hitless']['status'],
+                          v['sub-r2 peer.metric r1-r3 (last): hitless']['lost']), ('FAIL', 1))
+        self.assertEqual(v['sub-r2 peer.metric r1-r3 (mid): hitless']['status'], 'PASS')
+        self.assertFalse(any('(late)' in k for k in run((126.5, 'late'))))
+
 
 class SubscribeRace(unittest.TestCase):
     def test_run_steps(self):
