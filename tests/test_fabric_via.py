@@ -3,7 +3,10 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import time
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'lib'))
@@ -267,6 +270,14 @@ class NamedSubscribers(unittest.TestCase):
         kill = load_scenario('via-pair-failover-kill')
         ev = next(e for e in kill['event'] if e['verb'] == 'node.kill')
         self.assertEqual((ev['on'], ev['expect'], ev['max_gap_ms'], ev['subs']), ('via-1', 'bounded-gap', 21000, ['far']))
+
+    def test_timeline_goes_on_when_an_event_falls_due_between_two_clock_readings(self):
+        readings = iter([0.9999, 1.0001, 1.0002, 1.9999, 2.0001, 2.0002])
+        clock = SimpleNamespace(monotonic=lambda: next(readings), sleep=time.sleep)
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(faults, 'time', clock), \
+                mock.patch.object(faults, 'apply', lambda fab, ev, subs: ev):
+            done = faults.Timeline([dict(at_s=1), dict(at_s=2)], f'{d}/faults.jsonl').run(None, 0)
+        self.assertEqual([e['at_s'] for e in done], [1, 2])
 
     def test_validation(self):
         ok = [dict(at_s=1, verb='sub.start', sub='a'), dict(at_s=5, verb='sub.stop', sub='a')]

@@ -437,7 +437,7 @@ class Emulator:
                     while time.monotonic() < start + t_s:
                         if stop():
                             return
-                        time.sleep(min(0.01, start + t_s - time.monotonic()))
+                        time.sleep(max(0.0, min(0.01, start + t_s - time.monotonic())))
                     if action == 'outage':
                         on, off = self.hold(args['on'], args['off'], args['hold_s'])
                         record(on, t_s)
