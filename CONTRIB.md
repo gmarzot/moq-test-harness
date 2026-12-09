@@ -32,7 +32,8 @@ or lost at each D from raw arrivals when the lane has them, the anchor's offset 
 the absolute score (for SRT, from the captures) and lossless pictures, each with its counts, then the
 publisher, relay, subscriber and playout CPU in cores (and the extra viewers' delivery, restarts and CPU,
 see Many subscribers). A short run
-is flagged `SHORT` and warned about.
+is flagged `SHORT` and warned about. A run fails, flagged `EVENTS`, when a planned link event before its end did
+not happen or its command failed.
 
 ## Topology
 

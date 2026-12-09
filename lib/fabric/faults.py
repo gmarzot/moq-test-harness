@@ -265,7 +265,7 @@ class Timeline:
                 while time.monotonic() < start + ev['at_s']:
                     if stop():
                         return done
-                    time.sleep(min(0.05, start + ev['at_s'] - time.monotonic()))
+                    time.sleep(max(0.0, min(0.05, start + ev['at_s'] - time.monotonic())))
                 rec = apply(fab, ev, subs)
                 done.append(rec)
                 log.write(json.dumps(rec) + '\n')

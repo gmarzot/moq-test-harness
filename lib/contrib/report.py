@@ -15,6 +15,7 @@ CLOCK_REALTIME, and a run is also clock_disturbed when chrony put either node mo
 SYNC_OFFSET_MS from NTP time at its start or end.
 """
 import bisect
+import collections
 import csv
 import json
 from pathlib import Path
@@ -522,6 +523,19 @@ def impairment(meta, run):
     return out
 
 
+def missed_events(meta, events):
+    """The link events planned before the run's end that were not applied, or whose command failed."""
+    done = collections.Counter((e['action'], e.get('name')) for e in events if 'at_s' in e and not e.get('rc'))
+    end, missed = meta.get('join_s', 0) + meta['seconds'], []
+    for e in meta.get('events_planned') or []:
+        key = (e['action'], e.get('name'))
+        if done[key]:
+            done[key] -= 1
+        elif e['t_s'] < end:
+            missed.append(dict(t_s=e['t_s'], action=e['action'], name=e.get('name')))
+    return missed
+
+
 def interp(points, t):
     """The value at t of (t, value) points: linear between them, flat beyond them."""
     if t <= points[0][0]:
@@ -816,6 +830,9 @@ def analyze(run_dir):
             if sp:
                 out['srt_pcap'] = sp
     out['impairment'] = impairment(meta, run)
+    missed = missed_events(meta, out['impairment']['events'])
+    if missed:
+        out['missed_events'] = missed
     w = wire(meta, run, w0, w1, insum.get('first_ns'), (out.get('outputs') or {}).get('raw') or main)
     if w:
         out['wire'] = w
@@ -838,11 +855,11 @@ def analyze(run_dir):
 
 def verdict(out, main, meta):
     """lan must read zero errors; other profiles only fail on no delivery, to the measured subscriber or to an
-    extra viewer, and on viewers that were not up when the window opened."""
+    extra viewer, on viewers that were not up when the window opened, and on link events that did not happen."""
     frames = main.get('frames')
     delivered = (main.get('delay_ms') or {}).get('n') or (isinstance(frames, int) and frames > (main.get('missing') or 0))
     v = out.get('viewers')
-    if not delivered or v and (v['short'] or v['late']):
+    if not delivered or out.get('missed_events') or v and (v['short'] or v['late']):
         return 'FAIL'
     if meta['profile_id'] == 'lan':
         clean = (main.get('pcr_missing', main.get('missing', 0)) == 0 and not (main.get('ts') or {}).get('cc_errors')
@@ -894,6 +911,7 @@ def line(s):
     w = s.get('wire')
     wire_txt = f", wire fwd/rev {w['fwd_ratio']}/{w['rev_ratio']}x src" if w else ''
     flags = f"{'  CLOCK' if s.get('clock_disturbed') else ''}{'  SHORT' if s.get('short_run') else ''}"
+    flags += '  EVENTS' if s.get('missed_events') else ''
     main = None
     if 'outputs' in s:
         name = next((n for n in s['outputs'] if n != 'raw'), None)
@@ -941,6 +959,9 @@ def main(paths):
                 u = s['units']
                 print(f"warning: {s['label']}: short run, {u['observed']} of {u['expected']} expected units",
                       file=sys.stderr)
+            if s.get('missed_events'):
+                print(f"warning: {s['label']}: link events that did not happen: "
+                      + ', '.join(f"{e['action']} {e['name']} at {e['t_s']} s" for e in s['missed_events']), file=sys.stderr)
             if s['verdict'] == 'FAIL':
                 status = 1
     return status
