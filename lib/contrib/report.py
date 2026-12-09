@@ -13,8 +13,11 @@ Taps stamp CLOCK_MONOTONIC; a run matched against a wall-clock log (the LOC lane
 wall-clock step above CLOCK_STEP_MS is marked clock_disturbed. On two VMs every tap stamps
 CLOCK_REALTIME, and a run is also clock_disturbed when chrony put either node more than
 SYNC_OFFSET_MS from NTP time at its start or end.
+
+A joins run scores one viewer's joins (join_metrics) in place of outputs.
 """
 import bisect
+import calendar
 import collections
 import csv
 import json
@@ -22,6 +25,7 @@ from pathlib import Path
 import re
 import statistics
 import sys
+import time
 
 from contrib import capture, cpu
 from fabric.report import pct, r3
@@ -34,6 +38,11 @@ ARRIVAL_TAPS = ('raw',)
 VIEWER_LOG = re.compile(r'viewer\d+\.log')
 # An extra viewer received the stream when it got this share of the window.
 VIEWER_FLOOR = 0.9
+# A join's output has settled once its delay, the median of SETTLED_PCRS (the source sends in bursts), stays this close
+# to where it ends.
+SETTLED_MS, SETTLED_PCRS = 20, 10
+# The source repeats PAT and PMT this often; pictures before the first of them cannot be told from the output.
+PSI_NS = NS // 10
 # A run whose window holds fewer input units than this share of what its seconds imply is short.
 SHORT_RUN = 0.9
 # A playout output's picture is on time up to this far behind the output's own live-edge delay.
@@ -485,6 +494,204 @@ def loc_metrics(run, meta, w0, w1, budgets):
     return res
 
 
+def tap_drops(run, ns='dst'):
+    """{port: datagrams its socket dropped} from the ss samples, which give a socket's counters on the line after it."""
+    out = {}
+    for s in jsonl(run / f'ss-{ns}.jsonl'):
+        port = None
+        for line in s.get('out', '').splitlines():
+            m, at = SKMEM_DROPS.search(line), line.split()[3:4]
+            if m and port:
+                out[port] = max(out.get(port, 0), int(m[1]))
+            elif at:
+                port = int(p) if (p := at[0].rpartition(':')[2]).isdigit() else None
+    return out
+
+
+def spread(values):
+    """{p50, worst} in ms; a join without the value ranks after all others, so either can be None."""
+    vals = sorted(values, key=lambda v: (v is None, v))
+    return dict(p50=vals[len(vals) // 2], worst=vals[-1]) if vals else None
+
+
+def subscribe_ok(log, track):
+    """(time ns, group, object) of the Largest Object in sub_media's SUBSCRIBE_OK for a track, or None."""
+    ask = re.search(rf'send: Subscribe\(request_id=(\d+),.* track_name="{re.escape(track)}"', log)
+    ok = ask and re.search(rf'^(\S+ [\d:]+)\.(\d+) .*parsed: SubscribeOk\(request_id={ask[1]},.*content_exists=1, '
+                           r'largest_group_id=(\d+), largest_object_id=(\d+)', log, re.M)
+    if not ok:
+        return None
+    return calendar.timegm(time.strptime(ok[1], '%Y-%m-%d %H:%M:%S')) * NS + int(ok[2]) * 10**6, int(ok[3]), int(ok[4])
+
+
+def moqt_start(run, k, meta, keys):
+    """Where a MoQT join entered the stream: dict(at: the source time live objects start from, group: when their group
+    began, if the join was inside it, position: ns into the group the Largest Object of its SUBSCRIBE_OK was, start: the
+    objects from the group's first to that one, output of sent, or None when live began in a later group), None without
+    objects. The groups are placed by SUBSCRIBE_OK's time, which no queued media holds back, and counted from there."""
+    path = capture.opener(run / f'join-{k}.jsonl')
+    log = run / f'join-{k}.log'
+    events = [json.loads(x) for x in capture.read_bytes(path).decode().splitlines() if '"event"' in x] if path else []
+    live = next((e for e in events if e['event'] == 'received' and e['src'] == 'live'), None)
+    if live is None:
+        return None
+    step = meta['joins']['packets'] * 188 * 8 * NS / meta['source']['mux_bps']    # one object of the constant-rate stream
+    ok, group, obj = (subscribe_ok(log.read_text(errors='replace'), live['track']) if log.is_file() else None) or (
+        live['rx_ns'], live['group'], live['object'] - 1)
+    # The Largest Object's group: the newest whose object would have been sent by then, give or take the source's bursts.
+    sent = ok - owd_ns(meta)
+    i = max((i for i, t in enumerate(keys) if t + obj * step <= sent + PSI_NS), default=None)
+    if i is None or not 0 <= i + live['group'] - group < len(keys):
+        return None
+    key = keys[i + live['group'] - group]
+    out = dict(at=int(key + live['object'] * step), group=key, position=int((obj + 1) * step), start=None)
+    if group == live['group']:
+        got = {e['object'] for e in events if e['event'] == 'output' and e['group'] == group and e['object'] <= obj}
+        out['start'] = dict(output=len(got), sent=obj + 1)
+    else:
+        # Live starts in a later group (the last object ended one, or the publisher was paused).
+        out.update(group=None, position=sent - max((t for t in keys if t <= sent), default=sent))
+    return out
+
+
+def srt_start(packets, viewer, start, stop, owd, keys):
+    """Where an SRT join entered the stream, as moqt_start: its first data packet's arrival less the one-way delay."""
+    first = next((p[0] for p in packets if start <= p[0] < stop and p[2] == viewer and capture.srt_data(p[6])), None)
+    at = None if first is None else first - owd
+    if at is None or not keys or at < keys[0]:
+        return None
+    return dict(at=at, position=at - max(t for t in keys if t <= at), start=None)
+
+
+def stopped(rec, run_s):
+    """Why a viewer's end makes its join failed, or None: it exited by itself, failed, or ignored SIGTERM."""
+    ended = rec.get('ended') or ('self' if rec['stop_ns'] - rec['start_ns'] < (run_s - 0.05) * NS else 'term')
+    if ended == 'kill':
+        return 'killed after SIGTERM'
+    if ended == 'self':
+        return f"exited early, rc {rec['rc']}"
+    return None if rec['rc'] in (0, -15) else f"exited with rc {rec['rc']}"
+
+
+def join(run, k, rec, meta, ins, pics, packets, drops):
+    """One join, timed from the first datagram the viewer sent. `failed` says what it never got, or how its viewer ended;
+    `tap_drops` that the output tap lost part of it, so it says nothing about the transport."""
+    if rec is None:
+        return dict(join=k, failed='not started')
+    out = join_scores(run, k, rec, meta, ins, pics, packets, drops)
+    why = stopped(rec, meta['joins']['run_s'])
+    return dict(out, failed=why) if why and 'failed' not in out else out
+
+
+def join_scores(run, k, rec, meta, ins, pics, packets, drops):
+    out = dict(join=k)
+    if drops:
+        out['tap_drops'] = drops
+    j, owd = meta['joins'], owd_ns(meta)
+    dst = capture.ip4(meta['topology']['links'][0]['dst_ip'])
+    t0 = next((p[0] for p in packets if rec['start_ns'] <= p[0] < rec['stop_ns'] and p[1] == dst), None)
+    if t0 is None:
+        return dict(out, failed='no datagram sent')
+    out['t0_ns'], end = t0, min(rec['stop_ns'], t0 + int(j['view_s'] * NS))
+    out['viewed_s'] = r3((end - t0) / NS)
+    keys = [f['t_first'] for _, f in pics if f['key']]
+    at = srt_start(packets, dst, t0, end, owd, keys) if meta['lane'] == 'srt' else moqt_start(run, k, meta, keys)
+    if at:
+        out.update(position_ms=r3(at['position'] / 1e6), start=at['start'])
+        if meta['lane'] != 'srt' and at['group'] is None:
+            out['later_group'] = True
+    s = run / f'j{k}-summary.json'
+    first = json.loads(s.read_text()).get('first_ns') if s.is_file() else None
+    if first is None or first >= end:
+        return dict(out, failed='no output')
+    out['first_byte_ms'] = r3((first - t0) / 1e6)
+    got = frames(run, f'j{k}', 'pts')
+    whole = [got[p]['t_last'] for p, f in pics if f['key'] and is_whole(f, got.get(p)) and got[p]['t_last'] < end]
+    if not whole:
+        return dict(out, failed='no whole key frame')
+    out['first_picture_ms'] = r3((min(whole) - t0) / 1e6)
+    delays = sorted((t, t - ins[u]) for u, t in pcrs(run, f'j{k}').items() if u in ins and t < end)
+    tail = [d for t, d in delays if t >= end - NS]
+    if tail:
+        steady = statistics.median(tail)
+        runs = [statistics.median(d for _, d in delays[i:i + SETTLED_PCRS])
+                for i in range(max(1, len(delays) - SETTLED_PCRS + 1))]
+        off = [i for i, d in enumerate(runs) if abs(d - steady) > SETTLED_MS * 1e6]
+        i = off[-1] + 1 if off else 0
+        out['settled_ms'] = r3((delays[i][0] - t0) / 1e6) if i < len(runs) else None
+        out['behind_ms'] = r3((steady - owd) / 1e6)
+    if at:
+        limit = owd + (meta['variant'].get('lat', meta['variant']['D']) + PLAYOUT_SLACK_MS) * 1e6
+        live = [(f, got.get(p)) for p, f in pics if f['t_first'] >= at['at'] + PSI_NS and f['t_last'] + limit < end]
+        there = [(f, o) for f, o in live if is_whole(f, o)]
+        out['live'] = dict(pictures=len(live), lost=len(live) - len(there),
+                           late=sum(1 for f, o in there if o['t_last'] - f['t_last'] > limit))
+        if at['start'] and at['group'] is not None:
+            head = [is_whole(f, got.get(p)) for p, f in pics if at['group'] <= f['t_first'] and f['t_last'] < at['at']]
+            out['start_pictures'] = dict(whole=sum(head), pictures=len(head))
+    return out
+
+
+def join_metrics(run, meta, ins, w0, w1):
+    """Every join the run planned, medians and worst cases over all of them and by quarter of the group, and the staying
+    viewer's delay while one was watching and between them."""
+    j = meta['joins']
+    pics = sorted(frames(run, 'in', 'pts').items(), key=lambda kv: kv[1]['t_first'])
+    path = capture.opener(run / 'joins.pcap')
+    packets = list(capture.pcap(path)) if path else []
+    recs, drops = {r['join']: r for r in jsonl(run / 'joins.jsonl')}, tap_drops(run)
+    each = [join(run, k, recs.get(k), meta, ins, pics, packets, drops.get(j['port'] + k)) for k in range(1, j['n'] + 1)]
+    burst = run / 'burst-summary.json'
+    held = json.loads(burst.read_text()).get('packets') if burst.is_file() else 0
+    scored = [x for x in each if 'tap_drops' not in x]
+
+    def over(xs):
+        res = dict(n=len(xs), failed=sum('failed' in x for x in xs))
+        for f in ('first_byte_ms', 'first_picture_ms', 'settled_ms', 'behind_ms'):
+            res[f] = spread([None if 'failed' in x else x.get(f) for x in xs])
+        return res
+    keys = [f['t_first'] for _, f in pics if f['key']]
+    group = statistics.median(b - a for a, b in zip(keys, keys[1:])) / 1e6 if len(keys) > 1 else 0
+    quarter = [None if 'position_ms' not in x or not group else min(3, int(4 * x['position_ms'] / group)) for x in scored]
+    live = [x['live'] for x in scored if 'live' in x]
+    starts = [x['start'] for x in scored if x.get('start')]
+    later = sum(1 for x in scored if x.get('later_group'))
+    out = dict(over(scored), planned=j['n'],
+               tap=dict(burst_sent=j['burst'] * 7, burst_got=held, joins_dropped=len(each) - len(scored)),
+               live={f: sum(x[f] for x in live) for f in ('pictures', 'lost', 'late')},
+               start=dict(joins=len(starts), whole=sum(s['output'] == s['sent'] for s in starts),
+                          none=sum(not s['output'] for s in starts), later_group=later) if starts or later else None,
+               by_position=[dict(position_ms=[r3(group * q / 4), r3(group * (q + 1) / 4)] if q is not None else None,
+                                 **over([x for x, y in zip(scored, quarter) if y == q]))
+                            for q in (0, 1, 2, 3, None) if q in quarter], each=each)
+    first = [(t, d - t) for t, d in match_units(ins, pcrs(run, 'viewer2'), w0, w1) if d is not None]
+    if first:
+        spans = [(x['t0_ns'], x['t0_ns'] + int(x['viewed_s'] * NS)) for x in each if 't0_ns' in x]
+        during = [any(a <= t < b for a, b in spans) for t, _ in first]
+        out['first_viewer_delay_ms'] = {name: stats([d / 1e6 for (_, d), x in zip(first, during) if x == want])
+                                        for name, want in (('during', True), ('between', False))}
+    return out
+
+
+def joins_text(j, d):
+    def two(f):
+        return '/'.join('none' if v is None else str(v) for v in (j[f] or dict(p50=None, worst=None)).values())
+    s, v, t = j['start'], j.get('first_viewer_delay_ms'), j['tap']
+    text = (f"{j['n']} joins, {j['failed']} failed; p50/worst ms: first byte {two('first_byte_ms')}, first picture "
+            f"{two('first_picture_ms')}, settled {two('settled_ms')} at {two('behind_ms')} behind live (D {d}); "
+            f"live pictures lost {j['live']['lost']}, late {j['live']['late']} of {j['live']['pictures']}")
+    if s:
+        text += f"; group's start whole in {s['whole']}, none in {s['none']} of {s['joins']}"
+        text += f", {s['later_group']} joined where live began in a later group" if s['later_group'] else ''
+    if v:
+        text += '; first viewer delay p50/max ' + ', '.join(f"{x['p50']}/{x['max']} ms {name} joins"
+                                                            for name, x in v.items())
+    if t['burst_got'] != t['burst_sent'] or t['joins_dropped']:
+        text += (f"; OUTPUT TAP TOO SLOW: {t['burst_got']} of {t['burst_sent']} packets of the burst, "
+                 f"{t['joins_dropped']} joins left unscored")
+    return text
+
+
 def impairment(meta, run):
     """What the emulator applied: per qdisc packets and drops, and outage drops."""
     final = meta.get('emulator_final') or {}
@@ -610,6 +817,9 @@ def viewer_received(run, name):
     if f.is_file():
         text = f.read_text().strip()
         return int(text) if text.isdigit() else None
+    tap = run / f'{name}-summary.json'
+    if tap.is_file():
+        return json.loads(tap.read_text())['bytes']
     total = None
     for path in run.glob(f'{name}-analyze-*.csv'):
         video = [r for r in rows(path) if 'video' in (r.get('track') or '') and (r.get('objects') or '').isdigit()]
@@ -624,7 +834,7 @@ def viewer_stats(run, meta, w0, w1, frames):
     held both back: non-null TS bytes, or frames (`frames`, the LOC lane's metrics)."""
     v = meta['viewers']
     if frames is None:
-        held, got = (ts_counts(run, name, w0, w1)['packets'] * 188 for name in ('in', 'raw'))
+        held, got = (ts_counts(run, name, w0, w1)['packets'] * 188 for name in ('in', 'in' if meta.get('joins') else 'raw'))
     else:
         held = frames['frames']
         got = held - frames['missing']
@@ -812,6 +1022,9 @@ def analyze(run_dir):
     if meta['lane'] == 'moqt-aiomoqt-loc' and 'raw' not in meta.get('taps', []):
         out['frames'] = loc_metrics(run, meta, w0, w1, budgets)
         main = out['frames']
+    elif meta.get('joins'):
+        out['joins'] = join_metrics(run, meta, ins, w0, w1)
+        main = {}
     else:
         in_frames = frames(run, 'in', 'pts')
         out['outputs'] = {}
@@ -857,7 +1070,12 @@ def analyze(run_dir):
 
 def verdict(out, main, meta):
     """lan must read zero errors; other profiles only fail on no delivery, to the measured subscriber or to an
-    extra viewer, on viewers that were not up when the window opened, and on link events that did not happen."""
+    extra viewer, on viewers that were not up when the window opened, on link events that did not happen, and on joins
+    the output tap could not hold."""
+    j = out.get('joins')
+    if j:
+        bad = j['tap']['joins_dropped'] or j['tap']['burst_got'] != j['tap']['burst_sent']
+        main = dict(delay_ms=dict(n=0 if bad else j['n'] - j['failed']), missing=j['failed'])
     frames = main.get('frames')
     delivered = (main.get('delay_ms') or {}).get('n') or (isinstance(frames, int) and frames > (main.get('missing') or 0))
     v = out.get('viewers')
@@ -914,6 +1132,10 @@ def line(s):
     wire_txt = f", wire fwd/rev {w['fwd_ratio']}/{w['rev_ratio']}x src" if w else ''
     flags = f"{'  CLOCK' if s.get('clock_disturbed') else ''}{'  SHORT' if s.get('short_run') else ''}"
     flags += '  EVENTS' if s.get('missed_events') else ''
+    if 'joins' in s:
+        d = v.get('lat', v.get('D'))
+        return (f"{head} {joins_text(s['joins'], d)}{viewers_text(s.get('viewers'))}{cpu.text(s.get('cpu'))}  "
+                f"{s['verdict']}{flags}")
     main = None
     if 'outputs' in s:
         name = next((n for n in s['outputs'] if n != 'raw'), None)

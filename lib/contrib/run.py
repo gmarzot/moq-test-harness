@@ -2,9 +2,10 @@
 
 Order: emulator tree and counters; taps, analyser and probes; the lane's relay, receivers and senders;
 the paced source; subscribers; extra viewers, side by side. The measurement window opens join_s after
-the first source datagram, or later, once every viewer is up;
-profile events are timed from it, cross-traffic flows included (iperf3 from src to a server in dst). At the end the source stops, the lane drains, everything stops, and
-logs, counters and the summary land in the run folder.
+the first source datagram, or later, once every viewer is up; profile events are timed from it, cross-traffic
+flows included (iperf3 from src to a server in dst). With joins, one viewer joins and leaves through the window in
+place of a measured receiver. At the end the source stops, the lane drains, everything stops, and logs, counters and
+the summary land in the run folder.
 
 With capture set, tcpdump records each endpoint's WAN-facing interface (headers: 96 bytes per packet;
 full: whole packets, and the aiomoqt endpoints' TLS keys), every aiomoqt endpoint writes picoquic
@@ -156,11 +157,15 @@ class Cell:
                              variant=variant, playout_ms=list(test.playout_ms),
                              slot_max_ms=slot[1] if slot else 0.0, ingest=test.ingest, features=features or {},
                              relay=test.relay, subscribers=test.subscribers, viewer=test.viewer,
-                             viewer_node=viewer_node(prov))
+                             viewer_node=viewer_node(prov),
+                             joins=lanes.join_count(self.seconds) if test.joins else 0)
+        if test.joins and not self.ctx.joins:
+            raise config.ConfigError(f'joins needs a run of {lanes.JOIN_RUN_S} s or more')
         self.viewers = lane.viewers(self.ctx)
         if self.length and (self.viewers or {}).get('n'):
             self.length += VIEWER_START_S
-        self.wall = lane.wall_clock(self.ctx) or prov.paths.wall_clock
+        # Joins are timed from a capture, which has wall-clock stamps.
+        self.wall = lane.wall_clock(self.ctx) or prov.paths.wall_clock or bool(self.ctx.joins)
         self.names = []
         self.roles = {}
         self.includes = {}
@@ -179,6 +184,9 @@ class Cell:
         cap_in = ' --capture in' if self.test.capture_ts else ''
         if self.waiter:
             cap_in += f' --notify in={self.prov.paths.links[0]["wan_a_ip"]}:{emulator.START_PORT}'
+        if self.ctx.joins and (self.viewers or {}).get('n'):
+            cap_in += f' --udp viewer2=127.0.0.1:{lanes.FIRST_TS}'
+        ports = f'{profiles.CROSS_PORT}-{profiles.CROSS_PORT + profiles.CROSS_MAX - 1}'
         procs = [Proc('tap-in', 'src', 'tools',
                       f'{bin_}/tstap.py --udp in={sources.GROUP_IN}:{sources.PORT_IN} {frames} --gap-ms {gap}{cap_in} --out /out'),
                  Proc('clock-src', 'src', 'tools', f'{bin_}/clockprobe.py --out /out/clock-src.csv'),
@@ -190,12 +198,19 @@ class Cell:
             specs = ' '.join(f'--udp {name}={g}:{p}' for name, (g, p, _) in taps.items())
             specs += ''.join(f' --capture {name}' for name in self.ts_captures())
             procs.append(Proc('tap-out', 'dst', 'tools', f'{bin_}/tstap.py {specs} {frames} --gap-ms {gap} --out /out'))
+        if self.ctx.joins:
+            ln = self.prov.paths.links[0]
+            # Every datagram the viewer sends; SRT's data too, whose first packet is where its stream starts.
+            side = '' if self.lane.name == 'srt' else f'and src host {ln["dst_ip"]} '
+            procs += [Proc('tap-burst', 'dst', 'tools', lanes.burst_cmd()),
+                      Proc('pcap-joins', 'dst', 'tools', f'tcpdump -i {ln["dst_if"]} -p -n -s {SNAPLEN["headers"]} -U '
+                           f'-w /out/joins.pcap udp {side}and not portrange {ports}', root=True)]
+        elif taps:
             main = next(name for name in taps if name != 'raw')
             g, p, _ = taps[main]
             procs.append(Proc('analyser', 'dst', 'tools', f'tsp -I ip {g}:{p} -P continuity -P pcrverify -O drop'))
         if self.test.capture != 'none':
             snap = SNAPLEN[self.test.capture]
-            ports = f'{profiles.CROSS_PORT}-{profiles.CROSS_PORT + profiles.CROSS_MAX - 1}'
             for ln in self.prov.paths.links:
                 for ns, dev in (('src', ln['src_if']), ('dst', ln['dst_if'])):
                     procs.append(Proc(f'pcap-{ns}{ln["k"]}', ns, 'tools',
@@ -277,8 +292,8 @@ class Cell:
         return dirs
 
     def compress_captures(self):
-        """gzip the run's pcaps and qlogs in place."""
-        for f in [*self.out.glob('*.pcap'), *self.out.glob('qlog-*/*')]:
+        """gzip the run's pcaps, qlogs and joins' arrival logs in place."""
+        for f in [*self.out.glob('*.pcap'), *self.out.glob('qlog-*/*'), *self.out.glob('join-*.jsonl')]:
             if f.is_file() and f.suffix != '.gz':
                 with open(f, 'rb') as src, gzip.open(f'{f}.gz', 'wb', compresslevel=1) as dst:
                     shutil.copyfileobj(src, dst, 1 << 20)
@@ -343,6 +358,10 @@ class Cell:
                     playout_ms=self.ctx.playout_ms, features=self.ctx.features, taps=list(self.lane.taps(self.ctx)),
                     wall_clock=self.wall,
                     seeds=self.profile.seeds(self.repeat), topology=dict(links=prov.paths.links))
+        if self.ctx.joins:
+            meta['joins'] = dict(n=self.ctx.joins, every_s=lanes.JOIN_EVERY_S, run_s=lanes.JOIN_RUN_S,
+                                 view_s=lanes.JOIN_VIEW_S, packets=self.variant.get('pkts', lanes.MSFTS_PACKETS),
+                                 port=lanes.JOIN_PORT, burst=lanes.BURST_DATAGRAMS)
         path_meta = getattr(prov, 'cell_meta', None)
         if path_meta:
             meta['path'] = dict(start=path_meta())
@@ -366,7 +385,8 @@ class Cell:
             viewer_procs = self.lane.viewer_procs(self.ctx)
             if self.viewers is not None:
                 meta['viewers'] = self.viewers
-            meta['capture'] = dict(mode=self.test.capture, qlog=self.capture_env(lane_procs, run_dir),
+            joiner = [self.lane.joiner(self.ctx)] if self.ctx.joins else []
+            meta['capture'] = dict(mode=self.test.capture, qlog=self.capture_env(lane_procs + joiner, run_dir),
                                    ts=['in', *self.ts_captures()] if self.test.capture_ts else [])
             source = [Proc('source', 'src', 'tools',
                            sources.tsp_cmd('/out/source.fifo' if live else f'/sources/{name}'), 'source')]
@@ -375,7 +395,7 @@ class Cell:
                 source.insert(0, Proc('encoder', 'src', 'ffmpeg', f'ffmpeg {args} -y /out/source.fifo', 'source'))
             ordered = sorted(lane_procs + source, key=lambda p: STAGES.index(p.stage))
             meta['commands'] = {p.name: dict(ns=p.ns, image=prov.image(p.image), cmd=p.cmd, env=p.env)
-                                for p in helpers + ordered + viewer_procs}
+                                for p in helpers + ordered + viewer_procs + joiner}
             t_source = None
             actions = local = None
             for p in ordered:
@@ -423,6 +443,12 @@ class Cell:
                 now = time.monotonic()
                 if len(cpu_samples) < 2 and now >= (w0, w1)[len(cpu_samples)]:
                     cpu_samples.append(self.cpu_sample())
+                if joiner and now >= w0:
+                    p = joiner.pop()
+                    n = prov.start(p, run_dir, bin_dir, self.cid(p))
+                    self.viewer_names.insert(0, n)
+                    self.names.append((n, p.name))
+                    self.roles[n] = (p.name, cpu.role_of(p))
                 if not prov.state(src_name).get('Running', True):
                     break
                 due = (w0, w1, now + 1.0)[len(cpu_samples)]
@@ -454,7 +480,7 @@ class Cell:
                 (self.out / f'{short}.log').write_text(prov.logs(n))
             prov.remove([n for n, _ in self.names])
             prov.collect(run_dir, self.out)
-            if self.test.capture != 'none':
+            if self.test.capture != 'none' or self.ctx.joins:
                 self.compress_captures()
             (self.out / 'emu-samples.jsonl').write_text(''.join(json.dumps(s) + '\n' for s in self.samples))
             if 'anchor' in meta:
