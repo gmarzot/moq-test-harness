@@ -439,6 +439,34 @@ class Analysis(unittest.TestCase):
         self.assertLess(s['units']['observed'], 200)
         self.assertIn('SHORT', report.line(s))
 
+    def test_a_run_whose_link_events_did_not_all_happen_fails(self):
+        """8 s run joined at 1 s: the capacity falls at 3 s and is back at 5 s; the event at 20 s is after the end."""
+        down, up = (dict(action='rate', name='dip', factor=f, at_s=t, rc=0) for t, f in ((3, 0.4), (5, 1.0)))
+        planned = [dict(t_s=t, action='rate', name=n, factor=f)
+                   for t, n, f in ((3, 'dip', 0.4), (5, 'dip', 1.0), (20, 'late', 0.4))]
+
+        def score(events, plan=planned):
+            with tempfile.TemporaryDirectory() as d:
+                run = write_run(d, [100.0] * 250)
+                m = dict(json.loads((run / 'meta.json').read_text()), join_s=1, seconds=8)
+                (run / 'meta.json').write_text(json.dumps(m if plan is None else dict(m, events_planned=plan)))
+                (run / 'faults.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in events))
+                return report.analyze(run)
+        for events, plan in (([down, up], planned), ([], []), ([], None)):
+            s = score(events, plan)
+            self.assertEqual((s['verdict'], s.get('missed_events')), ('OK', None))
+            self.assertNotIn('EVENTS', report.line(s))
+        for events in ([down], [down, dict(up, rc=2)]):
+            s = score(events)
+            self.assertEqual(s['missed_events'], [dict(t_s=5, action='rate', name='dip')])
+            self.assertEqual(s['verdict'], 'FAIL')
+            self.assertTrue(report.line(s).endswith('FAIL  EVENTS'))
+        # The change fails and its undo runs: the undo does not stand in for it.
+        s = score([dict(down, rc=2), up])
+        self.assertEqual(s['missed_events'], [dict(t_s=3, action='rate', name='dip')])
+        late_undo = [dict(t_s=3, action='rate', name='dip', factor=0.4), dict(t_s=10, action='rate', name='dip', factor=1.0)]
+        self.assertEqual(score([dict(down, rc=2), dict(up, at_s=10)], late_undo)['verdict'], 'FAIL')
+
     def test_offline_playout_breaks(self):
         units = [(i * 20_000_000, i * 20_000_000 + 100_000_000) for i in range(100)]
         units[50] = (units[50][0], units[50][1] + 400_000_000)

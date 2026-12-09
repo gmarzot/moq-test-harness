@@ -3,7 +3,9 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'lib'))
@@ -668,10 +670,19 @@ class Emulator(unittest.TestCase):
         self.assertEqual([r['action'] for r in done], ['cross_on', 'rate'])
         self.assertIn('tbf rate 25797872bit', wan.cmds[-1])
 
+    def test_timeline_goes_on_when_an_event_falls_due_between_two_clock_readings(self):
+        """The first reading is just before the event, the second just after it."""
+        e = emu.Emulator(topology.Paths('10.79.0.0/16'), FakeWan(), 20e6)
+        e.build(profiles.load('bloat-cable'))
+        readings = iter([0.9999, 1.0001, 1.0002, 1.9999, 2.0001, 2.0002])
+        clock = SimpleNamespace(monotonic=lambda: next(readings), sleep=time.sleep, time=time.time)
+        acts = [(1, 'rate', dict(name='r', factor=0.5)), (2, 'rate', dict(name='r', factor=1.0))]
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(emu, 'time', clock):
+            done = e.run_timeline(acts, 0, f'{d}/faults.jsonl')
+        self.assertEqual([r['at_s'] for r in done], [1, 2])
 
     def test_an_outage_lasts_its_plan_when_qdisc_changes_share_its_time(self):
         """starlink-business at 27 s: a 60 ms outage, a rate change and a delay change planned together."""
-        import time
         wan = ShellWan()
         e = emu.Emulator(topology.Paths('10.79.0.0/16'), wan, 20e6)
         p = profiles.load('starlink-business')
