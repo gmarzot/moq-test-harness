@@ -524,11 +524,13 @@ def impairment(meta, run):
 
 
 def missed_events(meta, events):
-    """The link events planned before the run's end that were not applied, or whose command failed."""
-    done = collections.Counter((e['action'], e.get('name')) for e in events if 'at_s' in e and not e.get('rc'))
+    """The link events planned before the run's end that were not applied, or whose command failed. A change and
+    its undo share action and name, so each record is matched to the plan by its planned time too."""
+    done = collections.Counter((e['action'], e.get('name'), round(e['at_s'], 3)) for e in events
+                               if 'at_s' in e and not e.get('rc'))
     end, missed = meta.get('join_s', 0) + meta['seconds'], []
     for e in meta.get('events_planned') or []:
-        key = (e['action'], e.get('name'))
+        key = (e['action'], e.get('name'), round(e['t_s'], 3))
         if done[key]:
             done[key] -= 1
         elif e['t_s'] < end:

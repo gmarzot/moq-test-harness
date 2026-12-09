@@ -461,6 +461,11 @@ class Analysis(unittest.TestCase):
             self.assertEqual(s['missed_events'], [dict(t_s=5, action='rate', name='dip')])
             self.assertEqual(s['verdict'], 'FAIL')
             self.assertTrue(report.line(s).endswith('FAIL  EVENTS'))
+        # The change fails and its undo runs: the undo does not stand in for it.
+        s = score([dict(down, rc=2), up])
+        self.assertEqual(s['missed_events'], [dict(t_s=3, action='rate', name='dip')])
+        late_undo = [dict(t_s=3, action='rate', name='dip', factor=0.4), dict(t_s=10, action='rate', name='dip', factor=1.0)]
+        self.assertEqual(score([dict(down, rc=2), dict(up, at_s=10)], late_undo)['verdict'], 'FAIL')
 
     def test_offline_playout_breaks(self):
         units = [(i * 20_000_000, i * 20_000_000 + 100_000_000) for i in range(100)]
