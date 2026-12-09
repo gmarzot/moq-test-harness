@@ -89,6 +89,7 @@ class Scenarios(unittest.TestCase):
                       'unknown'),
                      ('mode = "setup"\nback_publisher = "egress"\n', 'need mode = "stream"'),
                      ('mode = "announce"\nlate_s = 0\n', 'late_s'),
+                     ('mode = "stream"\ngap_s = -1\n', 'gap_s'),
                      ('mode = "stream"\nrendezvous_s = 0\n', 'rendezvous_s'),
                      ('mode = "setup"\nrendezvous_s = 10\n', 'need mode = "stream"'))
             for text, msg in cases:

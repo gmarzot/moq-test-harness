@@ -1,0 +1,8 @@
+description = "Example: video through aiomoqt-relay, LAPS and moqx for browsers to watch, with the path moving every minute for ten. Run with moqbench fabric run docker-mixed-video-example example-mixed-video."
+requires    = { relay = 3, subscriber = 1, probe = 1 }
+
+[[test]]
+type     = "fabric"
+scenario = "video-demo"
+topology = "full"
+seconds  = 600
