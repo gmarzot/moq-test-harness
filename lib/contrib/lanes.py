@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 import itertools
 import json
 import math
+import shlex
 
 from contrib import sources, topology
 
@@ -37,6 +38,34 @@ SUB_MEDIA = 'python -m aiomoqt.tools.sub_media'
 VIEWERS = ('moq2ts', 'sub_media')
 MOQ2TS_DRAFTS = (18,)    # drafts the moq2ts viewer runs
 STAMP = '$(date +%s%N)'
+# joins: one viewer joins every JOIN_EVERY_S, so each join falls 50 ms later in a 1 s group, and is stopped after
+# JOIN_RUN_S. JOIN_VIEW_S from its first datagram are scored; the rest is for its program to start and to end.
+JOIN_LANES = ('srt', 'moqt-aiomoqt-msfts')
+JOIN_EVERY_S, JOIN_RUN_S, JOIN_VIEW_S, JOIN_MAX = 6.05, 4.9, 4, 100
+JOIN_PORT = 6100         # the burst check's tap; join k's is JOIN_PORT + k
+FIRST_TS = 6020          # the staying viewer's output, tapped in its own namespace
+BURST_DATAGRAMS = 1900   # 2.5 MB: a 1 s group at 20 Mb/s, sent at once
+JOIN_PAUSE_S = 0.5       # with no staying viewer, aiomoqt-relay pauses the publisher this long after one leaves
+# argv: joins, command. Starts join k at (k - 1) x JOIN_EVERY_S ({k} and {port} filled in) and ends it with SIGTERM: a
+# relay may go on sending to a viewer that was killed. One JSON line per join in joins.jsonl.
+JOIN_PY = f'''
+import json, subprocess, sys, time
+n, cmd, t0 = int(sys.argv[1]), sys.argv[2], time.monotonic()
+with open("/out/joins.jsonl", "w", buffering=1) as out:
+    for k in range(1, n + 1):
+        time.sleep(max(0, t0 + (k - 1) * {JOIN_EVERY_S} - time.monotonic()))
+        start = time.time_ns()
+        with open(f"/out/join-{{k}}.log", "wb") as log:
+            run = cmd.replace("{{k}}", str(k)).replace("{{port}}", str({JOIN_PORT} + k))
+            p = subprocess.Popen("exec " + run, shell=True, stdout=log, stderr=log)
+            try:
+                p.wait({JOIN_RUN_S})
+                stop = time.time_ns()
+            except subprocess.TimeoutExpired:
+                stop = time.time_ns()
+                p.terminate()
+        out.write(json.dumps(dict(join=k, start_ns=start, stop_ns=stop, rc=p.wait())) + "\\n")
+'''
 
 
 @dataclass
@@ -71,6 +100,7 @@ class Ctx:
     subscribers: int = 1
     viewer: str = 'moq2ts'
     viewer_node: str = ''
+    joins: int = 0    # joins of one viewer, in place of the measured receiver
 
 
 def outputs(playout_ms):
@@ -94,6 +124,27 @@ def srt_buffers(latency_ms, rtt_ms, mux_bps):
 def rist_params(rtt_ms, slot_max_ms):
     return dict(rtt_min=max(5, int(rtt_ms / 2)), rtt_max=max(50, int(2 * rtt_ms + 40)),
                 reorder=max(25, int(slot_max_ms + 5)))
+
+
+def join_taps(ctx):
+    """{tap name: (group, port, D)} on dst: the burst check's, then one per join, so none inherits another's state."""
+    d = ctx.variant.get('lat', ctx.variant['D'])
+    return {('burst' if k == 0 else f'j{k}'): (OUT, JOIN_PORT + k, d) for k in range(ctx.joins + 1)}
+
+
+def join_count(seconds):
+    return min(JOIN_MAX, 1 + int((seconds - JOIN_RUN_S) / JOIN_EVERY_S)) if seconds >= JOIN_RUN_S else 0
+
+
+def joiner(ctx, image, cmd, env=None):
+    return Proc('joiner', 'dst', image, f'python3 -c {shlex.quote(JOIN_PY)} {ctx.joins} {shlex.quote(cmd)}', 'subscriber',
+                env=env or {})
+
+
+def burst_cmd():
+    """Send BURST_DATAGRAMS of null packets to the burst check's tap at once, when the tap has had time to start."""
+    return (f"python3 -c 'import socket, time; time.sleep(3); s = socket.socket(2, 2); d = (bytes([71, 31, 255, 16]) + "
+            f"bytes(184)) * 7; [s.sendto(d, (\"{OUT}\", {JOIN_PORT})) for _ in range({BURST_DATAGRAMS})]'")
 
 
 def again(cmd, name):
@@ -176,6 +227,10 @@ class Lane:
         """Why the lane cannot run this variant with these probed features, or None."""
         return None
 
+    def joiner(self, ctx):
+        """The process that joins and leaves ctx.joins times (JOIN_LANES)."""
+        raise NotImplementedError
+
     def viewers(self, ctx):
         """Where and how the extra subscribers run: a dict for meta.json, or None with one subscriber."""
         if ctx.subscribers <= 1:
@@ -205,21 +260,36 @@ class Srt(Lane):
             return 'the tools image has no SRT AES-GCM (rebuild contrib-tools)'
         return None
 
-    def procs(self, ctx):
+    def taps(self, ctx):
+        return join_taps(ctx) if ctx.joins else super().taps(ctx)
+
+    def commands(self, ctx):
+        """(receiver, sender): the sender calls the listening receiver; with joins the viewer calls the sender."""
         d, t = ctx.variant.get('lat', ctx.variant['D']), ctx.tier
         fc, buf = srt_buffers(d, ctx.rtt_ms, t.mux_bps)
         pps = int(t.pps)
         fec = SRT_FEC[ctx.variant.get('fec', 'none')]
         crypto = SRT_CRYPTO[ctx.variant.get('crypto', 'none')] + fec
         ohead = ctx.variant.get('ohead', 100 if fec else 50)
-        rx = (f'srt-live-transmit -chunk:1316 -s:{pps} -pf:json -statsout:/out/srt-rcv.json '
-              f'"srt://:{SRT_PORT}?mode=listener&latency={d}&lossmaxttl=32&fc={fc}&rcvbuf={buf}{crypto}" '
-              f'"udp://{OUT}:{topology.PORTS_OUT["out"]}?ttl=1"')
+        rx_url, tx_url = f'srt://:{SRT_PORT}?mode=listener', f'srt://{ctx.paths.dst_ip()}:{SRT_PORT}?mode=caller'
+        stats, port = 'srt-rcv', topology.PORTS_OUT['out']
+        if ctx.joins:
+            rx_url, tx_url = f'srt://{ctx.paths.src_ip()}:{SRT_PORT}?mode=caller', rx_url
+            stats, port = 'join-{k}', '{port}'
+        rx = (f'srt-live-transmit -chunk:1316 -s:{pps} -pf:json -statsout:/out/{stats}.json '
+              f'"{rx_url}&latency={d}&lossmaxttl=32&fc={fc}&rcvbuf={buf}{crypto}" "udp://{OUT}:{port}?ttl=1"')
         tx = (f'srt-live-transmit -chunk:1316 -s:{pps} -pf:json -statsout:/out/srt-snd.json "udp://{GROUP_IN}" '
-              f'"srt://{ctx.paths.dst_ip()}:{SRT_PORT}?mode=caller&latency={d}&maxbw=0&inputbw={int(t.mux_bps) // 8}'
+              f'"{tx_url}&latency={d}&maxbw=0&inputbw={int(t.mux_bps) // 8}'
               f'&oheadbw={ohead}&lossmaxttl=32&fc={fc}&sndbuf={buf}&rcvbuf={buf}{crypto}"')
-        return [Proc('srt-rcv', 'dst', 'tools', rx, 'receiver', settle_s=1),
-                Proc('srt-snd', 'src', 'tools', tx, 'sender', settle_s=2)]
+        return rx, tx
+
+    def procs(self, ctx):
+        rx, tx = self.commands(ctx)
+        return ([] if ctx.joins else [Proc('srt-rcv', 'dst', 'tools', rx, 'receiver', settle_s=1)]) + [
+            Proc('srt-snd', 'src', 'tools', tx, 'sender', settle_s=2)]
+
+    def joiner(self, ctx):
+        return joiner(ctx, 'tools', self.commands(ctx)[0])
 
 
 class Rist(Lane):
@@ -354,7 +424,10 @@ class Moqt(Lane):
         if ctx.relay == 'none':
             return None
         if ctx.relay == 'aiomoqt':
-            return aiomoqt_relay_proc(ns, ctx.variant.get('relay_cc', 'bbr'))
+            p = aiomoqt_relay_proc(ns, ctx.variant.get('relay_cc', 'bbr'))
+            if ctx.joins and ctx.subscribers == 1:
+                p.cmd += f' --pause-after {JOIN_PAUSE_S}'
+            return p
         return Proc('relay', ns, 'moqx', '', 'relay', env=moqx_env(ctx.variant.get('relay_cc', 'bbr2')),
                     entrypoint=False, settle_s=3)
 
@@ -368,6 +441,8 @@ class Moqt(Lane):
 
     def viewer_kind(self, ctx):
         """(the viewer the extra subscribers run, why it is not ctx.viewer or None)."""
+        if ctx.joins and ctx.viewer != 'sub_media':
+            return 'sub_media', 'joins taps the first viewer\'s output'
         if ctx.viewer == 'moq2ts':
             if self.codec != 'ts':
                 return 'sub_media', 'moq2ts-receiver reads TS tracks only'
@@ -403,7 +478,8 @@ class Moqt(Lane):
             else:
                 sub = f'{SUB_MEDIA} {v["url"]} -k --draft {draft} -N {self.namespace} -t 0'
                 # A LOC track cannot go to --ts-out; --analyze counts its frames and writes no media.
-                cmd = (counted(again(f'{sub} --ts-out -', name), name) if self.codec == 'ts'
+                cmd = (again(f'{sub} --ts-out udp://127.0.0.1:{FIRST_TS}', name) if ctx.joins and i == 2
+                       else counted(again(f'{sub} --ts-out -', name), name) if self.codec == 'ts'
                        else again(f'{sub} --analyze -i 5 --report /out/{name}-analyze-{STAMP}.csv', name))
                 image, env = 'aiomoqt', dict(AIOPQUIC_GSO='0')
             out.append(Proc(name, v['ns'], image, cmd, 'subscriber', env=env, cpus_node=ctx.viewer_node,
@@ -532,16 +608,19 @@ class AiomoqtMsfts(AiomoqtLoc):
              'repair': ('aiomoqt', f'{SUB_MEDIA} -h', '--repair'),
              'msfts_subgroup': ('aiomoqt', f'{PUB_MEDIA} -h', '--msfts-subgroup-ms'),
              'cc_options': ('aiomoqt', f'{PUB_MEDIA} -h', '--cc-options'),
-             'sub_delivery_timeout': ('aiomoqt', f'{SUB_MEDIA} -h', '--delivery-timeout')}
+             'sub_delivery_timeout': ('aiomoqt', f'{SUB_MEDIA} -h', '--delivery-timeout'),
+             'ts_playout': ('aiomoqt', f'{SUB_MEDIA} -h', '--ts-playout')}
     namespace = 'test/msfts'
     pub_extra = f' --msfts --msfts-packets {MSFTS_PACKETS}'
 
     def variants(self, test, profile):
-        return [dict(relay_variant(test), pub_cc=p, **relay_cc_variant(r), timing=t, **dl, **rp, **pk, **sl, **co, **sd, **dr)
-                for p, r, t, dl, rp, pk, sl, co, sd, dr in itertools.product(
+        ds = [dict(D=d) for d in test.budgets(profile.rtt_ms)] if test.joins else [{}]
+        return [dict(relay_variant(test), pub_cc=p, **relay_cc_variant(r), timing=t, **dl, **rp, **pk, **sl, **co, **sd, **dr,
+                     **d)
+                for p, r, t, dl, rp, pk, sl, co, sd, dr, d in itertools.product(
                     test.pub_cc, test.relay_cc, test.pub_timing, deadline_variants(test, profile),
                     repair_variants(test, profile), packets_variants(test), slice_variants(test),
-                    cc_options_variants(test, profile), sub_deadline_variants(test, profile), draft_variants(test))]
+                    cc_options_variants(test, profile), sub_deadline_variants(test, profile), draft_variants(test), ds)]
 
     def sub_cmd(self, url, ctx=None):
         cmd = super().sub_cmd(url, ctx)
@@ -569,7 +648,7 @@ class AiomoqtMsfts(AiomoqtLoc):
         return False
 
     def taps(self, ctx):
-        return outputs(ctx.playout_ms)
+        return join_taps(ctx) if ctx.joins else outputs(ctx.playout_ms)
 
     def pending(self, features, variant=None):
         missing = [f for f in ('ts_udp', 'msfts', 'ts_out') if not features.get(f)]
@@ -583,6 +662,8 @@ class AiomoqtMsfts(AiomoqtLoc):
             return 'aiomoqt lacks pub_media --cc-options'
         if (variant or {}).get('sdl') and not features.get('sub_delivery_timeout'):
             return 'aiomoqt lacks sub_media --delivery-timeout'
+        if (variant or {}).get('D') and not features.get('ts_playout'):
+            return 'aiomoqt lacks sub_media --ts-playout'
         if (variant or {}).get('draft') not in (None, *MOQX_DRAFTS) and self.on_moqx(variant):
             return f'moqx runs drafts {" and ".join(map(str, MOQX_DRAFTS))}'
         return super().pending(features, variant)
@@ -591,8 +672,17 @@ class AiomoqtMsfts(AiomoqtLoc):
         return (variant or {}).get('relay', 'moqx') == 'moqx'
 
     def receiver_procs(self, ctx, url, env):
+        if ctx.joins:
+            return []
         rx = sub_media_ts(self.sub_cmd(url, ctx), ctx.variant.get('repair'), ctx.variant.get('sdl'))
         return [self.sub_proc(ctx, self.tls(ctx) + rx, env), ts_playout(ctx)]
+
+    def joiner(self, ctx):
+        """sub_media holds its output D behind live and drops what is late, as SRT does."""
+        d = ctx.variant['D']
+        cmd = (f'{self.sub_cmd(self.urls(ctx)[1], ctx)} --ts-out udp://{OUT}:{{port}} --ts-playout {d} --deadline {d} '
+               '--arrival-log /out/join-{k}.jsonl --log-level INFO')
+        return joiner(ctx, 'aiomoqt', cmd, dict(AIOPQUIC_GSO='0'))
 
 
 class AiomoqtDual(AiomoqtMsfts):

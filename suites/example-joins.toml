@@ -1,0 +1,26 @@
+description = "A viewer joining a stream already on air, MoQT and SRT side by side: time to the first byte and the first picture, and the delay it settles at. Run with moqbench contrib run."
+
+[[test]]
+type          = "contribution"
+joins         = true
+lanes         = ["srt", "moqt-aiomoqt-msfts"]
+profiles      = ["clean-50", "clean-100", "isp-transit", "provisioned"]
+seconds       = 120
+relay         = "aiomoqt"
+draft         = [18, 22]
+subscribers   = 2
+rtt_multiples = []
+budgets_ms    = [300]
+note = "one viewer stays on beside the relay, which keeps the stream flowing and the group's start in its cache"
+
+[[test]]
+type          = "contribution"
+joins         = true
+lanes         = ["moqt-aiomoqt-msfts"]
+profiles      = ["clean-50", "clean-100"]
+seconds       = 120
+relay         = "aiomoqt"
+draft         = [18, 22]
+rtt_multiples = []
+budgets_ms    = [300]
+note = "no other viewer: the publisher is paused between joins and resumes at its next group"

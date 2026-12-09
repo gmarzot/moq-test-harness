@@ -26,7 +26,7 @@ TEST_KEYS = {'type', 'lanes', 'profiles', 'source', 'scenario', 'repeats', 'plac
              'rtt_floor_ms', 'budgets_ms', 'playout_ms', 'relay_cc', 'pub_cc', 'seconds', 'note', 'suffix',
              'dual_path', 'ingest', 'pub_timing', 'pub_deadline', 'sub_repair', 'srt_crypto', 'srt_fec', 'relay', 'capture',
              'msfts_packets', 'msfts_subgroup_ms', 'pub_cc_options', 'sub_deadline', 'capture_ts', 'srt_latency_ms',
-             'srt_oheadbw', 'draft', 'subscribers', 'viewer'}
+             'srt_oheadbw', 'draft', 'subscribers', 'viewer', 'joins'}
 CAPTURES = ('none', 'headers', 'full')
 SUITE_KEYS = {'description', 'requires', 'test', 'lane', 'file_source'}
 SCENARIO_KEYS = {'description', 'seconds', 'join_s', 'drain_s', 'source_mode', 'gap_ms', 'break_ms',
@@ -39,7 +39,7 @@ TEST_DEFAULTS = dict(source='mpeg2-20m', scenario='standard', repeats=1, placeme
                      pub_timing=['none'], pub_deadline=['none'], sub_repair=['none'], srt_crypto=['none'], srt_fec=['none'],
                      capture='none', msfts_packets=[7], msfts_subgroup_ms=[0], pub_cc_options=['none'],
                      sub_deadline=['none'], capture_ts=False, srt_latency_ms=['budget'], srt_oheadbw=['auto'],
-                     draft=[18], subscribers=1, viewer='moq2ts')
+                     draft=[18], subscribers=1, viewer='moq2ts', joins=False)
 MAX_SUBSCRIBERS = 200
 VIEWER_NODE = 'viewers'    # docker only: cpus for the extra subscribers
 
@@ -186,6 +186,15 @@ class Test:
         if self.subscribers > 1 and not any(lanes.LANES[n].relay and (self.relay != 'none' or not lanes.LANES[n].direct)
                                             for n in self.lanes):
             raise config.ConfigError(f'{where}: subscribers > 1 needs a lane that runs a relay')
+        if not isinstance(self.joins, bool):
+            raise config.ConfigError(f'{where}: joins is true or false')
+        if self.joins:
+            if not set(self.lanes) <= set(lanes.JOIN_LANES) or self.placement != 'last-mile':
+                raise config.ConfigError(f'{where}: joins runs {" and ".join(lanes.JOIN_LANES)}, last-mile')
+            if self.source in self.file_sources or self.capture_ts:
+                raise config.ConfigError(f'{where}: joins takes a synthetic source and no capture_ts')
+            if self.sub_repair != ['none'] or self.sub_deadline != ['none']:
+                raise config.ConfigError(f'{where}: joins sets the viewer\'s deadline to D; no sub_repair or sub_deadline')
         config.positive_int(where, 'repeats', self.repeats)
         self.seconds = data.get('seconds')
         self.note = data.get('note', '')
