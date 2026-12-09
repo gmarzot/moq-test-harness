@@ -1,0 +1,51 @@
+# Example: video in a browser through a mixed moq-fabric triangle on the local
+# Docker. aio (aiomoqt-relay) takes the publisher, LAPS is the transit relay and
+# moqx serves the browser. aio's direct session to moqx costs 300 (set through
+# peer.metric once the links are up), so traffic goes through LAPS (100 + 100)
+# until a metric change makes the direct link cheaper. aio serves browsers too;
+# LAPS has no WebTransport. Clients use MoQT draft 18, the only draft LAPS
+# clients speak.
+provider = "docker"
+host     = "local"
+tag      = "mixvideo"
+
+[fabric]
+adapter  = "moqx-peering"
+image    = "moqx-peering:latest"            # bin/moqx-peering-build.sh
+topology = "full"
+order    = ["aio", "laps", "moqx"]
+metrics  = [["aio", "moqx", 300]]
+draft    = 18
+aiomoqt  = "0.15.0rc5"
+aiopquic = "0.8.0rc4"
+peer_pip = "aiomoqt==0.15.0rc5"             # the first whose path changes end the current group on the old path
+check_interval_ms = 2000
+clip     = ".testbed/clip.mp4"              # any H.264 mp4; FABRIC.md (Video) has an ffmpeg line
+player   = "http://127.0.0.1:5173/g5-player/"   # moq-playa's g5-player, served by vite from its examples/
+
+[[nodes]]
+name        = "aio"
+roles       = ["relay"]
+adapter     = "aiomoqt-relay"
+relay_args  = ["--dual"]
+viewer_port = 4441
+cpus        = "2-3"
+
+[[nodes]]
+name        = "laps"
+roles       = ["relay"]
+adapter     = "laps"
+image       = "laps:latest"                 # bin/laps-build.sh
+admin_image = "laps:builder-latest"         # carries lapsAdmin
+cpus        = "4-5"
+
+[[nodes]]
+name        = "moqx"
+roles       = ["relay"]
+viewer_port = 4443
+cpus        = "6-7"
+
+[[nodes]]
+name  = "client"
+roles = ["publisher", "subscriber", "probe"]
+cpus  = "8-11"

@@ -108,7 +108,7 @@ is reported as SKIP, and the suite goes on.
 | `edge-scale` | one load_sim audience per relay | every audience holds the gate on its own |
 | `late-join` | an MSF publisher (pub_media: catalog and audio), then one late `sub_media --analyze` per relay: time to catalog and to each track's first frame | catalog received, every track delivered without duplicates; a refused catalog joining FETCH across peering is XFAIL (`expect_across`) |
 | `video-metric` | a looped video for browsers beside the reference stream, while the ingest relay moves the egress relay's traffic between the direct link and the transit relay every 30 s, at a group's end (see [Video](#video)) | per event: `hitless` for the reference subscribers; the video is for watching |
-| `video-demo` | `video-metric` for ten minutes, with a change every minute | as `video-metric` |
+| `video-demo` | `video-metric` for ten minutes, with a change every minute and the reference subscribers started 2 s apart | as `video-metric` |
 | `metric-flip` | path changes through each relay's own control API: onto the direct link at a group's end and mid-group, then by the transit relay, each followed by a change back | per event: `hitless`; each event is labelled with where in its group the publisher was |
 | `datagram-transit-origin` | datagrams published on the transit relay, a subscriber on every relay | every subscriber gets every datagram once |
 | `datagram-through-transit` | datagrams from the ingest relay while the transit relay has a local subscriber | every subscriber, the egress relay's included, gets every datagram once |
@@ -159,14 +159,15 @@ the load hosts.
 links are up, and `config` runs each relay image's config validation; the
 last two start no clients.
 
-Stream scenarios may also start the publisher at `pub_start_s` (default 0)
-and end the reference subscribers at `sub_stop_s` (default two seconds before
-the end), run a second publisher on `back_publisher` (a node or role) whose
-track (namespace `<ns>-back`) every subscriber relay also receives as
-`back-<node>`, publish the deployment's `clip` beside it (`video = true`, see
-[Video](#video)), collect the event logs of aiomoqt-relay nodes that keep one
-(`relay_events = true`: `poll-events-<node>.jsonl`, read every 0.5 s), and name
-subscribers and path expectations.
+Stream scenarios may also start the publisher at `pub_start_s` (default 0), start
+the reference subscribers `gap_s` apart (default 0: all at `sub_start_s`) and end
+them at `sub_stop_s` (default two seconds before the end), run a second publisher
+on `back_publisher` (a node or role) whose track (namespace `<ns>-back`) every
+subscriber relay also receives as `back-<node>`, publish the deployment's `clip`
+beside it (`video = true`, see [Video](#video)), collect the event logs of
+aiomoqt-relay nodes that keep one (`relay_events = true`:
+`poll-events-<node>.jsonl`, read every 0.5 s), and name subscribers and path
+expectations.
 
 - `[[subscriber]]`: `name`, `on` (a node or role) and `expect` (`complete`,
   the default, or `none`). `sub.*` events start and end it; it runs as
@@ -354,6 +355,20 @@ the ingest and egress relays; its metric changes move the egress viewer's path
 while the ingest viewer's stays put. The links ask the player for a 500 ms buffer.
 The scenario polls the relays every second and collects their event logs, for the
 live view's video paths.
+
+`docker-mixed-video-example` is the same triangle with three implementations:
+aiomoqt-relay takes the publisher, LAPS is the transit relay and moqx serves the
+browser. `example-mixed-video` runs `video-demo` on it, which starts the reference
+subscribers apart because LAPS can stop delivering when several join at the same
+moment. If a viewer gets nothing, stop the run with Ctrl-C and start it again: each
+run brings up a new fabric.
+
+```bash
+./bin/aiomoqt-relay-build.sh docker-mixed-video-example
+./bin/moqx-peering-build.sh docker-mixed-video-example
+./bin/laps-build.sh docker-mixed-video-example
+./bin/moqbench fabric run docker-mixed-video-example example-mixed-video
+```
 
 On WSL2 with NAT networking, a browser on Windows does not reach UDP ports on
 WSL's loopback. Copy the deployment to `deployments/<name>.local.toml`, set its

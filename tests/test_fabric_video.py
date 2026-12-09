@@ -8,12 +8,14 @@ import sys
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 import urllib.parse
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'lib'))
 import config  # noqa: E402
 from fabric import certs  # noqa: E402
+from fabric import run as runmod  # noqa: E402
 from fabric.docker import CLIP, DockerFabric  # noqa: E402
 from fabric.run import Run, load_scenario  # noqa: E402
 
@@ -120,6 +122,48 @@ class VideoTest(unittest.TestCase):
         self.assertEqual([t['scenario'] for t in config.load_suite('example-video-fabric').fabric_tests],
                          ['video-metric'])
         self.assertEqual({(e['on'], e['peer']) for e in scen['event']}, {('ingest', 'egress')})
+
+    def stream_steps(self, run):
+        """[(seconds from the run start, name, planned seconds)] of what a stream launches, on a clock only sleep moves."""
+        clock, steps = [0.0], []
+        run.fab.telemetry, run.fab.now, run.wait = (lambda *a, **k: None), (lambda: 0.0), (lambda *a: [])
+        run.launch = lambda name, argv, where=None: steps.append((clock[0], name, int(argv[argv.index('-t') + 1])))
+        with mock.patch.object(runmod.time, 'sleep', lambda s: clock.__setitem__(0, clock[0] + s)), \
+                mock.patch.object(runmod.time, 'monotonic', lambda: clock[0]), \
+                mock.patch.object(runmod.faults, 'Timeline'):
+            run.stream()
+        return steps
+
+    def test_subscribers_start_apart_and_end_together(self):
+        pub = [(0, 'pub', 605), (0, 'video', 605)]
+        run = self.run_for(scenario='video-demo', seconds=600)
+        self.assertEqual(self.stream_steps(run), pub + [(2, 'sub-ingest', 596), (4, 'sub-transit', 594),
+                                                        (6, 'sub-egress', 592)])
+        run = self.run_for(scenario='video-demo', seconds=600)
+        run.scen.pop('gap_s')
+        self.assertEqual(self.stream_steps(run), pub + [(2, f'sub-{n}', 596) for n in run.fab.order])
+        run = self.run_for(scenario='video-demo', seconds=600)
+        run.scen['pub_start_s'] = 5
+        self.assertEqual([(t, n) for t, n, _ in self.stream_steps(run)],
+                         [(2, 'sub-ingest'), (4, 'sub-transit'), (5, 'pub'), (5, 'video'), (6, 'sub-egress')])
+
+    def test_last_subscriber_starts_before_the_first_event(self):
+        scen = dict(load_scenario('video-demo'), gap_s=29)
+        with mock.patch.object(runmod, 'load_scenario', lambda name: scen):
+            with self.assertRaisesRegex(config.ConfigError, 'last subscriber starts at 60 s'):
+                self.run_for(scenario='video-demo', seconds=600)
+
+    def test_mixed_example(self):
+        dep = config.load_deployment('docker-mixed-video-example')
+        f = dep.fabric
+        self.assertEqual([f.node_adapter(n) for n in f.order], ['aiomoqt-relay', 'laps', 'moqx-peering'])
+        self.assertEqual(f.runtime_metrics(), {('aio', 'moqx'): 300})
+        self.assertEqual(DockerFabric(dep).viewers(), {'aio': 'https://127.0.0.1:4441/',
+                                                       'moqx': 'https://127.0.0.1:4443/moq-relay'})
+        f.clip = self.clip
+        for test in config.load_suite('example-mixed-video').fabric_tests:
+            run = Run(dep, test, 't', self.tmp.name)
+            self.assertEqual((run.scen['video'], run.sub_draft), (True, 18))
 
     def test_needs_a_clip(self):
         with self.assertRaisesRegex(config.ConfigError, 'name an mp4 as clip'):

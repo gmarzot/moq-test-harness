@@ -120,6 +120,8 @@ def load_scenario(name):
             raise config.ConfigError(f'{where}: {key} must be seconds from the run start')
     if 'sub_stop_s' in data and data['sub_stop_s'] <= data.get('sub_start_s', 2):
         raise config.ConfigError(f'{where}: sub_stop_s must come after sub_start_s')
+    if not seconds(data.get('gap_s', 0)):
+        raise config.ConfigError(f'{where}: gap_s must be seconds, 0 or more')
     for key in ('late_s', 'rendezvous_s'):
         if key in data and not seconds(data[key], positive=True):
             raise config.ConfigError(f'{where}: {key} must be seconds above 0')
@@ -171,6 +173,12 @@ class Run:
         if late or self.scen.get('sub_stop_s', 0) > test['seconds']:
             raise config.ConfigError(f'{at}: expectation windows or sub_stop_s end after the test\'s '
                                      f'{test["seconds"]} s')
+        if self.scen['mode'] == 'stream' and self.scen.get('gap_s'):
+            last = max((t for t, _ in self.sub_starts(spec.order)), default=0)
+            end = self.scen.get('sub_stop_s', test['seconds'] - 2)
+            if last >= min([end, *(e['at_s'] for e in self.scen['event'])]):
+                raise config.ConfigError(f'{at}: with gap_s the last subscriber starts at {last:g} s, which must come '
+                                         'before the first event and the subscribers\' end')
         if 'subs' in test and not self.scen['population']:
             raise config.ConfigError(f'{at}: subs sets the size of a population, and {test["scenario"]} has none')
         if self.back and self.back == topology.resolve(self.scen.get('publisher', 'ingest'), spec.order):
@@ -345,9 +353,14 @@ class Run:
                 return sorted(set(names) - done)
             time.sleep(1)
 
+    def sub_starts(self, order):
+        """[(seconds from the run start, relay)] of a stream's reference subscribers, gap_s apart."""
+        first, gap = self.scen.get('sub_start_s', 2), self.scen.get('gap_s', 0)
+        return [(first + gap * i, n) for i, n in enumerate(subscriber_nodes(self.scen, order))]
+
     def stream(self):
         """The publisher at pub_start_s (and a second one on back_publisher, whose track every subscriber
-        relay also receives), reference subscribers from sub_start_s to sub_stop_s, and the events."""
+        relay also receives), reference subscribers from sub_start_s (gap_s apart) to sub_stop_s, and the events."""
         secs = self.test['seconds']
         sub_start, pub_start = self.scen.get('sub_start_s', 2), self.scen.get('pub_start_s', 0)
         sub_end = self.scen.get('sub_stop_s', secs - 2)
@@ -356,10 +369,10 @@ class Run:
                            events_s=EVENTS_S if self.scen.get('relay_events') else None)
         self.t_zero = self.fab.now()
         start = self.t_start = time.monotonic()
-        subs = subscriber_nodes(self.scen, self.fab.order)
-        for at, step in sorted(((pub_start, 'pub'), (sub_start, 'subs')), key=lambda s: (s[0], s[1] != 'pub')):
+        steps = [(pub_start, 0, None), *((at, 1, n) for at, n in self.sub_starts(self.fab.order)), (sub_start, 2, None)]
+        for at, step, n in sorted(steps, key=lambda s: s[:2]):
             time.sleep(max(0.0, start + at - time.monotonic()))
-            if step == 'pub':
+            if step == 0:
                 self.launch('pub', self.pub_argv(secs + 5 - pub_start, self.pub_ns(False)))
                 if self.back:
                     self.launch('pub-back', self.pub_argv(secs + 5 - pub_start, self.pub_ns(False), ns=self.back_ns,
@@ -367,14 +380,12 @@ class Run:
                 if self.video_ns:
                     self.launch('video', self.video_argv(secs + 5 - pub_start))
                 self.start_peers(secs)
-                continue
-            for n in subs:
+            elif step == 1:
                 where = self.fab.sub_target(n)
-                self.launch(f'sub-{n}', self.sub_argv(n, sub_end - sub_start, where=where), where=where)
+                self.launch(f'sub-{n}', self.sub_argv(n, sub_end - at, where=where), where=where)
                 if self.back:
-                    self.launch(f'back-{n}', self.sub_argv(n, sub_end - sub_start, ns=self.back_ns, where=where),
-                                where=where)
-            if self.scen['population']:
+                    self.launch(f'back-{n}', self.sub_argv(n, sub_end - at, ns=self.back_ns, where=where), where=where)
+            elif self.scen['population']:
                 self.populations(sub_end - sub_start - 2)
         self.events = faults.Timeline(self.scen['event'], self.out / 'faults.jsonl').run(self.fab, start,
                                                                                          subs=self.sub_action)
