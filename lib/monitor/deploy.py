@@ -6,6 +6,7 @@ from pathlib import Path
 import shlex
 import subprocess
 import tarfile
+import time
 
 from contrib.lanes import REPAIR_HISTORY_S, srt_buffers
 
@@ -250,13 +251,14 @@ def sender_files(mon, home, user):
 
 
 def tar_of(files):
-    buf = io.BytesIO()
+    buf, now = io.BytesIO(), int(time.time())
     with tarfile.open(fileobj=buf, mode='w') as t:
         for name, text in sorted(files.items()):
             data = text.encode()
             info = tarfile.TarInfo(name)
             info.size = len(data)
             info.mode = 0o755 if name.endswith(('.sh', '.py')) else 0o644
+            info.mtime = now   # the dashboard's server answers 304 to a browser whose copy is no older
             t.addfile(info, io.BytesIO(data))
     return buf.getvalue()
 

@@ -1,11 +1,13 @@
 """moqbench monitor: spec checks, generated scripts and units, and the per-second rollup."""
 import collections
 import datetime
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -261,6 +263,10 @@ class ScriptTest(unittest.TestCase):
             load(SPEC.replace('rtt_ms = 60', 'rtt_ms = 60\npaused = "yes"'))
         with self.assertRaisesRegex(spec.SpecError, 'not paused'):
             load(SPEC.replace('kind = "', 'paused = true\nkind = "'))
+
+    def test_files_carry_the_deploy_time(self):
+        with tarfile.open(fileobj=io.BytesIO(deploy.tar_of({'www/index.html': 'x'}))) as t:
+            self.assertGreater(t.getmember('www/index.html').mtime, time.time() - 60)
 
     def test_monitor_json_labels_and_run(self):
         mon = load(SPEC.replace('rtt_ms = 60', 'rtt_ms = 60\nlabel = "SRT, direct"\ndetail = "latency 500 ms"'))
