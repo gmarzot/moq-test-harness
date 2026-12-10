@@ -1,12 +1,7 @@
-# Example: a mixed moq-fabric across three regions, one 2-OCPU relay in each, and a
-# reference VM beside the first for the publisher. aiomoqt-relay in ashburn takes the
-# publisher, LAPS in chicago is in the middle and moqx in phoenix serves browsers.
-# ashburn's direct session to phoenix costs 300 (set through peer.metric once the
-# links are up), so phoenix is fed through chicago until a metric change makes the
-# direct link cheaper. Each relay runs its own reference subscriber. ashburn and
-# phoenix serve WebTransport on 4433 to browsers at allowed_cidrs. The three relay
-# images are built on this machine and copied with --from local (FABRIC.md, Across
-# regions). Account settings go in deployments/oci.local.toml.
+# Example: oci-regions with one implementation per region. aiomoqt-relay (ashburn)
+# takes the publisher, LAPS (chicago) is in the middle and moqx (phoenix) serves
+# browsers. Images are built locally and copied with --from local (FABRIC.md, Across
+# regions); account settings go in deployments/oci.local.toml.
 provider = "oci"
 region   = "us-ashburn-1"
 arch     = "amd64"
