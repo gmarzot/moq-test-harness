@@ -569,6 +569,8 @@ def analyze(run_dir):
         due = [t for t in ((row.get('life') or [None, None])[1],
                            mk['connecting'] + s['planned_s'] if 'connecting' in mk and s['planned_s'] else None) if t]
         row['tail_missing'] = cut_short(s, own_sent, min(due)) if due else None
+        # Events are judged up to 1 s before the subscriber is due to stop, as in cut_short.
+        judged_until = min(due) - 1 if due else float('inf')
         if 'connecting' in mk:
             if 'subscribed' in mk:
                 row['markers']['subscribed_ms'] = r3((mk['subscribed'] - mk['connecting']) * 1000)
@@ -583,10 +585,10 @@ def analyze(run_dir):
             row['events'] = []
             for i, ev in enumerate(events):
                 t0 = ev.get('t0')
-                if t0 is None or (own and not running(row.get('life'), t0)):
+                if t0 is None or (own and not running(row.get('life'), t0)) or t0 >= judged_until:
                     continue
                 t_next = events[i + 1]['t0'] if i + 1 < len(events) and events[i + 1].get('t0') else t0 + 30
-                win_end = min(t0 + 10, t_next)
+                win_end = min(t0 + 10, t_next, judged_until)
                 gap_ms, gap_end = gaps(s, t0, win_end)
                 nominal = 1000 / (meta['options'].get('rate') or 30)
                 last_before, first_after = outage(s, t0)
