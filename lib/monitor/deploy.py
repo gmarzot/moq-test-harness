@@ -168,10 +168,10 @@ def run_info(mon, builds=None):
 
 
 def monitor_json(mon, builds=None):
-    """The rollup's spec: every lane is scored at the monitor's budgets; `tap` names the receiver tap of a
-    moqt or srt lane."""
+    """The rollup's spec: a lane is scored at its budget_ms, else at every budget; `tap` names the receiver
+    tap of a moqt or srt lane."""
     def lane(x):
-        d = dict(name=x.name, kind=x.kind, buffers=list(mon.budgets))
+        d = dict(name=x.name, kind=x.kind, buffers=[x.budget_ms] if x.budget_ms else list(mon.budgets))
         if x.kind != 'relay':
             d['tap'] = f'b{x.buffers[0]}' if x.kind == 'moqt' else 'out'
         d.update({k: v for k, v in (('label', x.label), ('detail', x.detail)) if v})

@@ -161,7 +161,7 @@ td.hot { font-weight: 650; }
         <div class="grid2">
           <figure class="chart" data-chart="l-rate"><figcaption><span class="t">Received rate</span><span class="unit">Mb/s</span></figcaption><div class="plot" id="l-rate"></div></figure>
           <figure class="chart" data-chart="l-delay"><figcaption><span class="t">Jitter, delay p99 − p50</span><span class="unit">ms</span></figcaption><div class="plot" id="l-delay"></div></figure>
-          <figure class="chart" data-chart="l-e2e"><figcaption><span class="t">End-to-end latency, worst</span><span class="unit">ms, source to arrival (SRT: release), each second</span></figcaption><div class="plot" id="l-e2e"></div></figure>
+          <figure class="chart" data-chart="l-e2e"><figcaption><span class="t">End-to-end latency, worst</span><span class="unit">ms, source to arrival (SRT: release), each second; dashed: the budget</span></figcaption><div class="plot" id="l-e2e"></div></figure>
           <figure class="chart" data-chart="l-err"><figcaption><span class="t">Errors</span><span class="unit">per second: late at the budget, lost, continuity</span></figcaption><div class="plot" id="l-err"></div></figure>
         </div>
       </div>
@@ -205,7 +205,7 @@ td.hot { font-weight: 650; }
         <figure class="chart" data-chart="c-rate"><figcaption><span class="t">Received rate</span><span class="unit">Mb/s, minute mean</span></figcaption><div class="plot" id="c-rate"></div></figure>
         <figure class="chart" data-chart="c-delay"><figcaption><span class="t">Delay variation p99</span><span class="unit">ms, minute max</span></figcaption><div class="plot" id="c-delay"></div></figure>
         <figure class="chart" data-chart="c-e2e"><figcaption><span class="t">End-to-end latency p50</span><span class="unit">ms, minute mean</span></figcaption><div class="plot" id="c-e2e"></div></figure>
-        <figure class="chart" data-chart="c-e2emax"><figcaption><span class="t">End-to-end latency, worst</span><span class="unit">ms, minute max</span></figcaption><div class="plot" id="c-e2emax"></div></figure>
+        <figure class="chart" data-chart="c-e2emax"><figcaption><span class="t">End-to-end latency, worst</span><span class="unit">ms, minute max; dashed: the budget</span></figcaption><div class="plot" id="c-e2emax"></div></figure>
       </div>
       <div class="panel"><div class="phead"><h3>Errored stretches</h3><span class="note">outside source events</span></div><div class="scroll" id="events"></div></div>
       <div class="panel"><div class="phead"><h3 id="sources-title">Source events</h3><span class="note" id="sources-note"></span></div><div class="scroll" id="sources"></div></div>
@@ -328,7 +328,8 @@ function options(holder, width, height, k = 1, hooks = {}, exp = false) {
            {...axis, size: 50 * k, space: (exp ? 44 : 30) * k, incrs: spec.integer ? INT_INCRS : undefined,
             values: (u, sp) => sp.map(v => num(v, decimals(sp)))}],
     series: [{}, ...spec.series.map(s => ({
-      label: s.label, stroke: s.color, width: 2 * k, spanGaps: !!spec.spanGaps, paths: path,
+      label: s.label, stroke: s.color, width: (s.dash ? 1.5 : 2) * k, dash: s.dash?.map(x => x * k),
+      spanGaps: !!spec.spanGaps, paths: path,
       points: spec.points ? {show: true, size: 7 * k, width: 1.5 * k, stroke: css('--surface'), fill: s.color} : {show: false},
     }))],
     hooks: {setCursor: !exp ? [u => tooltip(u, holder.spec)] : [], ...hooks},
@@ -504,6 +505,9 @@ function liveSpec(series, extra = {}) {
 // Spread of one second's arrival delay; sub_media's delays are relative, so p99 alone has no zero.
 const jitter = l => l.d99.map((v, i) => v == null || l.d50[i] == null ? null : Math.max(0, v - l.d50[i]));
 
+// The selected budget as a dashed rule: a lane under it is on time.
+const withBudget = (series, xs, d) => series.length ? [...series, {label: `${d} ms budget`, color: css('--ink2'), dash: [6, 4], data: xs.map(() => d)}] : series;
+
 function renderLive() {
   if (!live) return;
   const d = buffer(), now = live.generated;
@@ -518,7 +522,7 @@ function renderLive() {
   legend($('h2h-legend'), S(at, () => []));
   plot('l-rate', liveSpec(S(at, l => l.mbps), {zero: true, digits: 2}));
   plot('l-delay', liveSpec(S(at.filter(l => l.d99.some(v => v != null)), jitter), {zero: true, empty: 'No lane reports delay variation.'}));
-  plot('l-e2e', liveSpec(S(at.filter(l => (l.e2e_max || []).some(v => v != null)), l => l.e2e_max),
+  plot('l-e2e', liveSpec(withBudget(S(at.filter(l => (l.e2e_max || []).some(v => v != null)), l => l.e2e_max), live.t, d),
                          {spanGaps: true, empty: 'No lane reports end-to-end latency.'}));
   plot('l-err', liveSpec(S(at, l => errors(l, d)), {zero: true, step: true, integer: true, digits: 0}));
 
@@ -658,7 +662,7 @@ function renderCharts() {
   plot('c-rate', {...base, xs, digits: 2, zero: true, series: laneSeries('mbps')});
   plot('c-delay', {...base, xs, digits: 1, series: laneSeries('d99')});
   plot('c-e2e', {...base, xs, digits: 1, series: laneSeries('e2e')});
-  plot('c-e2emax', {...base, xs, digits: 1, series: laneSeries('e2e_max')});
+  plot('c-e2emax', {...base, xs, digits: 1, series: withBudget(laneSeries('e2e_max'), xs, buffer())});
 }
 
 function renderEvents() {

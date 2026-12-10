@@ -33,9 +33,11 @@ monitors/<name>.local.toml (or any path):
   [[lane]]                               # kind = moqt: pub_media dials sub_media on the receiver
   name = "moqt"; kind = "moqt"; port = 4440; buffers = [500]; repair_ms = 0; msfts_packets = 348; cc = "bbr"
   [[lane]]                               # kind = srt: an SRT caller to a listener on the receiver
-  name = "srt-500"; kind = "srt"; port = 4442; latency_ms = 500; rtt_ms = 60
+  name = "srt-500"; kind = "srt"; port = 4442; latency_ms = 450; rtt_ms = 60
+  budget_ms = 500                        # any lane, optional: scored at this budget only (default: every budget);
+                                         # SRT plays latency_ms after the sender, so leave room for the path
   label = "SRT, direct"                  # any lane, optional: the dashboard's name for it (default: name)
-  detail = "latency 500 ms"              # any lane, optional: a one-line subtitle
+  detail = "latency 450 ms"              # any lane, optional: a one-line subtitle
 """
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -95,6 +97,7 @@ class Lane:
     cc: str = 'bbr'
     latency_ms: int = 0
     rtt_ms: int = 0
+    budget_ms: int = 0
     label: str = ''
     detail: str = ''
     publisher: str = ''
@@ -169,6 +172,10 @@ def lane(d):
         if ln.latency_ms <= 0:
             raise SpecError(f'lane {name}: an srt lane needs latency_ms')
         ln.buffers = [ln.latency_ms]
+        if ln.budget_ms and ln.latency_ms >= ln.budget_ms:
+            raise SpecError(f'lane {name}: latency_ms must be below budget_ms, which also covers the path')
+    if ln.budget_ms < 0:
+        raise SpecError(f'lane {name}: budget_ms is positive ms')
     return ln
 
 
@@ -232,5 +239,8 @@ def load(path):
     rx = host(d['receiver'], 'receiver')
     if rx.clock_port and (rx.clock_port in ports or not 0 < rx.clock_port < 65536):
         raise SpecError(f'{path}: clock_port is a UDP port no lane uses')
-    return Monitor(name, rx, sender, lanes, text(str(path), 'path', d.get('path', '')),
-                   budgets(d.get('budgets', list(BUDGETS))), pubs)
+    scored = budgets(d.get('budgets', list(BUDGETS)))
+    for x in lanes:
+        if x.budget_ms and x.budget_ms not in scored:
+            raise SpecError(f'lane {x.name}: budget_ms {x.budget_ms} is not one of budgets')
+    return Monitor(name, rx, sender, lanes, text(str(path), 'path', d.get('path', '')), scored, pubs)
