@@ -308,6 +308,7 @@ per-subscriber moq-bench logs and `moqbench.csv`), and `versions.txt`.
 | `DELIVERY_TIMEOUT`, `MP_THREADS`, `MP_RAMP` | 500, 32, 64 | `moqperf-ramp` client: delivery timeout, threads, subscribers added per second |
 | `SCENARIO`, `RATE` | one track, 30 | load_sim; a scenario's audiences run on every subscriber host |
 | `AIOMOQT_EXTRA` | | extra flags for both aiomoqt tools, e.g. `--max-queued-bytes` |
+| `AIOMOQT_RELAY_ARGS` | | extra flags for aiomoqt-relay, e.g. `--fanout`; a suite test sets it with `aiomoqt_relay_args` |
 
 ### Watching a run
 

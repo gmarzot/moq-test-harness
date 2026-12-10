@@ -300,7 +300,15 @@ class Plans(unittest.TestCase):
                 return subprocess.run(['bash', '-c', f'source {ROOT}/lib/run.sh; relay_cmd aiomoqt 1'], cwd=d,
                                       capture_output=True, text=True, env={'PATH': '/usr/bin:/bin', **env}).stdout
         self.assertNotIn('--workers', cmd())
+        self.assertIn(' --draft 22,20,18,16 ', cmd())
         self.assertIn(' --workers 3', cmd(AIOMOQT_WORKERS='3'))
+        self.assertTrue(cmd(AIOMOQT_RELAY_ARGS='--fanout').rstrip().endswith(' --cc-algo bbr --fanout'))
+
+    def test_aiomoqt_relay_args_are_plain_flags(self):
+        test = dict(type='capacity', tool='aiomoqt', video='720p', max_per_box=10, seconds=10)
+        config.Suite('s', dict(test=[dict(test, aiomoqt_relay_args='--fanout')]))
+        with self.assertRaisesRegex(config.ConfigError, 'aiomoqt_relay_args'):
+            config.Suite('s', dict(test=[dict(test, aiomoqt_relay_args='--fanout; reboot')]))
 
     def test_threads_all_comes_from_the_relay_node(self):
         tree = self.in_tree(self.DEPLOYMENT, self.SUITE % (1, 'moqperf'), 'deployment = "x"\nsuites = ["x"]\n')
