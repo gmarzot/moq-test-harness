@@ -38,6 +38,7 @@ monitors/<name>.local.toml (or any path):
                                          # SRT plays latency_ms after the sender, so leave room for the path
   label = "SRT, direct"                  # any lane, optional: the dashboard's name for it (default: name)
   detail = "latency 450 ms"              # any lane, optional: a one-line subtitle
+  paused = true                          # any lane, optional: not deployed or scored; the dashboard shows its place
 """
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -101,6 +102,7 @@ class Lane:
     label: str = ''
     detail: str = ''
     publisher: str = ''
+    paused: bool = False
 
 
 @dataclass
@@ -112,6 +114,8 @@ class Monitor:
     path: str = ''
     budgets: list = field(default_factory=lambda: list(BUDGETS))
     publishers: list = field(default_factory=list)
+    paused: list = field(default_factory=list)
+    order: list = field(default_factory=list)   # every lane's name, paused ones included, in the spec's order
 
     def p2p(self):
         return [lane for lane in self.lanes if lane.kind != 'relay']
@@ -176,6 +180,8 @@ def lane(d):
             raise SpecError(f'lane {name}: latency_ms must be below budget_ms, which also covers the path')
     if ln.budget_ms < 0:
         raise SpecError(f'lane {name}: budget_ms is positive ms')
+    if not isinstance(ln.paused, bool):
+        raise SpecError(f'lane {name}: paused is true or false')
     return ln
 
 
@@ -208,8 +214,8 @@ def load(path):
     d = tomllib.loads(path.read_text())
     lanes = [lane(x) for x in d.get('lane', [])]
     pubs = [publisher(x) for x in d.get('publisher', [])]
-    if not lanes:
-        raise SpecError(f'{path}: no [[lane]]')
+    if not any(not x.paused for x in lanes):
+        raise SpecError(f'{path}: no [[lane]] that is not paused')
     names = [x.name for x in lanes]
     if len(set(names)) != len(names):
         raise SpecError(f'{path}: lane names repeat')
@@ -243,4 +249,5 @@ def load(path):
     for x in lanes:
         if x.budget_ms and x.budget_ms not in scored:
             raise SpecError(f'lane {x.name}: budget_ms {x.budget_ms} is not one of budgets')
-    return Monitor(name, rx, sender, lanes, text(str(path), 'path', d.get('path', '')), scored, pubs)
+    return Monitor(name, rx, sender, [x for x in lanes if not x.paused], text(str(path), 'path', d.get('path', '')),
+                   scored, pubs, [x for x in lanes if x.paused], names)

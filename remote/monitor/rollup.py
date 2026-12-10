@@ -630,15 +630,20 @@ class Rollup:
 
     # outputs
     def lanes_meta(self):
-        return [dict(name=x['name'], kind=x['kind'], label=x.get('label') or x['name'], detail=x.get('detail', ''))
-                for x in self.spec['lanes']]
+        """Every lane in the spec's order with its budgets; a paused lane, not scored, is flagged."""
+        by_name = {x['name']: x for x in self.spec['lanes']}
+        by_name.update({x['name']: dict(x, paused=True) for x in self.spec.get('paused', [])})
+        return [dict(name=x['name'], kind=x['kind'], label=x.get('label') or x['name'], detail=x.get('detail', ''),
+                     buffers=x['buffers'], **({'paused': True} if x.get('paused') else {}))
+                for x in (by_name[n] for n in self.spec.get('order') or by_name)]
 
     def live_data(self, now):
         end = int(now) - LIVE_EDGE_S
         ts = list(range(end - LIVE_S + 1, end + 1))
-        lanes = []
-        for lane, meta in zip(self.spec['lanes'], self.lanes_meta()):
+        lanes, metas = [], {x['name']: x for x in self.lanes_meta()}
+        for lane in self.spec['lanes']:
             name, kind = lane['name'], lane['kind']
+            meta = metas[name]
             ring = self.live[name]
             slots = [ring.get(s) for s in ts]
 
@@ -662,7 +667,7 @@ class Rollup:
                     ('t', 'rtt', 'mbps', 'lost', 'retrans', 'dropped', 'belated', 'ms_buf'))}
             lanes.append(out)
         return dict(generated=round(now, 1), monitor=self.spec.get('name'), run=self.spec.get('run') or {}, t=ts,
-                    lanes=lanes, clock=self.clock.latest(),
+                    lanes=lanes, meta=self.lanes_meta(), clock=self.clock.latest(),
                     buffers=sorted({d for lane in self.spec['lanes'] for d in lane['buffers']}))
 
     def write_live(self, now):

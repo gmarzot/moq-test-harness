@@ -37,6 +37,9 @@ what runs and which hop is the long one. The dashboard's run line shows the sour
 `path` (default: the sender to the receiver at a lane's `rtt_ms`), and the package versions `deploy` found on
 each host. Chart PNGs carry the labels and the run line.
 
+A lane with `paused = true` is not deployed or scored; the dashboard keeps its place, marked paused. Colours
+follow the lanes' order in the spec, paused ones included.
+
 A `relay` listener that goes 30 s without media, or with every packet late at its largest buffer, stops and
 subscribes again, as a player re-syncs. A track that ends and comes back, such as a daily publisher restart,
 is picked up that way; the seconds in between are scored.
@@ -75,6 +78,10 @@ running, a report up to 3 s after the last one covers the seconds between them.
 Availability is 1 − errored seconds ÷ observed seconds. Nines is −log10 of the errored fraction. With no
 errored second in n seconds, the dashboard shows the 95 % confidence bound log10(n / 3) instead (the rule of
 three): claiming five nines with no errored second takes about 300,000 s, or 3.5 days.
+
+The dashboard opens with these nines since the run began, one cell per budget: a row for lanes scored at their
+own budget, a row for lanes scored at every budget, each with its late, lost, continuity and down seconds and
+its worst latency over the last 5 minutes. A restart of the rollup keeps the count.
 
 Every delivery outage counts, short or planned. `moqbench monitor event` records why one happened:
 

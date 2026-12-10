@@ -246,6 +246,22 @@ class ScriptTest(unittest.TestCase):
         self.assertEqual([x['buffers'] for x in m['lanes']], [[200, 500], [200, 500], [200, 500], [500], [200, 500], [200, 500]])
         self.assertIn('latency=450&', deploy.receiver_files(mon, '/home/u', 'u')[0]['run/rx-srt-500.sh'])
 
+    def test_paused_lane(self):
+        mon = load(PUB.replace('ha = "merge"\n', 'ha = "merge"\npaused = true\n'))
+        self.assertEqual([x.name for x in mon.lanes], ['relay-a', 'moqt', 'moqt-repair', 'srt-500', 'via-a'])
+        self.assertEqual([x.name for x in mon.paused], ['merge'])
+        self.assertEqual(mon.order, ['relay-a', 'moqt', 'moqt-repair', 'srt-500', 'via-a', 'merge'])
+        m = json.loads(deploy.monitor_json(mon))
+        self.assertEqual([x['name'] for x in m['lanes']], mon.order[:-1])
+        self.assertEqual(m['paused'], [dict(name='merge', kind='relay', buffers=[200, 500])])
+        self.assertEqual(m['order'], mon.order)
+        files, units = deploy.receiver_files(mon, '/home/u', 'u')
+        self.assertFalse([k for k in [*files, *units] if 'merge' in k])
+        with self.assertRaisesRegex(spec.SpecError, 'paused is true or false'):
+            load(SPEC.replace('rtt_ms = 60', 'rtt_ms = 60\npaused = "yes"'))
+        with self.assertRaisesRegex(spec.SpecError, 'not paused'):
+            load(SPEC.replace('kind = "', 'paused = true\nkind = "'))
+
     def test_monitor_json_labels_and_run(self):
         mon = load(SPEC.replace('rtt_ms = 60', 'rtt_ms = 60\nlabel = "SRT, direct"\ndetail = "latency 500 ms"'))
         builds = {'receiver': {'aiomoqt': '1.0'}, 'sender': {'aiomoqt': '1.0', 'srt': '1.5'}}
@@ -631,12 +647,28 @@ class RollupTest(RollupFixture):
         self.assertIsNone(c.source_us(100, pcr, (T0 + rollup.MAP_STALE_S + 5) * 1e6))
 
 
+    def test_a_paused_lane_is_listed_not_scored(self):
+        spec_ = json.loads((self.root / 'monitor.json').read_text())
+        spec_['paused'] = [dict(name='relay-b', kind='relay', buffers=list(spec.RELAY_BUFFERS), label='Relay B')]
+        spec_['order'] = ['relay-a', 'relay-b', 'moqt', 'srt-500']
+        (self.root / 'monitor.json').write_text(json.dumps(spec_))
+        self.rows('relay-a', [interval(T0 + i + 1.002) for i in range(30)])
+        out = self.run_rollup(T0 + 30 + rollup.EDGE_S + 1)
+        self.assertEqual([(x['name'], x.get('paused', False)) for x in out['status']['lanes']],
+                         [('relay-a', False), ('relay-b', True), ('moqt', False), ('srt-500', False)])
+        self.assertFalse([v for v in out['status']['views'] if v['lane'] == 'relay-b'])
+        live = json.loads((self.root / 'www' / 'data' / 'live.json').read_text())
+        self.assertEqual([x['name'] for x in live['lanes']], ['relay-a', 'moqt', 'srt-500'])
+        self.assertEqual(live['meta'], out['status']['lanes'])
+
     def test_labels_reach_outputs(self):
         self.rows('relay-a', [interval(T0 + i + 1.002) for i in range(30)])
         out = self.run_rollup(T0 + 30 + rollup.EDGE_S + 1)
         meta = {x['name']: x for x in out['status']['lanes']}
-        self.assertEqual(meta['srt-500'], dict(name='srt-500', kind='srt', label='SRT, direct', detail='latency 500 ms'))
-        self.assertEqual(meta['relay-a'], dict(name='relay-a', kind='relay', label='relay-a', detail=''))
+        self.assertEqual(meta['srt-500'], dict(name='srt-500', kind='srt', label='SRT, direct', detail='latency 500 ms',
+                                               buffers=[500]))
+        self.assertEqual(meta['relay-a'], dict(name='relay-a', kind='relay', label='relay-a', detail='',
+                                               buffers=list(spec.RELAY_BUFFERS)))
         self.assertEqual(out['status']['run'], RUN)
         live = json.loads((self.root / 'www' / 'data' / 'live.json').read_text())
         lanes = {x['name']: x for x in live['lanes']}
