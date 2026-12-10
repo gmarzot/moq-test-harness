@@ -125,9 +125,11 @@ class Fabric:
     KEYS = {'adapter', 'image', 'topology', 'order', 'hub', 'links', 'wire', 'subnet', 'threads',
             'check_interval_ms', 'draft', 'aiomoqt', 'aiopquic', 'lab_image', 'stack_dir', 'client_python',
             'dial', 'metrics', 'peer_pip', 'peer_command', 'peer_image', 'link_delay_ms', 'link_delays', 'clip',
-            'player', 'viewer_address'}
+            'player', 'viewer_address', 'moqx_api'}
     ADAPTERS = {'moqx-peering', 'laps', 'aiomoqt-relay'}
     DEFAULT_IMAGES = {'moqx-peering': 'moqx-peering:latest'}
+    # moqx's peering config and admin routes: peering.method and /peering, or the fabric block alone and /fabric.
+    MOQX_APIS = ('peering', 'fabric')
     # Adapters whose relays take a session metric at startup.
     START_METRICS = {'moqx-peering'}
     # Adapters whose relays take a session metric once their links are up (peer.metric).
@@ -148,6 +150,9 @@ class Fabric:
         if self.adapter not in self.ADAPTERS:
             raise ConfigError(f'{where}: fabric adapter must be one of {", ".join(sorted(self.ADAPTERS))}')
         self.image = data.get('image', self.DEFAULT_IMAGES.get(self.adapter))
+        self.moqx_api = data.get('moqx_api', 'peering')
+        if self.moqx_api not in self.MOQX_APIS:
+            raise ConfigError(f'{where}: fabric moqx_api must be one of {", ".join(self.MOQX_APIS)}')
         self.order = list(data.get('order') or relays)
         if sorted(self.order) != sorted(relays):
             raise ConfigError(f'{where}: fabric order must name every relay node once: {", ".join(relays)}')

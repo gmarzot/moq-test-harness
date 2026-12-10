@@ -4,6 +4,9 @@
 #
 #   ./bin/moqx-peering-build.sh <deployment> [ref]   # ref: branch, tag or commit; default peering/moq-peering
 #
+# A build of moqx's fabric integration (src/fabric, /fabric admin routes) needs
+# moqx_api = "fabric" in the deployment's [fabric] table.
+#
 # Fetches openmoq/moqx at ref into ~/moqbench-build/moqx on the Docker host, applies
 # every *.patch in PATCH_DIR (default patches/local/moqx-peering, ignored by git)
 # with git apply, then builds upstream's builder and relay stages and adds
