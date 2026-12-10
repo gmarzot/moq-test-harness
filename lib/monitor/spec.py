@@ -4,12 +4,14 @@ monitors/<name>.local.toml (or any path):
 
   name = "artemis"                       # default: the file's stem
   path = "sender → receiver, 60 ms RTT"  # optional: the path, for the dashboard's run line
+  budgets = [150, 200, 300, 500]         # scored budgets: ms from the source to playout (default shown)
   [receiver]
   ssh = "user@host"                      # address = what senders dial (default: the ssh host)
   dir = "moqmon"                         # remote paths are relative to the remote home unless absolute
   python = "moqmon/venv/bin/python"      # a Python with aiomoqt
   srt = "moqmon/srt/bin/srt-live-transmit"
   web_port = 8088                        # the dashboard, on 127.0.0.1
+  clock_port = 4441                      # optional UDP port: the sender's source clock and offset probe
   [sender]                               # needed by moqt and srt lanes
   ssh = "host"
   dir = "p2p"
@@ -20,8 +22,12 @@ monitors/<name>.local.toml (or any path):
   source_stop = "docker rm -f src"       # optional: run after the source unit stops (a container outlives it)
   source_port = 5000
   mux_bps = 20000000
+  [[publisher]]                          # the sender's source through relays: one pub_media, the same objects to each
+  name = "pub"; url = ["moqt://a:4433", "moqt://b:4433"]; draft = 18; msfts_packets = 348; cc = "bbr"
   [[lane]]                               # kind = relay: sub_media through a relay
   name = "relay-a"; kind = "relay"; url = "moqt://relay:4433"; namespace = "a/b"; draft = 18
+  [[lane]]                               # a relay lane of a [[publisher]]: its namespace, through one of its relays
+  name = "relay-b"; kind = "relay"; url = "moqt://a:4433"; publisher = "pub"
   [[lane]]                               # several relays: sub_media --ha merges them or fails over
   name = "ha"; kind = "relay"; url = ["moqt://a:4433", "moqt://b:4433"]; ha = "failover"; namespace = "a/b"
   [[lane]]                               # kind = moqt: pub_media dials sub_media on the receiver
@@ -39,6 +45,8 @@ import tomllib
 KINDS = ('relay', 'moqt', 'srt')
 HA_MODES = ('merge', 'failover')
 RELAY_BUFFERS = (100, 200, 300, 500, 1000)   # sub_media --analyze's playout buffers
+BUDGETS = (150, 200, 300, 500)
+RESERVED = ('source', 'fan', 'clock', 'rollup', 'web')   # unit names
 NAME = re.compile(r'^[a-z0-9][a-z0-9-]*$')
 TEXT_MAX = {'label': 48, 'detail': 120, 'path': 120}
 
@@ -60,6 +68,16 @@ class Host:
     source_stop: str = ''
     source_port: int = 5000
     mux_bps: int = 20_000_000
+    clock_port: int = 0
+
+
+@dataclass
+class Publisher:
+    name: str
+    url: str | list = ''
+    draft: int = 18
+    msfts_packets: int = 348
+    cc: str = 'bbr'
 
 
 @dataclass
@@ -79,6 +97,7 @@ class Lane:
     rtt_ms: int = 0
     label: str = ''
     detail: str = ''
+    publisher: str = ''
 
 
 @dataclass
@@ -88,9 +107,18 @@ class Monitor:
     sender: Host | None
     lanes: list
     path: str = ''
+    budgets: list = field(default_factory=lambda: list(BUDGETS))
+    publishers: list = field(default_factory=list)
 
     def p2p(self):
         return [lane for lane in self.lanes if lane.kind != 'relay']
+
+    def needs_sender(self):
+        return bool(self.p2p() or self.publishers)
+
+    def clock(self):
+        """True when the sender stamps its source for the receiver."""
+        return bool(self.receiver.clock_port and self.needs_sender())
 
 
 def host(d, role):
@@ -126,8 +154,8 @@ def lane(d):
     ln = Lane(**d)
     ln.label, ln.detail = text(f'lane {name}', 'label', ln.label), text(f'lane {name}', 'detail', ln.detail)
     if kind == 'relay':
-        if not (ln.url and ln.namespace):
-            raise SpecError(f'lane {name}: a relay lane needs url and namespace')
+        if not ln.url or bool(ln.namespace) == bool(ln.publisher):
+            raise SpecError(f'lane {name}: a relay lane needs url, and namespace or publisher')
         several = isinstance(ln.url, list) and len(ln.url) > 1
         if several != bool(ln.ha) or (ln.ha and ln.ha not in HA_MODES):
             raise SpecError(f'lane {name}: several urls need ha = "merge" or "failover", and ha needs several urls')
@@ -144,27 +172,65 @@ def lane(d):
     return ln
 
 
+def urls(u):
+    return u if isinstance(u, list) else [u]
+
+
+def publisher(d):
+    name = d.get('name', '')
+    if not NAME.match(name):
+        raise SpecError(f'publisher name {name!r}: lower case letters, digits and -')
+    extra = set(d) - set(Publisher.__dataclass_fields__)
+    if extra:
+        raise SpecError(f'publisher {name}: unknown keys {sorted(extra)}')
+    pub = Publisher(**d)
+    if not pub.url:
+        raise SpecError(f'publisher {name}: needs url')
+    pub.url = urls(pub.url)
+    return pub
+
+
+def budgets(v):
+    if not isinstance(v, list) or not v or not all(isinstance(x, int) and x > 0 for x in v):
+        raise SpecError('budgets: a list of positive ms')
+    return sorted(set(v))
+
+
 def load(path):
     path = Path(path)
     d = tomllib.loads(path.read_text())
     lanes = [lane(x) for x in d.get('lane', [])]
+    pubs = [publisher(x) for x in d.get('publisher', [])]
     if not lanes:
         raise SpecError(f'{path}: no [[lane]]')
     names = [x.name for x in lanes]
     if len(set(names)) != len(names):
         raise SpecError(f'{path}: lane names repeat')
+    taken = set(names) & set(RESERVED) or {x.name for x in pubs} & (set(names) | set(RESERVED))
+    if taken:
+        raise SpecError(f'{path}: names {sorted(taken)} are taken (by a unit or a lane)')
     ports = [x.port for x in lanes if x.port]
     if len(set(ports)) != len(ports):
         raise SpecError(f'{path}: lane ports repeat')
+    if len({x.name for x in pubs}) != len(pubs):
+        raise SpecError(f'{path}: publisher names repeat')
+    by_name = {x.name: x for x in pubs}
+    for x in lanes:
+        if x.publisher and (x.publisher not in by_name or not set(urls(x.url)) <= set(by_name[x.publisher].url)):
+            raise SpecError(f'lane {x.name}: publisher {x.publisher!r} is not a [[publisher]] with its url')
     sender = host(d['sender'], 'sender') if 'sender' in d else None
     p2p = [x for x in lanes if x.kind != 'relay']
-    if p2p and sender is None:
-        raise SpecError(f'{path}: moqt and srt lanes need [sender]')
-    if p2p and not sender.source:
+    if (p2p or pubs) and sender is None:
+        raise SpecError(f'{path}: moqt and srt lanes and publishers need [sender]')
+    if (p2p or pubs) and not sender.source:
         raise SpecError(f'{path}: [sender] needs source')
     if any(x.kind == 'srt' for x in lanes) and not (sender.srt and d['receiver'].get('srt')):
         raise SpecError(f'{path}: srt lanes need srt on [receiver] and [sender]')
     name = d.get('name') or path.name.split('.')[0]
     if not NAME.match(name):
         raise SpecError(f'monitor name {name!r}: lower case letters, digits and -')
-    return Monitor(name, host(d['receiver'], 'receiver'), sender, lanes, text(str(path), 'path', d.get('path', '')))
+    rx = host(d['receiver'], 'receiver')
+    if rx.clock_port and (rx.clock_port in ports or not 0 < rx.clock_port < 65536):
+        raise SpecError(f'{path}: clock_port is a UDP port no lane uses')
+    return Monitor(name, rx, sender, lanes, text(str(path), 'path', d.get('path', '')),
+                   budgets(d.get('budgets', list(BUDGETS))), pubs)

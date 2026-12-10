@@ -36,7 +36,7 @@ def hosts(mon, builds=False):
     package versions found on each host."""
     out = []
     rx_home, rx_user = deploy.remote_home(mon.receiver.ssh)
-    tx_home, tx_user = deploy.remote_home(mon.sender.ssh) if mon.p2p() else (None, None)
+    tx_home, tx_user = deploy.remote_home(mon.sender.ssh) if mon.needs_sender() else (None, None)
     found = None
     if builds:
         found = {'receiver': deploy.builds(mon.receiver.ssh, rx_home, mon.receiver)}
@@ -105,7 +105,7 @@ def main(argv):
             if (a.receiver and role != 'receiver') or (a.sender and role != 'sender'):
                 continue
             if role == 'receiver' and not a.dry_run:
-                deploy.open_ports(host, [x.port for x in mon.p2p()])
+                deploy.open_ports(host, [x.port for x in mon.p2p()] + ([mon.receiver.clock_port] if mon.clock() else []))
             deploy.install(host, rdir, files, units, f'moqmon-{mon.name}-{"rx" if role == "receiver" else "tx"}-',
                            dry=a.dry_run)
             print(f'{host}: {len(units)} units running' if not a.dry_run else '')

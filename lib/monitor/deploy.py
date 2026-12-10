@@ -10,9 +10,9 @@ import tarfile
 from contrib.lanes import REPAIR_HISTORY_S, srt_buffers
 
 ROOT = Path(__file__).resolve().parents[2]
-RX_HELPERS = ('remote/monitor/stamp.py', 'remote/monitor/rollup.py', 'remote/contrib/tslib.py',
-              'remote/contrib/tstap.py', 'remote/contrib/playout.py')
-TX_HELPERS = ('remote/monitor/udpfan.py',)
+RX_HELPERS = ('remote/monitor/stamp.py', 'remote/monitor/rollup.py', 'remote/monitor/clock.py',
+              'remote/contrib/tslib.py', 'remote/contrib/tstap.py', 'remote/contrib/playout.py')
+TX_HELPERS = ('remote/monitor/udpfan.py', 'remote/monitor/clock.py', 'remote/contrib/tslib.py')
 TAP_PORT0 = 6000      # receiver: lane i uses 127.0.0.1 ports TAP_PORT0 + 10 i ...
 GAP_MS = 200          # an output gap this long is errored
 SUB_LOG = '--log-level warning'
@@ -45,7 +45,21 @@ def tap_ports(i, lane):
 
 
 def namespace(mon, lane):
+    """The track namespace a moqt lane or a [[publisher]] sends on."""
     return f'moqmon/{mon.name}/{lane.name}'
+
+
+def relay_namespace(mon, lane):
+    if not lane.publisher:
+        return lane.namespace
+    return namespace(mon, next(p for p in mon.publishers if p.name == lane.publisher))
+
+
+def fan_outputs(mon):
+    """[(name, kind, item)] the sender's fan-out feeds, in port order after source_port: the p2p lanes, the
+    publishers, then the source clock."""
+    out = [(x.name, x.kind, x) for x in mon.p2p()] + [(p.name, 'publisher', p) for p in mon.publishers]
+    return out + ([('clock', 'clock', None)] if mon.clock() else [])
 
 
 def rx_lane_script(mon, i, lane, home):
@@ -56,7 +70,8 @@ def rx_lane_script(mon, i, lane, home):
         urls = ' '.join(lane.url) if isinstance(lane.url, list) else lane.url
         ha = f' --ha {lane.ha}' if lane.ha else ''
         repair = f' --repair {lane.repair_ms}' if lane.repair_ms else ''
-        sub = (f'{py} -m aiomoqt.tools.sub_media {urls} -N {shlex.quote(lane.namespace)} --draft {lane.draft}{ha}'
+        sub = (f'{py} -m aiomoqt.tools.sub_media {urls} -N {shlex.quote(relay_namespace(mon, lane))} '
+               f'--draft {lane.draft}{ha}'
                f'{repair} --analyze -i 1 --report - -t 0 {SUB_LOG}')
         return head + (f'while :; do s=$SECONDS; {py} {d}/bin/stamp.py data --watchdog {WATCHDOG_S} -- {sub}; '
                        f'[ $((SECONDS - s)) -ge {WATCHDOG_S} ] && sleep 1 || sleep {RETRY_S}; done\n')
@@ -94,18 +109,27 @@ def tx_scripts(mon, home):
     tx, rx = mon.sender, mon.receiver
     d, py = path(home, tx.dir), path(home, tx.python)
     head = f'#!/bin/bash\nset -u\ncd {d}\n'
-    lanes = mon.p2p()
+    feeds = fan_outputs(mon)
     out = {'source': head + tx.source.replace('{port}', str(tx.source_port)) + '\n',
            'fan': head + f'exec {py} {d}/bin/udpfan.py 127.0.0.1:{tx.source_port} ' +
-                  ' '.join(f'127.0.0.1:{tx.source_port + 1 + k}' for k in range(len(lanes))) + '\n'}
-    for k, lane in enumerate(lanes):
+                  ' '.join(f'127.0.0.1:{tx.source_port + 1 + k}' for k in range(len(feeds))) + '\n'}
+    history = f'--fetch-history {REPAIR_HISTORY_S * tx.mux_bps // 8}'
+    for k, (name, kind, lane) in enumerate(feeds):
         src = tx.source_port + 1 + k
-        if lane.kind == 'moqt':
-            hist = f' --fetch-history {REPAIR_HISTORY_S * tx.mux_bps // 8}' if lane.repair_ms else ''
+        if kind == 'clock':
+            cmd = (f'exec {py} {d}/bin/clock.py send --udp 127.0.0.1:{src} '
+                   f'--to {rx.address}:{rx.clock_port}')
+        elif kind == 'publisher':
+            cmd = (f'exec {py} -m aiomoqt.tools.pub_media {" ".join(lane.url)} --pub-both --draft {lane.draft} '
+                   f'-N {namespace(mon, lane)} --ts udp://@127.0.0.1:{src} --msfts --msfts-packets '
+                   f'{lane.msfts_packets} --timestamp-mapping {history} --cc-algo {lane.cc} --keepalive 10 '
+                   f'--reconnect -t 0 {SUB_LOG}')
+        elif kind == 'moqt':
+            hist = f' {history}' if lane.repair_ms else ''
             cmd = (f'exec {py} -m aiomoqt.tools.pub_media moqt://{rx.address}:{lane.port} -k --pub-ns '
                    f'--draft {lane.draft} -N {namespace(mon, lane)} --ts udp://@127.0.0.1:{src} --msfts '
-                   f'--msfts-packets {lane.msfts_packets}{hist} --cc-algo {lane.cc} --keepalive 10 --reconnect '
-                   f'-t 0 {SUB_LOG}')
+                   f'--msfts-packets {lane.msfts_packets} --timestamp-mapping{hist} --cc-algo {lane.cc} '
+                   f'--keepalive 10 --reconnect -t 0 {SUB_LOG}')
         else:
             fc, buf = srt_buffers(lane.latency_ms, lane.rtt_ms, tx.mux_bps)
             pps = int(tx.mux_bps / 8 / 1316)
@@ -113,7 +137,7 @@ def tx_scripts(mon, home):
                    f'"srt://{rx.address}:{lane.port}?mode=caller&latency={lane.latency_ms}&maxbw=0'
                    f'&inputbw={tx.mux_bps // 8}&oheadbw=50&lossmaxttl=32&fc={fc}&sndbuf={buf}&rcvbuf={buf}"; '
                    'sleep 1; done')
-        out[lane.name] = head + cmd + '\n'
+        out[name] = head + cmd + '\n'
     return out
 
 
@@ -144,12 +168,16 @@ def run_info(mon, builds=None):
 
 
 def monitor_json(mon, builds=None):
+    """The rollup's spec: every lane is scored at the monitor's budgets; `tap` names the receiver tap of a
+    moqt or srt lane."""
     def lane(x):
-        d = dict(name=x.name, kind=x.kind, buffers=x.buffers)
+        d = dict(name=x.name, kind=x.kind, buffers=list(mon.budgets))
+        if x.kind != 'relay':
+            d['tap'] = f'b{x.buffers[0]}' if x.kind == 'moqt' else 'out'
         d.update({k: v for k, v in (('label', x.label), ('detail', x.detail)) if v})
         return d
-    return json.dumps(dict(name=mon.name, gap_ms=GAP_MS, run=run_info(mon, builds),
-                           lanes=[lane(x) for x in mon.lanes]), indent=1)
+    return json.dumps(dict(name=mon.name, gap_ms=GAP_MS, budgets=list(mon.budgets), clock=mon.clock(),
+                           run=run_info(mon, builds), lanes=[lane(x) for x in mon.lanes]), indent=1)
 
 
 BUILDS_PY = ("import importlib.metadata as m\n"
@@ -186,6 +214,12 @@ def receiver_files(mon, home, user, builds=None):
                                                       f'{d}/lanes/{lane.name}', f'{d}/run/rx-{lane.name}.sh',
                                                       deps=deps, nice=LANE_NICE,
                                                       weight=MOQT_WEIGHT if lane.kind == 'moqt' else 0)
+    if mon.clock():
+        files['run/rx-clock.sh'] = f'#!/bin/bash\nexec {py} {d}/bin/clock.py serve --port {rx.clock_port} --out {d}/clock\n'
+        units[unit_name(mon, 'rx', 'clock')] = unit(f'moqbench monitor {mon.name}: source clock', user, d,
+                                                    f'{d}/run/rx-clock.sh',
+                                                    deps=files['run/rx-clock.sh'] + files['bin/clock.py'],
+                                                    nice=LANE_NICE)
     files['run/rollup.sh'] = f'#!/bin/bash\nexec {py} {d}/bin/rollup.py {d} --loop 30 --live 5\n'
     files['run/web.sh'] = (f'#!/bin/bash\nexec {py} -m http.server {rx.web_port} --bind 127.0.0.1 '
                            f'--directory {d}/www\n')
@@ -206,7 +240,8 @@ def sender_files(mon, home, user):
     units = {}
     for name, text in tx_scripts(mon, home).items():
         files[f'run/tx-{name}.sh'] = text
-        deps = text + (files['bin/udpfan.py'] if name == 'fan' else '')
+        deps = text + {'fan': files['bin/udpfan.py'],
+                       'clock': files['bin/clock.py'] + files['bin/tslib.py']}.get(name, '')
         units[unit_name(mon, 'tx', name)] = unit(f'moqbench monitor {mon.name}: send {name}', user, d,
                                                  f'{d}/run/tx-{name}.sh', tx.cpus, deps=deps,
                                                  stop=tx.source_stop if name == 'source' else '')
