@@ -15,7 +15,7 @@
   --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d;
   --r1: #666666; --r2: #c2c2c2; --r3: #9c9c9c;
   --ok: #cfe8d6; --source: #d5d9de;
-  --down: #5d6670; --nodata: #8e5bd1; --cc: #d1343a; --lost: #e8743b; --gap: #d9a400; --late: #2a78d6;
+  --down: #5d6670; --nodata: #8e5bd1; --cc: #d1343a; --lost: #e8743b; --untimed: #d9a400; --late: #2a78d6;
   --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
@@ -24,7 +24,7 @@
   --border: rgba(255, 255, 255, .10); --wash: rgba(255, 255, 255, .05);
   --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263;
   --r1: #9c9c9c; --r2: #474747; --r3: #6e6e6e;
-  --ok: #24452f; --source: #3a4048; --down: #8b949e; --nodata: #a97ff0; --cc: #f0545a; --lost: #f08f5a; --gap: #e6bb2e; --late: #5a9cf0;
+  --ok: #24452f; --source: #3a4048; --down: #8b949e; --nodata: #a97ff0; --cc: #f0545a; --lost: #f08f5a; --untimed: #e6bb2e; --late: #5a9cf0;
 } }
 :root[data-theme="dark"] {
   color-scheme: dark;
@@ -32,7 +32,7 @@
   --border: rgba(255, 255, 255, .10); --wash: rgba(255, 255, 255, .05);
   --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263;
   --r1: #9c9c9c; --r2: #474747; --r3: #6e6e6e;
-  --ok: #24452f; --source: #3a4048; --down: #8b949e; --nodata: #a97ff0; --cc: #f0545a; --lost: #f08f5a; --gap: #e6bb2e; --late: #5a9cf0;
+  --ok: #24452f; --source: #3a4048; --down: #8b949e; --nodata: #a97ff0; --cc: #f0545a; --lost: #f08f5a; --untimed: #e6bb2e; --late: #5a9cf0;
 }
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; }
@@ -143,7 +143,7 @@ td.hot { font-weight: 650; }
 <header><div class="bar">
   <div><h1>Delivery monitor <span class="mon" id="mon"></span></h1><div class="sub" id="gen">loading…</div></div>
   <div class="controls">
-    <label>Buffer D <select id="buf"></select></label>
+    <label>Budget <select id="buf"></select></label>
     <label>History <select id="range"><option value="1h">1 hour</option><option value="24h" selected>24 hours</option><option value="7d">7 days</option></select></label>
     <button id="theme" type="button" title="Colour theme">Auto</button>
   </div>
@@ -161,8 +161,8 @@ td.hot { font-weight: 650; }
         <div class="grid2">
           <figure class="chart" data-chart="l-rate"><figcaption><span class="t">Received rate</span><span class="unit">Mb/s</span></figcaption><div class="plot" id="l-rate"></div></figure>
           <figure class="chart" data-chart="l-delay"><figcaption><span class="t">Jitter, delay p99 − p50</span><span class="unit">ms</span></figcaption><div class="plot" id="l-delay"></div></figure>
-          <figure class="chart" data-chart="l-e2e"><figcaption><span class="t">End-to-end latency p50</span><span class="unit">ms</span></figcaption><div class="plot" id="l-e2e"></div></figure>
-          <figure class="chart" data-chart="l-err"><figcaption><span class="t">Errors</span><span class="unit">per second: late at D, lost, continuity, gaps</span></figcaption><div class="plot" id="l-err"></div></figure>
+          <figure class="chart" data-chart="l-e2e"><figcaption><span class="t">End-to-end latency, worst</span><span class="unit">ms, source to arrival (SRT: release), each second</span></figcaption><div class="plot" id="l-e2e"></div></figure>
+          <figure class="chart" data-chart="l-err"><figcaption><span class="t">Errors</span><span class="unit">per second: late at the budget, lost, continuity</span></figcaption><div class="plot" id="l-err"></div></figure>
         </div>
       </div>
       <div class="panel">
@@ -178,14 +178,14 @@ td.hot { font-weight: 650; }
         </div>
       </div>
       <div class="panel">
-        <div class="phead"><h3>MoQT delivery</h3><span class="note">objects, playout lateness per buffer, relay failover</span></div>
+        <div class="phead"><h3>MoQT delivery</h3><span class="note">objects, seconds late per budget, relay failover</span></div>
         <div class="legend group-legend" id="moqt-legend"></div>
         <div class="grid2">
           <figure class="chart" data-chart="m-lost"><figcaption><span class="t">Objects lost</span><span class="unit">per second, incl. missing groups</span></figcaption><div class="plot" id="m-lost"></div></figure>
-          <figure class="chart" data-chart="m-late"><figcaption><span class="t" id="m-late-title">Late packets</span><span class="unit">per second</span></figcaption><div class="plot" id="m-late"></div></figure>
+          <figure class="chart" data-chart="m-late"><figcaption><span class="t" id="m-late-title">Late</span><span class="unit">1 = the second was late</span></figcaption><div class="plot" id="m-late"></div></figure>
         </div>
         <div class="grid2" style="margin-top:12px">
-          <div><h3 style="margin-bottom:6px">Late packets per buffer D</h3><div class="scroll" id="m-latetab"></div></div>
+          <div><h3 style="margin-bottom:6px">Seconds late per budget</h3><div class="scroll" id="m-latetab"></div></div>
           <div><h3 style="margin-bottom:6px">Relay failover</h3><div id="m-ha"></div></div>
         </div>
       </div>
@@ -195,7 +195,7 @@ td.hot { font-weight: 650; }
 
   <section id="history">
     <h2>History</h2>
-    <p class="lede">availability at the selected buffer, scored second by second, refreshed every 30 s</p>
+    <p class="lede">availability at the selected budget, the time from the source to playout, scored second by second, refreshed every 30 s</p>
     <div class="stack">
       <div class="cards" id="cards"></div>
       <div class="panel"><div class="phead"><h3>Last hour, second by second</h3></div><div class="strip" id="strip"></div><div class="legend" id="causes" style="margin-top:10px"></div></div>
@@ -205,6 +205,7 @@ td.hot { font-weight: 650; }
         <figure class="chart" data-chart="c-rate"><figcaption><span class="t">Received rate</span><span class="unit">Mb/s, minute mean</span></figcaption><div class="plot" id="c-rate"></div></figure>
         <figure class="chart" data-chart="c-delay"><figcaption><span class="t">Delay variation p99</span><span class="unit">ms, minute max</span></figcaption><div class="plot" id="c-delay"></div></figure>
         <figure class="chart" data-chart="c-e2e"><figcaption><span class="t">End-to-end latency p50</span><span class="unit">ms, minute mean</span></figcaption><div class="plot" id="c-e2e"></div></figure>
+        <figure class="chart" data-chart="c-e2emax"><figcaption><span class="t">End-to-end latency, worst</span><span class="unit">ms, minute max</span></figcaption><div class="plot" id="c-e2emax"></div></figure>
       </div>
       <div class="panel"><div class="phead"><h3>Errored stretches</h3><span class="note">outside source events</span></div><div class="scroll" id="events"></div></div>
       <div class="panel"><div class="phead"><h3 id="sources-title">Source events</h3><span class="note" id="sources-note"></span></div><div class="scroll" id="sources"></div></div>
@@ -214,7 +215,8 @@ td.hot { font-weight: 650; }
 <div id="tip" role="tooltip"></div>
 <script>
 const CAUSES = [['.', 'ok', '--ok'], ['D', 'down', '--down'], ['N', 'no data', '--nodata'], ['C', 'continuity', '--cc'],
-                ['L', 'lost', '--lost'], ['G', 'gap', '--gap'], ['T', 'late', '--late'], ['S', 'source event', '--source']];
+                ['L', 'lost', '--lost'], ['T', 'late', '--late'], ['U', 'untimed (not errored)', '--untimed'],
+                ['S', 'source event', '--source']];
 const RANGE = {'1h': 3600, '24h': 86400, '7d': 604800};
 const KIND = {srt: 'SRT', moqt: 'MoQT p2p', relay: 'MoQT relay'};
 const STALL_S = 10;
@@ -224,7 +226,7 @@ const $ = id => document.getElementById(id);
 const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 const store = {get(k, d) { try { return localStorage.getItem(k) || d; } catch (e) { return d; } },
                set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }};
-let data = {}, live = null, laneOrder = [], meta = {}, run = {};
+let data = {}, live = null, laneOrder = [], meta = {}, run = {}, clock = null;
 const charts = {};
 
 const utc = t => new Date(t * 1000).toISOString().replace('T', ' ').slice(0, 19);
@@ -265,7 +267,8 @@ function desc(name) {
 function runParts() {
   const b = run.builds || {}, pk = h => Object.entries(h || {}).map(([k, v]) => `${k} ${v}`).join(', ');
   const same = b.sender && pk(b.sender) === pk(b.receiver);
-  return [['Source', run.source], ['Path', run.path],
+  const off = clock ? `receiver − sender ${num(clock.theta_ms, 1)} ms ± ${num(clock.rtt_ms / 2, 1)} ms` : '';
+  return [['Source', run.source], ['Path', run.path], ['Clock', off],
           [same ? 'Builds' : 'Receiver', pk(b.receiver)], ['Sender', same ? '' : pk(b.sender)]].filter(([, v]) => v);
 }
 function renderRun() {
@@ -443,7 +446,7 @@ function lastVal(a, n = 1) {
   return v.length ? v.reduce((x, y) => x + y, 0) / v.length : null;
 }
 function errors(l, d) {
-  const parts = [l.cc, l.lost, l.gaps, l.late[String(d)]].filter(Boolean);
+  const parts = [l.cc, l.lost, l.late[String(d)]].filter(Boolean);
   return live.t.map((_, i) => { let s = null; for (const a of parts) if (a[i] != null) s = (s || 0) + a[i]; return s; });
 }
 function laneD(l) { const d = buffer(); return l.buffers.includes(d) ? d : l.buffers[0]; }
@@ -489,7 +492,7 @@ function renderTiles() {
       <div class="state"><span class="dot" style="background:${css(ok ? '--good' : '--critical')}"></span>${state}${l.last ? ` · ${hms(l.last)} UTC` : ''}</div>
       <div class="metric"><div><div class="lab">Received</div><div class="val">${num(lastVal(l.mbps, 5), 2)}<small>Mb/s</small></div></div>${spark(l.mbps, color, true)}</div>
       <div class="metric"><div><div class="lab">${second.lab}</div><div class="val">${num(second.v, 1)}<small>${second.u}</small></div></div>${spark(second.s, color, second.zero)}</div>
-      <div class="metric"><div><div class="lab">Errors in 60 s</div><div class="val">${num(sumLast(err, 60) ?? 0, 0)}<small>${l.kind === 'srt' ? '' : `at D ${d} ms`}</small></div><div class="det">${parts}</div></div>${spark(err, color, true)}</div>
+      <div class="metric"><div><div class="lab">Errors in 60 s</div><div class="val">${num(sumLast(err, 60) ?? 0, 0)}<small>at ${d} ms</small></div><div class="det">${parts}</div></div>${spark(err, color, true)}</div>
     </div>`;
   }).join('') || '<div class="empty">No lanes.</div>';
 }
@@ -511,12 +514,11 @@ function renderLive() {
   renderTiles();
   const at = live.lanes.filter(l => l.buffers.includes(d));
   const S = (ls, f) => ls.map(l => ({label: lab(l.name), color: laneColor(l.name), data: f(l)}));
-  const kinds = new Set(at.map(l => l.kind));
-  $('h2h-title').textContent = `Head to head at D = ${d} ms` + (kinds.has('srt') ? '' : ' (no SRT lane at this buffer)');
+  $('h2h-title').textContent = `Head to head at a ${d} ms budget`;
   legend($('h2h-legend'), S(at, () => []));
   plot('l-rate', liveSpec(S(at, l => l.mbps), {zero: true, digits: 2}));
-  plot('l-delay', liveSpec(S(at.filter(l => l.d99.some(v => v != null)), jitter), {zero: true, empty: 'No lane reports delay at this buffer.'}));
-  plot('l-e2e', liveSpec(S(at.filter(l => l.e2e.some(v => v != null)), l => l.e2e),
+  plot('l-delay', liveSpec(S(at.filter(l => l.d99.some(v => v != null)), jitter), {zero: true, empty: 'No lane reports delay variation.'}));
+  plot('l-e2e', liveSpec(S(at.filter(l => (l.e2e_max || []).some(v => v != null)), l => l.e2e_max),
                          {spanGaps: true, empty: 'No lane reports end-to-end latency.'}));
   plot('l-err', liveSpec(S(at, l => errors(l, d)), {zero: true, step: true, integer: true, digits: 0}));
 
@@ -532,7 +534,7 @@ function renderLive() {
   const mq = live.lanes.filter(l => l.kind !== 'srt'), mqd = mq.filter(l => l.buffers.includes(d));
   legend($('moqt-legend'), S(mq, () => []));
   plot('m-lost', liveSpec(S(mq, l => l.lost), {zero: true, step: true, integer: true, digits: 0}));
-  $('m-late-title').textContent = `Late packets at D = ${d} ms`;
+  $('m-late-title').textContent = `Late at ${d} ms`;
   plot('m-late', liveSpec(S(mqd, l => l.late[String(d)] || []), {zero: true, step: true, integer: true, digits: 0}));
   renderLateTable(mq);
   renderHa(mq.filter(l => l.ha));
@@ -605,10 +607,10 @@ function renderCards() {
       <span class="chip">${KIND[v.kind] || v.kind}</span></div>${desc(v.lane)}
       <div class="big">${fmtPct(win.availability)}</div><div class="nines">${ninesText(win)}</div>
       <div class="rows"><span>errored</span><span>${win.errored ?? 0} s of ${fmtDur(win.observed || 0)}${win.source ? ` · source ${win.source} s` : ''}</span>
-      <span>causes</span><span>${causes}</span>
+      <span>causes</span><span>${causes}${win.untimed ? ` · untimed ${win.untimed} s` : ''}</span>
       <span>since start</span><span>${fmtPct(all.availability)} · ${all.errored ?? 0} s in ${fmtDur(all.observed || 0)}</span>
       <span>receiving</span><span class="state"><span class="dot" style="background:${css(ok ? '--good' : '--critical')}"></span>${ok ? 'yes' : 'no'}${v.last ? ` · ${hms(v.last)} UTC` : ''}</span></div>${withoutPlanned(win, all)}</div>`;
-  }).join('') || '<div class="empty">No lane is scored at this buffer.</div>';
+  }).join('') || '<div class="empty">No lane is scored at this budget.</div>';
 }
 
 function renderStrip() {
@@ -656,6 +658,7 @@ function renderCharts() {
   plot('c-rate', {...base, xs, digits: 2, zero: true, series: laneSeries('mbps')});
   plot('c-delay', {...base, xs, digits: 1, series: laneSeries('d99')});
   plot('c-e2e', {...base, xs, digits: 1, series: laneSeries('e2e')});
+  plot('c-e2emax', {...base, xs, digits: 1, series: laneSeries('e2e_max')});
 }
 
 function renderEvents() {
@@ -689,13 +692,13 @@ function header() {
 }
 
 function buffers(list) {
-  const sel = $('buf'), cur = sel.value || store.get('buf', '500');
+  const sel = $('buf'), cur = sel.value || store.get('buf', '200');
   const key = list.join(',');
   if (sel.dataset.key !== key) {
     sel.innerHTML = list.map(b => `<option value="${b}">${b} ms</option>`).join('');
     sel.dataset.key = key;
   }
-  sel.value = list.includes(+cur) ? cur : String(list.includes(500) ? 500 : list[0]);
+  sel.value = list.includes(+cur) ? cur : String(list.includes(200) ? 200 : list[0]);
 }
 
 const get = n => fetch(`data/${n}.json?t=${Date.now()}`).then(r => { if (!r.ok) throw new Error(n); return r.json(); });
@@ -706,6 +709,7 @@ async function loadLive() {
     setLanes(live.lanes.map(l => l.name));
     setMeta(live.lanes);
     run = live.run || run;
+    clock = live.clock || clock;
     buffers(live.buffers);
     header(); renderLive();
   } catch (e) {
@@ -720,6 +724,7 @@ async function loadFull() {
     setLanes([...new Set(status.views.map(v => v.lane))]);
     setMeta(status.lanes || []);
     if (!live) run = status.run || run;
+    clock = status.clock || clock;
     if (!live) buffers(status.buffers);
     header(); renderHistory();
   } catch (e) {
