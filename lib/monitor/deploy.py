@@ -6,6 +6,7 @@ from pathlib import Path
 import shlex
 import subprocess
 import tarfile
+import time
 
 from contrib.lanes import REPAIR_HISTORY_S, srt_buffers
 
@@ -169,7 +170,7 @@ def run_info(mon, builds=None):
 
 def monitor_json(mon, builds=None):
     """The rollup's spec: a lane is scored at its budget_ms, else at every budget; `tap` names the receiver
-    tap of a moqt or srt lane."""
+    tap of a moqt or srt lane. Paused lanes are listed apart and `order` keeps the spec's order of all lanes."""
     def lane(x):
         d = dict(name=x.name, kind=x.kind, buffers=[x.budget_ms] if x.budget_ms else list(mon.budgets))
         if x.kind != 'relay':
@@ -177,7 +178,8 @@ def monitor_json(mon, builds=None):
         d.update({k: v for k, v in (('label', x.label), ('detail', x.detail)) if v})
         return d
     return json.dumps(dict(name=mon.name, gap_ms=GAP_MS, budgets=list(mon.budgets), clock=mon.clock(),
-                           run=run_info(mon, builds), lanes=[lane(x) for x in mon.lanes]), indent=1)
+                           run=run_info(mon, builds), lanes=[lane(x) for x in mon.lanes],
+                           paused=[lane(x) for x in mon.paused], order=mon.order), indent=1)
 
 
 BUILDS_PY = ("import importlib.metadata as m\n"
@@ -249,13 +251,14 @@ def sender_files(mon, home, user):
 
 
 def tar_of(files):
-    buf = io.BytesIO()
+    buf, now = io.BytesIO(), int(time.time())
     with tarfile.open(fileobj=buf, mode='w') as t:
         for name, text in sorted(files.items()):
             data = text.encode()
             info = tarfile.TarInfo(name)
             info.size = len(data)
             info.mode = 0o755 if name.endswith(('.sh', '.py')) else 0o644
+            info.mtime = now   # the dashboard's server answers 304 to a browser whose copy is no older
             t.addfile(info, io.BytesIO(data))
     return buf.getvalue()
 
