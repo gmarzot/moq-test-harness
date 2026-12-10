@@ -1,0 +1,65 @@
+# Example: a mixed moq-fabric across three regions, one 2-OCPU relay in each, and a
+# reference VM beside the first for the publisher. aiomoqt-relay in ashburn takes the
+# publisher, LAPS in chicago is in the middle and moqx in phoenix serves browsers.
+# ashburn's direct session to phoenix costs 300 (set through peer.metric once the
+# links are up), so phoenix is fed through chicago until a metric change makes the
+# direct link cheaper. Each relay runs its own reference subscriber. ashburn and
+# phoenix serve WebTransport on 4433 to browsers at allowed_cidrs. The three relay
+# images are built on this machine and copied with --from local (FABRIC.md, Across
+# regions). Account settings go in deployments/oci.local.toml.
+provider = "oci"
+region   = "us-ashburn-1"
+arch     = "amd64"
+tag      = "mixregions"
+
+[fabric]
+adapter  = "moqx-peering"
+image    = "moqx-peering:latest"      # bin/moqx-peering-build.sh
+topology = "full"
+order    = ["ashburn", "chicago", "phoenix"]
+metrics  = [["ashburn", "phoenix", 300]]
+draft    = 18
+check_interval_ms = 2000
+aiomoqt  = "0.15.0rc6"
+aiopquic = "0.8.0rc4"
+peer_pip = "aiomoqt==0.15.0rc6"       # aiomoqt-relay's image: bin/aiomoqt-relay-build.sh
+clip     = ".testbed/clip.mp4"        # for video tests; FABRIC.md (Video)
+player   = "http://127.0.0.1:5173/g5-player/"
+
+[[nodes]]
+name        = "ashburn"
+region      = "us-ashburn-1"
+instance    = "VM.Standard.E5.Flex"
+ocpus       = 2
+memory_gb   = 8
+roles       = ["relay", "subscriber"]
+adapter     = "aiomoqt-relay"
+relay_args  = ["--dual"]
+viewer_port = 4433
+
+[[nodes]]
+name      = "chicago"
+region    = "us-chicago-1"
+instance  = "VM.Standard.E5.Flex"
+ocpus     = 2
+memory_gb = 8
+roles     = ["relay", "subscriber"]
+adapter   = "laps"
+image     = "laps:latest"             # bin/laps-build.sh; lapsAdmin from laps:builder-latest
+
+[[nodes]]
+name        = "phoenix"
+region      = "us-phoenix-1"
+instance    = "VM.Standard.E5.Flex"
+ocpus       = 2
+memory_gb   = 8
+roles       = ["relay", "subscriber"]
+viewer_port = 4433
+
+[[nodes]]
+name      = "ref"
+region    = "us-ashburn-1"
+instance  = "VM.Standard.E5.Flex"
+ocpus     = 2
+memory_gb = 8
+roles     = ["probe"]

@@ -16,9 +16,9 @@ topology = "full"
 order    = ["aio", "laps", "moqx"]
 metrics  = [["aio", "moqx", 300]]
 draft    = 18
-aiomoqt  = "0.15.0rc5"
+aiomoqt  = "0.15.0rc6"
 aiopquic = "0.8.0rc4"
-peer_pip = "aiomoqt==0.15.0rc5"             # the first whose path changes end the current group on the old path
+peer_pip = "aiomoqt==0.15.0rc6"
 check_interval_ms = 2000
 clip     = ".testbed/clip.mp4"              # any H.264 mp4; FABRIC.md (Video) has an ffmpeg line
 player   = "http://127.0.0.1:5173/g5-player/"   # moq-playa's g5-player, served by vite from its examples/
