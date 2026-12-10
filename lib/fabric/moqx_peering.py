@@ -3,6 +3,9 @@
 Every listener offers drafts 16, 18 and 22, the cache is on, and the admin server
 listens on the node's loopback only. Peering listens on UDP 33434; each link is
 dialed by its earlier node, at the listener's address on their link network.
+
+The fabric's moqx_api picks the moqx generation: 'peering' sets peering.method
+and uses /peering routes; 'fabric' takes the fabric block alone and uses /fabric.
 """
 import json
 
@@ -18,6 +21,11 @@ CLUSTER_CLIENT_PORT = 4434
 CLUSTER_ADMIN_PORT = 8001
 # A documentation address: validation never dials it.
 TEST_HOST = '192.0.2.10'
+
+
+def route(api):
+    """The admin route that reports peering and prefixes the peer verbs."""
+    return '/fabric' if api == 'fabric' else '/peering'
 
 
 class MoqxPeering(Adapter):
@@ -55,7 +63,7 @@ class MoqxPeering(Adapter):
                 'max_subscription_buffer_kb': 51200,
             }},
             'admin': {'address': '127.0.0.1', 'port': 8000, 'plaintext': True, 'track_metrics_enabled': True},
-            'peering': {'method': 'fabric'},
+            **({'peering': {'method': 'fabric'}} if fab.moqx_api == 'peering' else {}),
             'fabric': {
                 'node_id': node,
                 'node_type': ctx['roles'].get(node, 'edge'),
@@ -79,14 +87,14 @@ class MoqxPeering(Adapter):
         }
 
     def poll_urls(self, node, fab=None):
-        return {'peering': f'{ADMIN}/peering', 'state': f'{ADMIN}/state'}
+        return {'peering': f'{ADMIN}{route(fab and fab.spec.moqx_api)}', 'state': f'{ADMIN}/state'}
 
     def ready(self, fab, node):
-        r = fab.admin(node, 'GET', '/peering')
+        r = fab.admin(node, 'GET', route(fab.spec.moqx_api))
         return r['status'] == 200
 
     def node_identity(self, fab, node):
-        r = fab.admin(node, 'GET', '/peering')
+        r = fab.admin(node, 'GET', route(fab.spec.moqx_api))
         return identity(json.loads(r['body'])) if r['status'] == 200 else None
 
     def config_cases(self, node, ctx, where):
@@ -98,17 +106,25 @@ class MoqxPeering(Adapter):
 
         def peers(*entries):
             return lambda c: c['fabric'].update(peers=list(entries))
+        # The fabric API loads its certificate as the listeners do, with no expiry check of its own.
+        if ctx['fabric'].moqx_api == 'fabric':
+            api = [('fabric-with-cluster-enabled', lambda c: c.update(cluster={'enabled': True}), 'fail',
+                    'cluster and fabric are both set')]
+        else:
+            api = [
+                ('fabric-method-without-block', lambda c: c.pop('fabric'), 'fail', 'fabric is required'),
+                ('fabric-with-cluster-enabled', lambda c: c.update(cluster={'enabled': True}), 'fail',
+                 'cluster is enabled'),
+                ('cluster-method-with-fabric', lambda c: c.update(peering={'method': 'cluster'}), 'fail',
+                 'peering.method is cluster'),
+                ('default-method-with-fabric', lambda c: c.pop('peering'), 'fail', 'peering.method is cluster'),
+                ('expired-cert', lambda c: c['fabric'].update(tls={'cert_file': f'{where}/expired.pem',
+                                                                   'key_file': f'{where}/expired.key'}),
+                 'fail', 'certificate is expired'),
+            ]
         cases = [
             ('stock', lambda c: None, 'pass', None),
-            ('fabric-method-without-block', lambda c: c.pop('fabric'), 'fail', 'fabric is required'),
-            ('fabric-with-cluster-enabled', lambda c: c.update(cluster={'enabled': True}), 'fail',
-             'cluster is enabled'),
-            ('cluster-method-with-fabric', lambda c: c.update(peering={'method': 'cluster'}), 'fail',
-             'peering.method is cluster'),
-            ('default-method-with-fabric', lambda c: c.pop('peering'), 'fail', 'peering.method is cluster'),
-            ('expired-cert', lambda c: c['fabric'].update(tls={'cert_file': f'{where}/expired.pem',
-                                                               'key_file': f'{where}/expired.key'}),
-             'fail', 'certificate is expired'),
+            *api,
             ('check-interval-1000', lambda c: c['fabric'].update(check_interval_ms=1000), 'fail', 'check_interval_ms'),
             ('url-peer-host', peers({'host': f'http://{TEST_HOST}/fabric', 'port': port}), 'fail', 'fabric.peers[0]'),
             ('duplicate-peer', peers({'host': TEST_HOST, 'port': port}, {'host': TEST_HOST, 'port': port}), 'fail',
@@ -130,7 +146,7 @@ class MoqxPeering(Adapter):
     def other_method(self, node, ctx, where):
         cfg = self.config(node, ctx)
         for key in ('fabric', 'peering'):
-            cfg.pop(key)
+            cfg.pop(key, None)
         cfg['relay_id'] = f'{node}-cluster'
         relay = cfg['listeners']['relay']
         relay['udp']['socket']['port'] = CLUSTER_CLIENT_PORT
@@ -138,14 +154,14 @@ class MoqxPeering(Adapter):
         cfg['admin']['port'] = CLUSTER_ADMIN_PORT
         return dict(method='cluster', name='cluster.yaml', config=json.dumps(cfg, indent=2) + '\n',
                     argv=[BINARY, '--config', f'{where}/cluster.yaml'], base=f'http://127.0.0.1:{CLUSTER_ADMIN_PORT}',
-                    ready='/peering', reports={'method': 'cluster'})
+                    ready=route(ctx['fabric'].moqx_api), reports={'method': 'cluster'})
 
     def other_method_verbs(self, fab, node, peer, base):
         return [dict(verb=verb, expect=409, **self._post(fab, node, verb, peer, base=base))
                 for verb in ('add-peer', 'remove-peer', 'restart-peer')]
 
     def peer_state(self, fab, node):
-        r = fab.admin(node, 'GET', '/peering')
+        r = fab.admin(node, 'GET', route(fab.spec.moqx_api))
         if r['status'] != 200:
             return None
         return peer_rows(json.loads(r['body']), fab.names_by_address())
@@ -171,7 +187,7 @@ class MoqxPeering(Adapter):
         body = {'host': host or fab.link_address(node, peer), 'port': PEERING_PORT}
         if metric is not None:
             body['metric'] = metric
-        return fab.admin(node, 'POST', f'/peering/{verb}', body, base=base)
+        return fab.admin(node, 'POST', f'{route(fab.spec.moqx_api)}/{verb}', body, base=base)
 
     def peer_add(self, fab, node, peer, metric=None, host=None):
         return self._post(fab, node, 'add-peer', peer, metric, host)
@@ -187,7 +203,7 @@ class MoqxPeering(Adapter):
 
 
 def peer_rows(doc, names=None):
-    """Sessions from GET /peering, each named by the fabric node that holds its address."""
+    """Sessions from the peering status document, each named by the fabric node that holds its address."""
     names = names or {}
     rows = []
     for p in (doc or {}).get('peers', []):
@@ -202,7 +218,7 @@ def peer_rows(doc, names=None):
 
 
 def identity(doc):
-    """The node itself, from GET /peering's top level."""
+    """The node itself, from the peering status document's top level."""
     return {k: (doc or {}).get(k) for k in ('node_id', 'contact', 'node_type', 'node_metric', 'listen_port')}
 
 

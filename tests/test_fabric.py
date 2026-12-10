@@ -129,6 +129,16 @@ class MoqxConfig(unittest.TestCase):
         self.assertEqual(cfgs['r2']['fabric']['peers'], [{'host': '10.77.3.12', 'port': 33434}])
         self.assertEqual(cfgs['r3']['fabric']['peers'], [])
 
+    def test_fabric_api(self):
+        fab = DockerFabric(deployment(fabric={'order': ['r1', 'r2', 'r3'], 'moqx_api': 'fabric'}))
+        cfg = json.loads(MoqxPeering().render('r1', fab.ctx())['config.yaml'])
+        self.assertNotIn('peering', cfg)
+        self.assertEqual(cfg['fabric']['peers'], [{'host': '10.77.1.12', 'port': 33434}])
+        self.assertEqual(MoqxPeering().poll_urls('r1', fab)['peering'], 'http://127.0.0.1:8000/fabric')
+        self.assertEqual(MoqxPeering().poll_urls('r1', self.fab)['peering'], 'http://127.0.0.1:8000/peering')
+        with self.assertRaisesRegex(config.ConfigError, 'moqx_api must be one of peering, fabric'):
+            deployment(fabric={'order': ['r1', 'r2', 'r3'], 'moqx_api': 'cluster'})
+
     def test_compose(self):
         c = self.fab.compose(1001, 1002)
         self.assertEqual(set(c['networks']), {'access', 'l-r1-r2', 'l-r1-r3', 'l-r2-r3'})

@@ -168,6 +168,29 @@ class Adapters(unittest.TestCase):
             with self.assertRaises(Unsupported):
                 other_ad.config_cases('r1', fab.ctx(), '/check')
 
+    def test_moqx_fabric_api(self):
+        dep = config.load_deployment('docker-fabric-example')
+        dep.fabric.moqx_api = 'fabric'
+        fab = DockerFabric(dep)
+        ad = fab.adapter_for('r1')
+        cases = {c['case']: (json.loads(c['config']), c['expect'], c['says'])
+                 for c in ad.config_cases('r1', fab.ctx(), '/check')}
+        self.assertNotIn('peering', cases['stock'][0])
+        self.assertEqual(list(cases)[:3], ['stock', 'fabric-with-cluster-enabled', 'check-interval-1000'])
+        self.assertEqual(cases['fabric-with-cluster-enabled'][1:], ('fail', 'cluster and fabric are both set'))
+        other = ad.other_method('r1', fab.ctx(), '/check')
+        self.assertNotIn('fabric', json.loads(other['config']))
+        self.assertEqual(other['ready'], '/fabric')
+        fab.admin = FakeAdmin(get={'node_id': '1.0:2.0', 'peers': []}, post_status=409)
+        ad.other_method_verbs(fab, 'r1', 'r2', other['base'])
+        ad.peer_metric(fab, 'r1', 'r2', 7)
+        self.assertEqual(ad.node_identity(fab, 'r1')['node_id'], '1.0:2.0')
+        self.assertTrue(ad.ready(fab, 'r1'))
+        self.assertEqual(ad.peer_state(fab, 'r1'), [])
+        self.assertEqual([c[2] for c in fab.admin.calls],
+                         ['/fabric/add-peer', '/fabric/remove-peer', '/fabric/restart-peer', '/fabric/set-peer-metric',
+                          '/fabric', '/fabric', '/fabric'])
+
     def test_identity_and_rows(self):
         doc = {'method': 'fabric', 'node_id': '1.0:2.0', 'contact': 'r1', 'node_type': 'edge', 'node_metric': 100,
                'listen_port': 33434, 'peers': [{'host': '10.77.1.12', 'origin': 'dialed', 'status': 'connected',
