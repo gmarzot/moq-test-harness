@@ -484,5 +484,34 @@ class Video(unittest.TestCase):
         self.assertEqual([e['metric'] for e in events], [100, 300] * 4 + [100])
 
 
+class Mixed(unittest.TestCase):
+    """deployments/oci-mixed-regions.toml: aiomoqt-relay, LAPS and moqx, one per region."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.clip = Path(self.tmp.name) / 'c.mp4'
+        self.clip.write_bytes(b'mp4')
+        data = tomllib.loads((ROOT / 'deployments/oci-mixed-regions.toml').read_text())
+        data['fabric']['clip'] = str(self.clip)
+        self.dep = config.Deployment('mix', data, dict(ACCOUNT))
+
+    def test_one_implementation_per_region(self):
+        f = self.dep.fabric
+        self.assertEqual([f.node_adapter(n) for n in f.order], ['aiomoqt-relay', 'laps', 'moqx-peering'])
+        self.assertEqual([f.node_image(n) for n in f.order], [f.peer_image, 'laps:latest', 'moqx-peering:latest'])
+        self.assertEqual(f.runtime_metrics(), {('ashburn', 'phoenix'): 300})
+        self.assertEqual(list(self.dep.parts()), REGIONS)
+
+    def test_viewers_on_ashburn_and_phoenix(self):
+        test = config.load_suite('example-mixed-video').fabric_tests[0]
+        with mock.patch('fabric.vm.load_inventory', lambda dep: merged(dep)):
+            run = Run(self.dep, test, 't', self.tmp.name)
+        run.fab.local_dir = Path(self.tmp.name) / 'fabric'
+        run.fab.render()
+        urls = {n: urllib.parse.parse_qs(link.partition('?')[2])['url'][0] for n, link in run.watch_links().items()}
+        self.assertEqual(urls, {'ashburn': 'https://203.0.113.11:4433/', 'phoenix': 'https://203.0.113.31:4433/moq-relay'})
+        self.assertEqual((run.scen['video'], run.sub_draft), (True, 18))
+
+
 if __name__ == '__main__':
     unittest.main()

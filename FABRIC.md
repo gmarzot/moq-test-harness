@@ -379,6 +379,9 @@ On VMs a relay's `viewer_port` is its own client port (4433 for aiomoqt-relay an
 relay's public address. The browser's address must be allowed to reach it (`allowed_cidrs`). Each run copies the
 clip to the reference host, where `pub_media` runs.
 
+A browser plays the sound only after a click in the page; a headless one needs
+`--autoplay-policy=no-user-gesture-required`.
+
 ## VM fabrics
 
 An aws or oci deployment with a `[fabric]` table runs one relay per VM. Its relay
@@ -456,6 +459,23 @@ and their private ranges overlap. A relay node that also has the `subscriber` ro
 runs its own reference subscriber, so its latency is that of a viewer in the relay's
 region. The publisher and the subscribers then have different clocks; the summary's
 clock budget says how far apart they may be.
+
+`deployments/oci-mixed-regions.toml` is the mixed video fabric across the same three
+regions: aiomoqt-relay takes the publisher, LAPS is in the middle and moqx serves
+browsers. Its three images are built on this machine, as for
+`docker-mixed-video-example`, and copied to the relays that run them.
+
+```bash
+./bin/aiomoqt-relay-build.sh docker-mixed-video-example    # the three images, on this machine
+./bin/moqx-peering-build.sh docker-mixed-video-example
+./bin/laps-build.sh docker-mixed-video-example
+./bin/moqbench up oci-mixed-regions
+RELAYS=none TOOLS=aiomoqt AIOMOQT_VERSION=0.15.0rc6 ./bin/testbed-provision.sh
+./bin/testbed-chrony.sh
+./bin/moqbench fabric deploy oci-mixed-regions --from local  # each image to the relays that run it
+./bin/moqbench fabric run oci-mixed-regions example-mixed-video
+./bin/moqbench down oci-mixed-regions
+```
 
 ## Mixed fabrics
 
