@@ -204,6 +204,10 @@ class Resolve(unittest.TestCase):
         vm_fab.down()
         with self.assertRaisesRegex(FabricError, 'cannot resolve'):
             vm_fab.render()
+        with self.assertRaisesRegex(FabricError, 'cannot resolve'):
+            faults.apply(vm_fab, dict(verb='link.impair', on='r1', peer='ext', netem='delay 5ms'))
+        with self.assertRaisesRegex(FabricError, 'cannot resolve'):
+            faults.apply(fab, dict(verb='peer.add', on='aio', peer='ext'))
 
 
 class Populations(unittest.TestCase):
@@ -276,6 +280,16 @@ class Report(unittest.TestCase):
         self.assertEqual(report.carried([], quiet, 'aio', 110, 120, 100, blind), (None, None, None))
         self.assertEqual(report.carried([], quiet, 'aio', 110, 120, 100)[0], False)
 
+    def test_a_measured_link_carrying_twice_still_fails(self):
+        meta = dict(links=[['aio', 'laps'], ['laps', 'ext']], provider='docker', outside={'ext': {}},
+                    options=dict(object_size=1000, rate=30), order=['aio', 'laps', 'ext'], scenario={})
+        out = dict(subscribers={}, populations={'pop-laps-1': dict(target=10, ok=True, good=1, steady=1,
+                                                                    p90_max_ms=1, rc=0)})
+        checks = {v['check']: v['status'] for v in report.verdicts(dict(out, link_kBps={'aio>laps': 60.0}), meta)}
+        self.assertEqual(checks['each link carrying the track carries it once'], 'FAIL')
+        checks = {v['check']: v['status'] for v in report.verdicts(dict(out, link_kBps={'aio>laps': 30.0}), meta)}
+        self.assertEqual(checks['each link carrying the track carries it once'], 'SKIP')
+
     def test_vm_counters_see_what_an_outside_relay_sends(self):
         with tempfile.TemporaryDirectory() as tmp:
             rows = [dict(t_wall=100 + i, nft={'out': {'ext': [1000 * i, i]},
@@ -296,7 +310,6 @@ class Report(unittest.TestCase):
             v = {x['check']: x for x in report.analyze(tmp)['verdicts']}
         self.assertEqual((v['link.impair aio-ext: applied']['status'], v['link.impair aio-ext: applied']['reason']),
                          ('SKIP', skipped))
-        self.assertEqual(v['sub-ext link.impair aio-ext: bounded-gap']['status'], 'SKIP')
         self.assertEqual(v['node.stop egress: applied']['status'], 'SKIP')
 
     def test_sessions_judge_the_harnesss_end(self):

@@ -627,7 +627,6 @@ def analyze(run_dir):
                 row['events'].append(dict(
                     verb=ev['verb'], on=ev.get('on'), peer=ev.get('peer'), metric=ev.get('metric'), sub=ev.get('sub'),
                     ok=ev.get('ok'), status=ev.get('status'), expect=ev.get('expect'), label=ev.get('label'),
-                    **({'skipped': ev['skipped']} if ev.get('skipped') else {}),
                     subs=ev.get('subs'), gap_bound_ms=ev.get('max_gap_ms', 2 * nominal),
                     phase=phase(own_sent, t0, (meta.get('options') or {}).get('group_size') or 30),
                     max_gap_ms=None if recovery is None else r3(max(gap_ms, out_ms)), recovery_ms=recovery,
@@ -962,11 +961,6 @@ def verdicts(out, meta):
             exp = ev.get('expect')
             if ev.get('subs') is not None and name[len('sub-'):] not in ev['subs']:
                 continue
-            if at_outside(ev, meta):
-                if exp:
-                    at = where(ev) + (f' ({ev["label"]})' if ev.get('label') else '')
-                    res.append(dict(check=f'{name} {ev["verb"]} {at}: {exp}', status='SKIP', reason=ev['skipped']))
-                continue
             gap = ev['max_gap_ms']
             # No gap: nothing arrived after the event.
             if exp == 'hitless':
@@ -1004,7 +998,8 @@ def verdicts(out, meta):
         ok = bool(carrying) and all(v <= 1.6 * payload for v in carrying.values())
         row = dict(check='each link carrying the track carries it once', status=expect(ok, None),
                    payload_kBps=r3(payload), carrying=carrying)
-        if unmeasured(meta):
+        # A measured link carrying it twice still fails.
+        if unmeasured(meta) and (ok or not carrying):
             row.update(status='SKIP', reason='links to outside relays not measured')
         res.append(row)
     for name, m in (out.get('media') or {}).items():

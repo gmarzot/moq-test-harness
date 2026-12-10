@@ -171,6 +171,8 @@ class VMFabric:
         return self.address(node, 'ref')
 
     def link_address(self, node, peer):
+        if peer in self.outside:
+            check_outside(self)
         return self.address(peer, node)
 
     def names_by_address(self):

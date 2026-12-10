@@ -211,7 +211,9 @@ class DockerFabric:
         return self.addr['access']['hosts'][node]
 
     def link_address(self, node, peer):
-        """The address node dials to reach peer: peer's end of their link network."""
+        """The address node dials to reach peer: peer's end of their link network, or an outside relay's own."""
+        if peer in self.outside:
+            check_outside(self)
         return topology.link_address(self.addr, node, peer, peer)
 
     def names_by_address(self):

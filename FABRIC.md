@@ -647,8 +647,8 @@ host). It must accept peers on UDP 33434.
 - node verbs and peer verbs on an outside relay are skipped. Link verbs toward
   one run at the harness's end on VMs (a send side at the outside relay becomes
   the receive side here); on Docker they are skipped. A skipped event is a SKIP
-  verdict, and so is each subscriber's check of it. `link_delays` and `metrics`
-  entries cannot start at an outside relay.
+  verdict of its own. `link_delays` and `metrics` entries cannot start at an
+  outside relay.
 - A population with `edge = "each"` runs on the harness's relays only; one that
   names an outside relay runs there.
 - The host is resolved on the machine that runs the harness. `fabric up`,
