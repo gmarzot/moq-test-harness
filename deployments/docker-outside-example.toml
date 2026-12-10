@@ -1,0 +1,46 @@
+# Example: docker-mixed-video-example with moqx outside the harness (FABRIC.md, Outside
+# relays). aio and LAPS run here and dial moqx, which must accept peers on UDP 33434.
+# Set external and viewer_url to that relay, then run example-mixed-video.
+provider = "docker"
+host     = "local"
+tag      = "outside"
+
+[fabric]
+adapter  = "moqx-peering"
+topology = "full"
+order    = ["aio", "laps", "moqx"]
+metrics  = [["aio", "moqx", 300]]
+draft    = 18
+aiomoqt  = "0.15.0rc6"
+aiopquic = "0.8.0rc4"
+peer_pip = "aiomoqt==0.15.0rc6"
+check_interval_ms = 2000
+clip     = ".testbed/clip.mp4"
+player   = "http://127.0.0.1:5173/g5-player/"
+
+[[nodes]]
+name        = "aio"
+roles       = ["relay"]
+adapter     = "aiomoqt-relay"
+relay_args  = ["--dual"]
+viewer_port = 4441
+cpus        = "2-3"
+
+[[nodes]]
+name        = "laps"
+roles       = ["relay"]
+adapter     = "laps"
+image       = "laps:latest"
+admin_image = "laps:builder-latest"
+cpus        = "4-5"
+
+[[nodes]]
+name       = "moqx"
+roles      = ["relay"]
+external   = "relay.example.org"
+viewer_url = "https://relay.example.org:4433/moq-relay"
+
+[[nodes]]
+name  = "client"
+roles = ["publisher", "subscriber", "probe"]
+cpus  = "8-11"

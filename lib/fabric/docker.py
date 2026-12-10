@@ -11,11 +11,13 @@ import json
 from pathlib import Path
 import shlex
 import shutil
+import socket
 import subprocess
 import time
 
 from fabric import adapter as adapters
 from fabric import certs, faults, topology
+from fabric.adapter import Unsupported
 
 ROOT = Path(__file__).resolve().parents[2]
 REMOTE_BIN = ROOT / 'remote' / 'fabric'
@@ -38,6 +40,28 @@ def parse_timed(text):
 
 class FabricError(RuntimeError):
     """A fabric command that failed, with what it printed."""
+
+
+def outside_addresses(spec):
+    """{outside relay: its IPv4 address, resolved from its host}."""
+    out = {}
+    for n, host in spec.outside.items():
+        try:
+            out[n] = socket.getaddrinfo(host, None, socket.AF_INET)[0][4][0]
+        except OSError as exc:
+            raise FabricError(f'{n}: cannot resolve {host}: {exc}') from exc
+    return out
+
+
+def outside_url(node, adapter):
+    """An outside relay's client URL: its client_url, else its adapter's port and path at its host."""
+    return node.get('client_url') or f'moqt://{node["external"]}:{adapter.client_port}{adapter.client_path}'
+
+
+def outside_links(order, outside):
+    """{(relay, outside relay): link entry} with the outside end's address; the harness's end has none."""
+    return {(a, b): {'name': None, 'outside': True, a: outside.get(a), b: outside.get(b)}
+            for a, b in topology.links('full', order) if len({a, b} & set(outside)) == 1}
 
 
 def runtime_metrics(fab):
@@ -129,9 +153,13 @@ class DockerFabric:
         self.links = topology.normalize(link_list if link_list is not None else self.spec.links, self.order)
         self.peers = list(self.spec.peers)
         self.clients = [n['name'] for n in deployment.nodes if 'relay' not in n['roles'] and n['name'] not in self.peers]
-        self.nodes = {n['name']: n for n in deployment.nodes}
-        self.addr = topology.addressing(self.order, self.clients + self.peers, self.spec.subnet,
-                                        self.spec.wired(self.links))
+        self.nodes = {n['name']: n for n in [*deployment.nodes, *deployment.external]}
+        self.outside = outside_addresses(self.spec)
+        self.managed = [n for n in self.order if n not in self.outside]
+        wired = [p for p in self.spec.wired(self.links) if not set(p) & set(self.outside)]
+        self.addr = topology.addressing(self.managed, self.clients + self.peers, self.spec.subnet, wired)
+        self.addr['access']['hosts'].update(self.outside)
+        self.addr['links'].update(outside_links(self.order, self.outside))
         self.project = f'mb-{deployment.name}'.lower()
         self.host = host or Host(deployment.host)
         self.local_dir = ROOT / '.testbed' / 'fabric' / deployment.name
@@ -150,6 +178,11 @@ class DockerFabric:
 
     def adapter_for(self, node):
         return self.adapters.get(node, self.adapter)
+
+    def own(self, node):
+        """Refuse an action on an outside relay."""
+        if node in self.outside:
+            raise Unsupported(f'{node} is an outside relay, which the harness does not run')
 
     def sidecar(self, node):
         return f'{self.project}-{node}-admin'
@@ -175,11 +208,14 @@ class DockerFabric:
         out = {ip: n for n, ip in self.addr['access']['hosts'].items()}
         for pair, link in self.addr['links'].items():
             for n in pair:
-                out[link[n]] = n
+                if link[n]:
+                    out[link[n]] = n
         return out
 
     def client_url(self, node, where=None):
         a = self.adapter_for(node)
+        if node in self.outside:
+            return outside_url(self.nodes[node], a)
         return f'moqt://{self.access(node)}:{a.client_port}{a.client_path}'
 
     def sub_target(self, node):
@@ -187,10 +223,12 @@ class DockerFabric:
         return self.client()
 
     def viewers(self):
-        """{relay: its WebTransport URL from the Docker host} for the relays with a viewer_port."""
-        return {n: f'https://{self.spec.viewer_address}:{self.nodes[n]["viewer_port"]}'
-                   f'{self.adapter_for(n).client_path or "/"}'
-                for n in self.order if 'viewer_port' in self.nodes[n]}
+        """{relay: its WebTransport URL from the Docker host} for the relays with a viewer_port, and outside
+        relays' viewer_url."""
+        own = {n: f'https://{self.spec.viewer_address}:{self.nodes[n]["viewer_port"]}'
+                  f'{self.adapter_for(n).client_path or "/"}'
+               for n in self.managed if 'viewer_port' in self.nodes[n]}
+        return {**own, **{n: self.nodes[n]['viewer_url'] for n in self.outside if 'viewer_url' in self.nodes[n]}}
 
     def certificate(self, node):
         return self.local_dir / 'certs' / f'{node}.pem'
@@ -207,19 +245,25 @@ class DockerFabric:
         a = self.addr
         nets = {'access': {'internal': True, 'ipam': {'config': [{'subnet': a['access']['subnet']}]}}}
         for link in a['links'].values():
-            nets[link['name']] = {'internal': True, 'ipam': {'config': [{'subnet': link['subnet']}]}}
+            if not link.get('outside'):
+                nets[link['name']] = {'internal': True, 'ipam': {'config': [{'subnet': link['subnet']}]}}
         # Docker gives the host no route into internal networks; a browser on it reaches a relay through this one.
-        if self.viewers():
+        if any(n in self.managed for n in self.viewers()):
             nets['viewer'] = {}
+        # Relays linked to an outside relay, and the clients, reach beyond the host through this one.
+        if self.outside:
+            nets['outside'] = {}
         common = {'image': self.spec.lab_image, 'command': ['sleep', 'infinity'], 'init': True,
                   'volumes': ['./bin:/fabric/bin:ro', './results:/fabric/results']}
         services = {}
         ctx = self.ctx()
-        for n in self.order:
+        for n in self.managed:
             attach = {'access': {'ipv4_address': a['access']['hosts'][n]}}
             for pair, link in a['links'].items():
-                if n in pair:
+                if n in pair and not link.get('outside'):
                     attach[link['name']] = {'ipv4_address': link[n]}
+            if any(n in p and set(p) & set(self.outside) for p in self.links):
+                attach['outside'] = {}
             adapter = self.adapter_for(n)
             shared = [f'./nodes/{n}/{sub}:{path}' for sub, path in adapter.shared_dirs(n).items()]
             services[n] = {**common, 'container_name': self.holder(n), 'hostname': n, 'cap_add': ['NET_ADMIN'],
@@ -243,7 +287,8 @@ class DockerFabric:
                 services[f'{n}-admin'] = side
         for c in self.clients + self.peers:
             svc = {**common, 'container_name': self.client(c), 'hostname': c,
-                   'networks': {'access': {'ipv4_address': a['access']['hosts'][c]}}}
+                   'networks': {'access': {'ipv4_address': a['access']['hosts'][c]},
+                                **({'outside': {}} if self.outside and c in self.clients else {})}}
             if c in self.peers:
                 svc['image'] = self.spec.peer_node_image(c)
             if self.nodes[c].get('cpus'):
@@ -263,14 +308,14 @@ class DockerFabric:
         (stack / 'results').mkdir(exist_ok=True)
         (stack / 'compose.yaml').write_text(json.dumps(self.compose(uid, gid), indent=2) + '\n')
         ctx = self.ctx()
-        for n in self.order:
+        for n in self.managed:
             folder = stack / 'nodes' / n
             (folder / 'certs').mkdir(parents=True, exist_ok=True)
             for sub in self.adapter_for(n).shared_dirs(n):
                 (folder / sub).mkdir(exist_ok=True)
             for rel, text in self.adapter_for(n).render(n, ctx).items():
                 (folder / rel).write_text(text)
-            addrs = [a for pair, link in self.addr['links'].items() if n in pair for a in [link[n]]]
+            addrs = [link[n] for pair, link in self.addr['links'].items() if n in pair and not link.get('outside')]
             pem, key = certs.ensure_leaf(self.local_dir / 'certs', n, [self.access(n), *addrs])
             for src, dst in ((pem, 'relay.pem'), (key, 'relay.key')):
                 (folder / 'certs' / dst).write_bytes(src.read_bytes())
@@ -297,7 +342,7 @@ class DockerFabric:
                          f'--build-arg AIOMOQT={self.spec.aiomoqt} --build-arg AIOPQUIC={self.spec.aiopquic} '
                          f'-f build/{LAB_DOCKERFILE.name} build', timeout=1800)
         wanted = (any(not self.nodes[n].get('image') for n in self.peers)
-                  or any(self.spec.node_image(n) == self.spec.peer_image for n in self.order))
+                  or any(self.spec.node_image(n) == self.spec.peer_image for n in self.managed))
         if (wanted
                 and self.host.sh(f'docker image inspect {self.spec.peer_image} >/dev/null 2>&1',
                                  check=False).returncode):
@@ -326,7 +371,7 @@ class DockerFabric:
 
     def wait_ready(self, limit_s):
         end = time.time() + limit_s
-        pending = list(self.order)
+        pending = list(self.managed)
         while pending:
             pending = [n for n in pending if not self.safe(lambda n=n: self.adapter_for(n).ready(self, n))]
             if pending and time.time() > end:
@@ -337,7 +382,10 @@ class DockerFabric:
                 time.sleep(1)
 
     def observer(self, a, b):
-        """(end, other) to check the link a-b from: an end with cheap peer state, else the dialer."""
+        """(end, other) to check the link a-b from: the harness's end of a link to an outside relay, else an end
+        with cheap peer state, else the dialer."""
+        if a in self.outside or b in self.outside:
+            return (b, a) if a in self.outside else (a, b)
         for end, other in ((a, b), (b, a)):
             if self.adapter_for(end).cheap_state:
                 return end, other
@@ -349,9 +397,11 @@ class DockerFabric:
         return any(r['peer'] == b and r['status'] in ('connected', 'kConnected') for r in rows)
 
     def wait_links(self, limit_s, link_list=None):
-        """Wait until every link's dialer reports its peer connected; returns seconds taken."""
+        """Wait until every link the harness can see reports its peer connected; returns seconds taken. A link
+        between two outside relays is theirs."""
         start = time.time()
-        pending = [self.observer(a, b) for a, b in (link_list if link_list is not None else self.links)]
+        pending = [self.observer(a, b) for a, b in (link_list if link_list is not None else self.links)
+                   if not {a, b} <= set(self.outside)]
         while pending:
             pending = [p for p in pending if not self.safe(lambda p=p: self.link_up(*p))]
             if pending and time.time() - start > limit_s:
@@ -381,6 +431,7 @@ class DockerFabric:
     def admin(self, node, method, path, body=None, base='http://127.0.0.1:8000'):
         """One call to a relay's control API from its holder (base: an http:// or http+unix:// URL),
         timed on the host clock inside its namespace."""
+        self.own(node)
         url = f'{base}{path}'
         arg = f' {shlex.quote(json.dumps(body))}' if body is not None else ''
         r = self.exec(self.holder(node), f'python3 /fabric/bin/fabric-admin.py {method} {shlex.quote(url)}{arg}')
@@ -402,7 +453,7 @@ class DockerFabric:
         On the host, each relay's and client's container CPU and memory every second."""
         self.cgroups(label, seconds)
         out = self.results_dir(label)
-        for n in self.order:
+        for n in self.managed:
             urls = self.adapter_for(n).poll_urls(n, self)
             jobs = [(f'--url peering={urls["peering"]}', peering_s, seconds, '')] if 'peering' in urls else []
             jobs.append(('--netdev', netdev_s, seconds, '-net'))
@@ -416,7 +467,7 @@ class DockerFabric:
 
     def cgroups(self, label, seconds):
         """fabric-poll --cgroup on the host for every relay and client container, into cgroup.jsonl."""
-        names = {**{n: self.relay(n) for n in self.order}, **{c: self.client(c) for c in self.clients}}
+        names = {**{n: self.relay(n) for n in self.managed}, **{c: self.client(c) for c in self.clients}}
         r = self.host.sh(f"docker inspect -f {shlex.quote('{{.Name}} {{.Id}}')} {' '.join(names.values())} "
                          '2>/dev/null', check=False)
         ids = dict(line.lstrip('/').split() for line in r.stdout.splitlines() if len(line.split()) == 2)
@@ -435,6 +486,8 @@ class DockerFabric:
         """netem on sender's interface on its link to peer; returns that end's host times."""
         if side != 'send':
             raise faults.FaultError('a docker fabric impairs the sending side only')
+        if {sender, peer} & set(self.outside):
+            raise Unsupported('a docker fabric impairs links between its own relays only')
         ip = topology.link_address(self.addr, sender, peer, sender)
         ms = self.spec.link_delay(sender, peer)
         cmd = {'link.impair': lambda: faults.netem_cmd(ip, faults.with_delay(spec, ms)),
@@ -445,6 +498,7 @@ class DockerFabric:
         return {'node': sender, **json.loads(r.stdout)}
 
     def node_action(self, verb, node, signal='KILL', grace_s=5):
+        self.own(node)
         r = self.host.sh(faults.timed(faults.node_cmd('docker', verb, self.relay(node), signal, grace_s)))
         return json.loads(r.stdout)
 
@@ -452,7 +506,7 @@ class DockerFabric:
         """{node: lines} of impairments beyond the static link delays."""
         delays = link_delays(self)
         left = {}
-        for n in self.order:
+        for n in self.managed:
             r = self.exec(self.holder(n), faults.CHECK_CMD, check=False)
             lines = faults.residual(r.stdout.strip().splitlines(), {ms for p, ms in delays.items() if n in p})
             if lines:
@@ -461,6 +515,8 @@ class DockerFabric:
 
     def clear_impairments(self, keep_delays=True):
         for (a, b), link in self.addr['links'].items():
+            if link.get('outside'):
+                continue
             for n in (a, b):
                 self.exec(self.holder(n), faults.clear_cmd(link[n]), check=False)
         if keep_delays:
@@ -473,6 +529,7 @@ class DockerFabric:
     def image_run(self, node, image, folder, argv, mount, name=None, timeout=120):
         """argv (its entrypoint first) in a container of image, in node's network namespace as the stack's user,
         with the local folder read-only at mount: until it exits, or left running as name. Returns {rc, out}."""
+        self.own(node)
         q = shlex.quote
         if self.host.local:
             src = q(str(Path(folder).resolve()))
@@ -495,16 +552,19 @@ class DockerFabric:
 
     def sidecar_exec(self, node, command, timeout=60):
         """Run command in the node's control sidecar, timed on the host: {t0, t1, rc, out}."""
+        self.own(node)
         r = self.host.sh(timed_out(f'docker exec {self.sidecar(node)} sh -c {shlex.quote(command)}'),
                          check=False, timeout=timeout)
         return parse_timed(r.stdout)
 
     def listening(self, node, port):
         """True once something listens on UDP port in the relay's namespace."""
+        self.own(node)
         r = self.exec(self.holder(node), f"ss -Hlun 'sport = :{int(port)}' | grep -q .", check=False)
         return r.returncode == 0
 
     def logs(self, node, tail=None):
+        self.own(node)
         t = f' --tail {int(tail)}' if tail else ''
         r = self.host.sh(f'docker logs{t} {self.relay(node)} 2>&1', check=False)
         return r.stdout

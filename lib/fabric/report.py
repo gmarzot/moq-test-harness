@@ -541,7 +541,8 @@ def analyze(run_dir):
                relay_labels=(meta.get('relay_image') or {}).get('labels'), sent=len(sent),
                unfinished=meta.get('unfinished'), leftover_impairments=meta.get('leftover_impairments'),
                options=meta.get('options'), draft=meta.get('draft'), pub_draft=meta.get('pub_draft'),
-               sub_draft=meta.get('sub_draft'), link_delays=meta.get('link_delays'))
+               sub_draft=meta.get('sub_draft'), link_delays=meta.get('link_delays'),
+               outside={n: o['host'] for n, o in (meta.get('outside') or {}).items()})
     if back:
         out['sent_back'] = len(tracks['back-']['sent'])
     events = []
@@ -1147,6 +1148,9 @@ def text(summary):
     """A plain-text table of one run's summary."""
     s = summary
     lines_ = [f'{s["label"]}: {s["scenario"]} on {s["topology"]} ({", ".join(s["links"])}), {s["sent"]} objects sent']
+    if s.get('outside'):
+        lines_.append('  outside relays (state, CPU and memory not read): '
+                      + ', '.join(f'{n} at {h}' for n, h in s['outside'].items()))
     if s.get('pub_draft') is not None and (s['pub_draft'], s['sub_draft']) != (s['draft'], s['draft']):
         lines_.append(f'  MoQT draft: publishers {s["pub_draft"]}, subscribers {s["sub_draft"]}')
     lines_.append(f'  {"subscriber":<12}{"hops":>5}{"objs":>7}{"miss":>6}{"dups":>6}  '

@@ -74,6 +74,7 @@ def view_of(meta, test_dir):
     return dict(label=meta.get('label'), test=str(test_dir), deployment=meta.get('deployment'),
                 description=scen.get('description', ''), order=order, links=meta.get('links', []),
                 adapters=meta.get('adapters') or {n: meta.get('adapter') for n in order},
+                outside={n: o['host'] for n, o in (meta.get('outside') or {}).items()},
                 publisher=publisher, named=named, rate=opts.get('rate'), object_size=opts.get('object_size'),
                 group_size=opts.get('group_size'), t_zero=meta.get('t_zero'), ended=meta.get('ended'),
                 namespace=meta.get('namespace'), track=meta.get('track'),
@@ -98,11 +99,18 @@ class Rate:
         return (value - v0) / (t - t0)
 
 
+def peer_name(p, names):
+    """The node a session reaches: its contact when that names a node, else the node at its address (an outside
+    relay's contact is its own)."""
+    contact, by_host = p.get('contact'), names.get(p.get('host'))
+    return contact if contact in names.values() else by_host or contact
+
+
 def sessions(doc, names):
     """Peer sessions from a /peering or /moq-fabric document, each named by the node it reaches."""
     out = []
     for p in (doc or {}).get('peers', []):
-        peer = p.get('contact') or names.get(p.get('host'))
+        peer = peer_name(p, names)
         if not peer:
             continue
         srtt = p.get('srtt_us')
@@ -141,8 +149,7 @@ class Tracks:
     def rows(self, t, doc):
         if 'start_unix_ns' not in doc:
             return []
-        peer = {p['session']: p.get('contact') or self.names.get(p.get('host')) for p in doc.get('peers', [])
-                if p.get('session') is not None}
+        peer = {p['session']: peer_name(p, self.names) for p in doc.get('peers', []) if p.get('session') is not None}
         out, transit = {}, {}
         for r in doc.get('transit', []):
             h = r.get('fullname_hash')

@@ -143,7 +143,8 @@ def main(argv):
             copied = fab.deploy(a.source)
             print(f'copied: {", ".join(f"{image} to {node}" for node, image in copied) or "none (every relay has its images)"}')
         elif a.verb == 'state':
-            show({n: fab.adapter_for(n).peer_state(fab, n) for n in (a.nodes or fab.order)})
+            show({n: 'an outside relay: its state is read from its peers' if n in fab.outside
+                  else fab.adapter_for(n).peer_state(fab, n) for n in (a.nodes or fab.order)})
         elif a.verb == 'peer':
             ev = dict(verb=f'peer.{a.action}', on=a.on, peer=a.peer)
             if a.metric is not None:

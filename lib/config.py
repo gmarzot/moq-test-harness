@@ -147,6 +147,8 @@ class Fabric:
         from fabric import topology
         only_keys(f'{where}: fabric', data, self.KEYS)
         self.nodes = nodes or {}
+        # {relay: its host}: relays the harness does not run, which accept peers only.
+        self.outside = {n: node['external'] for n, node in self.nodes.items() if 'external' in node}
         self.adapter = data.get('adapter', 'moqx-peering')
         if self.adapter not in self.ADAPTERS:
             raise ConfigError(f'{where}: fabric adapter must be one of {", ".join(sorted(self.ADAPTERS))}')
@@ -157,6 +159,8 @@ class Fabric:
         self.order = list(data.get('order') or relays)
         if sorted(self.order) != sorted(relays):
             raise ConfigError(f'{where}: fabric order must name every relay node once: {", ".join(relays)}')
+        if all(n in self.outside for n in self.order):
+            raise ConfigError(f'{where}: a fabric needs a relay the harness runs, not only outside ones')
         self.topology = data.get('topology', 'line')
         self.hub = data.get('hub')
         self.custom = [tuple(p) for p in data.get('links') or []]
@@ -186,6 +190,8 @@ class Fabric:
             adapter = self.node_adapter(n)
             if adapter not in self.ADAPTERS:
                 raise ConfigError(f'{where}: node {n}: adapter must be one of {", ".join(sorted(self.ADAPTERS))}')
+            if n in self.outside:
+                continue
             if not self.node_image(n):
                 raise ConfigError(f'{where}: node {n}: a {adapter} relay needs an image')
             metric = self.nodes.get(n, {}).get('node_metric')
@@ -213,17 +219,28 @@ class Fabric:
                                   f'not {", ".join(sorted(fields - self.PEER_FIELDS))}')
             if not dials:
                 raise ConfigError(f'{where}: peer node {name}: dials names no relay')
-        self.dialers = []
+            if set(dials) & set(self.outside):
+                raise ConfigError(f'{where}: peer node {name}: dials an outside relay; peer nodes dial the '
+                                  'harness\'s relays only')
+        self.dial_entries = []
         for pair in data.get('dial') or []:
             if (not isinstance(pair, list) or len(pair) != 2 or pair[0] == pair[1]
                     or any(n not in self.order for n in pair)):
                 raise ConfigError(f'{where}: fabric dial entries are [dialer, listener] relay pairs, not {pair!r}')
-            self.dialers.append(tuple(pair))
+            if pair[0] in self.outside:
+                raise ConfigError(f'{where}: fabric dial [{pair[0]}, {pair[1]}]: {pair[0]} is an outside relay, '
+                                  'which accepts peers only')
+            self.dial_entries.append(tuple(pair))
+        # The harness's relay dials each link to an outside relay.
+        self.dialers = self.dial_entries + [(n, o) for n in self.order if n not in self.outside for o in self.outside]
         self.metrics = {}
         for entry in data.get('metrics') or []:
             if (not isinstance(entry, list) or len(entry) != 3 or any(n not in self.order for n in entry[:2])
                     or not isinstance(entry[2], int) or isinstance(entry[2], bool) or entry[2] < 0):
                 raise ConfigError(f'{where}: fabric metrics entries are [node, peer, metric], not {entry!r}')
+            if entry[0] in self.outside:
+                raise ConfigError(f'{where}: fabric metrics [{entry[0]}, {entry[1]}]: {entry[0]} is an outside '
+                                  'relay; its costs are set by whoever runs it')
             if self.node_adapter(entry[0]) not in self.START_METRICS | self.RUNTIME_METRICS:
                 raise ConfigError(f'{where}: {entry[0]} is a {self.node_adapter(entry[0])} relay, which takes no '
                                   'session metric at startup; set it with a peer.metric event')
@@ -239,6 +256,9 @@ class Fabric:
                 raise ConfigError(f'{where}: fabric link_delays entries are [relay, relay, milliseconds], '
                                   f'at most {MAX_DELAY_MS}, not {entry!r}')
             pair = frozenset(entry[:2])
+            if pair & set(self.outside):
+                raise ConfigError(f'{where}: fabric link_delays [{entry[0]}, {entry[1]}] names an outside relay, '
+                                  'whose links have their real delay')
             if pair in self.link_delays:
                 raise ConfigError(f'{where}: fabric link_delays names {entry[0]}-{entry[1]} twice')
             self.link_delays[pair] = entry[2]
@@ -291,7 +311,7 @@ class Fabric:
         """Every dial and metrics entry names a link of this topology, and a metric sits on its dialer."""
         from fabric import topology
         links = {frozenset(p) for p in link_list}
-        for a, b in self.dialers:
+        for a, b in self.dial_entries:
             if frozenset((a, b)) not in links:
                 raise ConfigError(f'{where}: fabric dial [{a}, {b}] is not a link of this topology')
         for (a, b) in self.metrics:
@@ -302,7 +322,9 @@ class Fabric:
 
     def link_delay(self, a, b):
         """One-way delay in ms on the link a-b in each direction: its link_delays entry, else link_delay_ms;
-        0 for none."""
+        0 for none, and on a link to an outside relay."""
+        if {a, b} & set(self.outside):
+            return 0
         return self.link_delays.get(frozenset((a, b)), self.link_delay_ms or 0)
 
     def wired(self, link_list=None):
@@ -316,7 +338,9 @@ class Fabric:
 class Deployment:
     NODE_KEYS = {'name', 'instance', 'roles', 'vcpus', 'ocpus', 'memory_gb', 'address', 'cpus', 'fabric_role',
                  'adapter', 'image', 'admin_image', 'dials', 'command', 'node_metric', 'relay_args', 'viewer_port',
-                 'region'}
+                 'region', 'external', 'viewer_url', 'client_url'}
+    # An outside relay: one the harness does not run, at the host external names.
+    OUTSIDE_KEYS = {'name', 'roles', 'adapter', 'external', 'viewer_url', 'client_url'}
     RELAY_ONLY = {'adapter', 'admin_image', 'node_metric', 'relay_args', 'viewer_port'}
     PEER_ONLY = {'dials', 'command'}
     KEYS = {'provider', 'region', 'zone', 'arch', 'tag', 'network_type', 'os', 'nodes', 'host', 'fabric'}
@@ -350,11 +374,11 @@ class Deployment:
             raise ConfigError(f'{where}: a docker deployment needs host: "local" or the ssh target of a Docker host')
         if self.provider == 'docker' and 'fabric' not in data:
             raise ConfigError(f'{where}: a docker deployment needs a [fabric] table')
-        self.nodes = data.get('nodes') or []
-        if not self.nodes:
+        nodes = data.get('nodes') or []
+        if not nodes:
             raise ConfigError(f'{where}: no nodes')
         seen = set()
-        for node in self.nodes:
+        for node in nodes:
             only_keys(f'{where}: node {node.get("name", "?")}', node, self.NODE_KEYS)
             if not node.get('name') or node['name'] in seen:
                 raise ConfigError(f'{where}: every node needs its own name ({node.get("name")!r})')
@@ -362,6 +386,12 @@ class Deployment:
             bad = set(node.get('roles') or ['']) - ROLES
             if bad:
                 raise ConfigError(f'{where}: node {node["name"]}: unknown role {", ".join(sorted(bad))} (roles: {", ".join(sorted(ROLES))})')
+            if 'external' in node:
+                self.check_outside(node, where)
+                continue
+            if {'viewer_url', 'client_url'} & set(node):
+                raise ConfigError(f'{where}: node {node["name"]}: viewer_url and client_url apply only to outside '
+                                  'relays (external)')
             key = {'static': 'address', 'docker': None}.get(self.provider, 'instance')
             if key and not node.get(key):
                 raise ConfigError(f'{where}: node {node["name"]} needs {key}')
@@ -376,8 +406,15 @@ class Deployment:
                 raise ConfigError(f'{where}: node {node["name"]}: fabric_role must be edge, via or stub')
             if 'cpus' in node and not re.fullmatch(r'(\d+(-\d+)?)(,\d+(-\d+)?)*', str(node['cpus'])):
                 raise ConfigError(f'{where}: node {node["name"]}: cpus must be a Linux CPU list such as "2-3"')
-        relays = [n['name'] for n in self.with_role('relay')]
-        self.fabric = (Fabric(data['fabric'], relays, where, {n['name']: n for n in self.nodes})
+        # Hosts the harness creates or runs; outside relays are fabric nodes only.
+        self.nodes = [n for n in nodes if 'external' not in n]
+        self.external = [n for n in nodes if 'external' in n]
+        if not self.nodes:
+            raise ConfigError(f'{where}: no nodes the harness runs')
+        if self.external and 'fabric' not in data:
+            raise ConfigError(f'{where}: outside relays (external) need a [fabric] table')
+        relays = [n['name'] for n in nodes if 'relay' in n['roles']]
+        self.fabric = (Fabric(data['fabric'], relays, where, {n['name']: n for n in nodes})
                        if 'fabric' in data else None)
         if self.fabric is None and any('peer' in n['roles'] for n in self.nodes):
             raise ConfigError(f'{where}: peer nodes need a [fabric] table')
@@ -394,6 +431,22 @@ class Deployment:
         if self.provider in ('aws', 'oci') and len({(n['instance'], n.get('ocpus'), n.get('memory_gb'))
                                                     for n in self.with_role('relay')}) > 1:
             raise ConfigError(f'{where}: relay nodes must share one shape on {self.provider}')
+
+    def check_outside(self, node, where):
+        name = node['name']
+        extra = set(node) - self.OUTSIDE_KEYS
+        if extra:
+            raise ConfigError(f'{where}: node {name} is an outside relay, which takes no {", ".join(sorted(extra))} '
+                              f'(it takes {", ".join(sorted(self.OUTSIDE_KEYS - {"name"}))})')
+        if node.get('roles') != ['relay']:
+            raise ConfigError(f'{where}: node {name}: an outside relay has the relay role only')
+        host = node['external']
+        if not isinstance(host, str) or not re.fullmatch(r'[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?', host):
+            raise ConfigError(f'{where}: node {name}: external is a host name or IPv4 address, not {host!r}')
+        if not str(node.get('viewer_url', 'https://')).startswith('https://'):
+            raise ConfigError(f'{where}: node {name}: viewer_url is the relay\'s https:// WebTransport URL')
+        if not str(node.get('client_url', 'moqt://')).startswith(('moqt://', 'https://')):
+            raise ConfigError(f'{where}: node {name}: client_url is a moqt:// or https:// URL')
 
     @property
     def regions(self):
