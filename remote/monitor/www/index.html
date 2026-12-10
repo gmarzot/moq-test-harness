@@ -12,7 +12,7 @@
   --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink2: #666666; --grid: #e7e7e7; --axis: #c2c2c2;
   --border: rgba(11, 11, 11, .10); --wash: rgba(11, 11, 11, .04);
   --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600; --s5: #ee7fac; --s6: #008a17; --s7: #6a4ce2; --s8: #ec4647;
-  --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d;
+  --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d; --hl: #ffe98a;
   --r1: #666666; --r2: #c2c2c2; --r3: #9c9c9c;
   --ok: #cfe8d6; --source: #d5d9de;
   --down: #5d6670; --nodata: #8e5bd1; --cc: #d1343a; --lost: #e8743b; --untimed: #d9a400; --late: #2a78d6;
@@ -23,7 +23,7 @@
   --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink2: #9c9c9c; --grid: #303030; --axis: #474747;
   --border: rgba(255, 255, 255, .10); --wash: rgba(255, 255, 255, .05);
   --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263;
-  --r1: #9c9c9c; --r2: #474747; --r3: #6e6e6e;
+  --r1: #9c9c9c; --r2: #474747; --r3: #6e6e6e; --hl: #5c4b00;
   --ok: #24452f; --source: #3a4048; --down: #8b949e; --nodata: #a97ff0; --cc: #f0545a; --lost: #f08f5a; --untimed: #e6bb2e; --late: #5a9cf0;
 } }
 :root[data-theme="dark"] {
@@ -31,7 +31,7 @@
   --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink2: #9c9c9c; --grid: #303030; --axis: #474747;
   --border: rgba(255, 255, 255, .10); --wash: rgba(255, 255, 255, .05);
   --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263;
-  --r1: #9c9c9c; --r2: #474747; --r3: #6e6e6e;
+  --r1: #9c9c9c; --r2: #474747; --r3: #6e6e6e; --hl: #5c4b00;
   --ok: #24452f; --source: #3a4048; --down: #8b949e; --nodata: #a97ff0; --cc: #f0545a; --lost: #f08f5a; --untimed: #e6bb2e; --late: #5a9cf0;
 }
 * { box-sizing: border-box; }
@@ -135,8 +135,8 @@ td.hot { font-weight: 650; }
 .bcell .bud { font-size: 13px; font-weight: 650; }
 .bline { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 10px; align-items: baseline;
   border-top: 1px solid var(--grid); padding-top: 6px; }
-.bline .n9 { font-size: 22px; font-weight: 650; letter-spacing: -.01em; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.bline.solo .n9 { font-size: 30px; }
+.bline .n9 { font-size: 24px; font-weight: 650; letter-spacing: -.01em; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.bline .n9 mark { background: var(--hl); color: var(--ink); border-radius: 6px; padding: 0 6px; }
 .bline .n9 small { font-size: 12px; font-weight: 500; color: var(--ink2); margin-left: 3px; }
 .bline .facts { grid-column: 1 / -1; font-size: 12px; color: var(--ink2); display: flex; flex-wrap: wrap; gap: 0 10px;
   font-variant-numeric: tabular-nums; }
@@ -651,8 +651,8 @@ function boardCols() {
 const ROW_KIND = {srt: 'SRT', moqt: 'MoQT', relay: 'MoQT'};
 const ninesOf = w => !w || !w.observed ? ['–', ''] : w.errored ? [num(w.nines, 2), 'nines'] : [`≥ ${num(w.nines95, 2)}`, 'nines (95 %)'];
 
-function boardLine(m, d, solo) {
-  const cls = `bline${solo ? ' solo' : ''}${m.paused ? ' paused' : ''}`;
+function boardLine(m, d) {
+  const cls = `bline${m.paused ? ' paused' : ''}`;
   const name = `<span class="name" title="${esc(lab(m.name))}"><span class="swatch" style="background:${laneColor(m.name)}"></span><span>${esc(lab(m.name))}</span></span>`;
   if (m.paused) return `<div class="${cls}">${name}<span class="n9">–</span><div class="facts"><span>paused · not deployed or scored</span></div></div>`;
   const v = data.status?.views.find(x => x.lane === m.name && x.D === d), w = v?.windows?.all;
@@ -662,7 +662,7 @@ function boardLine(m, d, solo) {
     `<span>${fmtPct(w.availability)} of ${fmtDur(w.observed)}</span>`,
     fact('late', c.late), fact('lost', c.lost), fact('continuity', c.continuity), fact('down', (c.down || 0) + (c['no data'] || 0)),
     w.without_planned ? `<span>without planned restarts ${ninesOf(w.without_planned).join(' ')}</span>` : ''].join('');
-  return `<div class="${cls}">${name}<span class="n9">${n9}<small>${unit}</small></span><div class="facts">${facts}</div></div>`;
+  return `<div class="${cls}">${name}<span class="n9">${w?.observed ? `<mark>${n9}</mark>` : n9}<small>${unit}</small></span><div class="facts">${facts}</div></div>`;
 }
 
 let boardKey = '';
@@ -684,7 +684,7 @@ function renderBoard() {
     'nines = −log10 of the share of errored seconds, or with none errored its 95 % bound (3 / seconds); restarts keep the count. Lost and corrupted frames are not counted yet.';
   rows.forEach(([r], ri) => budgets.forEach(d => {
     const at = r.filter(l => l.buffers.includes(d));
-    $(`bl-${ri}-${d}`).innerHTML = at.map(l => boardLine(l, d, at.length === 1)).join('') || '<div class="empty">No lane at this budget.</div>';
+    $(`bl-${ri}-${d}`).innerHTML = at.map(l => boardLine(l, d)).join('') || '<div class="empty">No lane at this budget.</div>';
     if (!live) return;
     const byName = new Map(live.lanes.map(l => [l.name, l]));
     const series = at.map(l => byName.get(l.name)).filter(l => l && (l.e2e_max || []).some(v => v != null))
