@@ -55,8 +55,11 @@ round trip in its minute; the error is at most half that round trip and the dash
 
 ## Errored seconds
 
-A view is one lane at one budget L (`budgets`, default 150, 200, 300 and 500 ms). A second of a view is errored
-when, in that second, it has:
+A view is one lane at one budget L (`budgets`, default 150, 200, 300 and 500 ms). A lane with `budget_ms` is
+scored at that budget only. An SRT lane needs it: SRT plays out a fixed time after its sender, so it is on time
+at its own budget and no other. SRT's `latency_ms` counts from the sender and leaves out the path before it, so
+set it below `budget_ms` by the delay measured at a known latency. The worst-latency charts draw the selected
+budget as a dashed line. A second of a view is errored when, in that second, it has:
 
 - no data, or no report while the lane was running (down);
 - a continuity error (a lost TS packet);

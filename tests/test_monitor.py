@@ -132,6 +132,9 @@ class SpecTest(unittest.TestCase):
             'a publisher named like a unit': PUB.replace('name = "pub"', 'name = "clock"'),
             'a lane named like a unit': SPEC.replace('name = "moqt"\n', 'name = "fan"\n'),
             'clock on a lane port': PUB.replace('clock_port = 4449', 'clock_port = 4440'),
+            'a lane budget not scored': PUB.replace('rtt_ms = 60', 'rtt_ms = 60\nbudget_ms = 300'),
+            'srt latency at its budget': PUB.replace('rtt_ms = 60', 'rtt_ms = 60\nbudget_ms = 500'),
+            'a negative lane budget': PUB.replace('buffers = [500]\n', 'buffers = [500]\nbudget_ms = -1\n'),
         }
         for why, text in bad.items():
             with self.subTest(why), self.assertRaises(spec.SpecError):
@@ -235,6 +238,13 @@ class ScriptTest(unittest.TestCase):
         self.assertEqual(m['lanes'][3], dict(name='srt-500', kind='srt', buffers=list(spec.BUDGETS), tap='out'))
         self.assertEqual((m['lanes'][0]['buffers'], m['lanes'][1]['tap'], m['budgets'], m['clock']),
                          (list(spec.BUDGETS), 'b500', list(spec.BUDGETS), False))
+
+    def test_lane_budget(self):
+        mon = load(PUB.replace('latency_ms = 500', 'latency_ms = 450\nbudget_ms = 500'))
+        self.assertEqual(mon.lanes[3].budget_ms, 500)
+        m = json.loads(deploy.monitor_json(mon))
+        self.assertEqual([x['buffers'] for x in m['lanes']], [[200, 500], [200, 500], [200, 500], [500], [200, 500], [200, 500]])
+        self.assertIn('latency=450&', deploy.receiver_files(mon, '/home/u', 'u')[0]['run/rx-srt-500.sh'])
 
     def test_monitor_json_labels_and_run(self):
         mon = load(SPEC.replace('rtt_ms = 60', 'rtt_ms = 60\nlabel = "SRT, direct"\ndetail = "latency 500 ms"'))
