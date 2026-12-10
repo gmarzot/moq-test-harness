@@ -210,9 +210,20 @@ def polls(path):
     return out
 
 
+def unmeasured(meta):
+    """Links whose traffic the harness does not count: on Docker those to an outside relay (they have no interface
+    of their own), on VMs those between two outside relays."""
+    outside = set(meta.get('outside') or {})
+    links = {frozenset(p) for p in meta.get('links', [])}
+    if meta.get('provider') == 'vm':
+        return {p for p in links if p <= outside}
+    return {p for p in links if p & outside}
+
+
 def nft_rates(run_dir, meta):
-    """{(src, dst): [(t, bytes/s)]} from each relay's per-peer nft counters (VM fabrics)."""
-    out = {}
+    """{(src, dst): [(t, bytes/s)]} from each relay's per-peer nft counters (VM fabrics): what it sent, and what an
+    outside relay sent it."""
+    out, outside = {}, set(meta.get('outside') or {})
     for n in meta['order']:
         path = Path(run_dir) / f'monitor-{n}.jsonl'
         if not path.is_file():
@@ -223,15 +234,17 @@ def nft_rates(run_dir, meta):
                 row = json.loads(raw)
             except ValueError:
                 continue
-            sent = (row.get('nft') or {}).get('out')
-            if sent is None:
+            nft = row.get('nft') or {}
+            if nft.get('out') is None:
                 continue
+            now = {(n, peer): v for peer, v in nft['out'].items()}
+            now.update({(peer, n): v for peer, v in (nft.get('in') or {}).items() if peer in outside})
             if prev:
                 dt = row['t_wall'] - prev[0]
-                for peer, (b, _) in sent.items():
-                    if peer in prev[1] and dt > 0:
-                        out.setdefault((n, peer), []).append((row['t_wall'], (b - prev[1][peer][0]) / dt))
-            prev = (row['t_wall'], sent)
+                for edge, (b, _) in now.items():
+                    if edge in prev[1] and dt > 0:
+                        out.setdefault(edge, []).append((row['t_wall'], (b - prev[1][edge][0]) / dt))
+            prev = (row['t_wall'], now)
     return out
 
 
@@ -541,8 +554,9 @@ def analyze(run_dir):
                relay_labels=(meta.get('relay_image') or {}).get('labels'), sent=len(sent),
                unfinished=meta.get('unfinished'), leftover_impairments=meta.get('leftover_impairments'),
                options=meta.get('options'), draft=meta.get('draft'), pub_draft=meta.get('pub_draft'),
-               sub_draft=meta.get('sub_draft'), link_delays=meta.get('link_delays'),
-               outside={n: o['host'] for n, o in (meta.get('outside') or {}).items()})
+               sub_draft=meta.get('sub_draft'), link_delays=meta.get('link_delays'))
+    if meta.get('outside'):
+        out['outside'] = {n: o['host'] for n, o in meta['outside'].items()}
     if back:
         out['sent_back'] = len(tracks['back-']['sent'])
     events = []
@@ -613,6 +627,7 @@ def analyze(run_dir):
                 row['events'].append(dict(
                     verb=ev['verb'], on=ev.get('on'), peer=ev.get('peer'), metric=ev.get('metric'), sub=ev.get('sub'),
                     ok=ev.get('ok'), status=ev.get('status'), expect=ev.get('expect'), label=ev.get('label'),
+                    **({'skipped': ev['skipped']} if ev.get('skipped') else {}),
                     subs=ev.get('subs'), gap_bound_ms=ev.get('max_gap_ms', 2 * nominal),
                     phase=phase(own_sent, t0, (meta.get('options') or {}).get('group_size') or 30),
                     max_gap_ms=None if recovery is None else r3(max(gap_ms, out_ms)), recovery_ms=recovery,
@@ -746,9 +761,10 @@ def state_samples(run_dir, meta, node):
     return out
 
 
-def carried(samples, rates, node, t0, t1, floor):
+def carried(samples, rates, node, t0, t1, floor, blind=()):
     """(carries, source, measure) for [t0, t1]: bytes the relay sent to peers, else data streams open on its
-    peer sessions, else its links' send rates; (None, None, None) when nothing tells."""
+    peer sessions, else its links' send rates; (None, None, None) when nothing tells, as when its links carry
+    nothing and one of them (blind) is not measured."""
     win = [s for t, s in samples if t0 <= t <= t1 and s]
     tx = [(t, s['tx_bytes']) for t, s in samples if t0 <= t <= t1 and s and s.get('tx_bytes') is not None]
     if len(tx) >= 2 and tx[-1][0] > tx[0][0]:
@@ -761,6 +777,8 @@ def carried(samples, rates, node, t0, t1, floor):
     series = {edge: v for edge, v in rates.items() if edge[0] == node}
     if any(t0 <= t <= t1 for v in series.values() for t, _ in v):
         out = sorted(b for a, b in carrying(series, t0, t1, floor))
+        if not out and any(node in p for p in blind):
+            return None, None, None
         return bool(out), 'links', out
     return None, None, None
 
@@ -788,7 +806,7 @@ def path_checks(run_dir, meta, rates, floor):
                 rows.append(dict(row, status='SKIP', reason='no run start time'))
                 continue
             if key == 'carries':
-                got, source, measure = carried(samples, rates, node, t0, t1, floor)
+                got, source, measure = carried(samples, rates, node, t0, t1, floor, unmeasured(meta))
             else:
                 vals = [s[key] for t, s in samples if t0 <= t <= t1 and s and s.get(key) is not None]
                 got = None if not vals else (all(vals) if want else any(vals))
@@ -802,7 +820,7 @@ def path_checks(run_dir, meta, rates, floor):
 
 def link_checks(meta, rates, floor):
     """Each expect_links window: whether any directed link carries the track, from the link counters."""
-    rows = []
+    rows, blind = [], unmeasured(meta)
     base = meta.get('t_zero')
     for exp in meta['scenario']['expect_links']:
         span = f'{exp["from_s"]:g}-{exp["to_s"]:g} s' + (f' ({exp["label"]})' if exp.get('label') else '')
@@ -816,6 +834,9 @@ def link_checks(meta, rates, floor):
             rows.append(dict(row, status='SKIP', reason='no link counters in the window'))
             continue
         got = sorted('>'.join(edge) for edge in carrying(rates, t0, t1, floor))
+        if not got and blind:
+            rows.append(dict(row, status='SKIP', reason='links to outside relays not measured'))
+            continue
         rows.append(dict(row, status='PASS' if bool(got) == want else 'FAIL', carrying=got))
     return rows
 
@@ -842,7 +863,10 @@ def peer_sessions(run_dir, meta):
     identity = {n: dict(identity=d.get('identity'), skipped='identity_skipped' in d,
                         reason=d.get('identity_skipped') or d.get('identity_error'))
                 for n, d in docs.items()}
-    return dict(links=links, identity=identity)
+    out = dict(links=links, identity=identity)
+    if meta.get('outside'):
+        out['outside'] = sorted(meta['outside'])
+    return out
 
 
 def announcements(run_dir, meta):
@@ -938,6 +962,11 @@ def verdicts(out, meta):
             exp = ev.get('expect')
             if ev.get('subs') is not None and name[len('sub-'):] not in ev['subs']:
                 continue
+            if at_outside(ev, meta):
+                if exp:
+                    at = where(ev) + (f' ({ev["label"]})' if ev.get('label') else '')
+                    res.append(dict(check=f'{name} {ev["verb"]} {at}: {exp}', status='SKIP', reason=ev['skipped']))
+                continue
             gap = ev['max_gap_ms']
             # No gap: nothing arrived after the event.
             if exp == 'hitless':
@@ -973,8 +1002,11 @@ def verdicts(out, meta):
         payload = (opts.get('object_size') or 1000) * (opts.get('rate') or 30) / 1000
         carrying = {k: v for k, v in out['link_kBps'].items() if v >= 0.5 * payload}
         ok = bool(carrying) and all(v <= 1.6 * payload for v in carrying.values())
-        res.append(dict(check='each link carrying the track carries it once', status=expect(ok, None),
-                        payload_kBps=r3(payload), carrying=carrying))
+        row = dict(check='each link carrying the track carries it once', status=expect(ok, None),
+                   payload_kBps=r3(payload), carrying=carrying)
+        if unmeasured(meta):
+            row.update(status='SKIP', reason='links to outside relays not measured')
+        res.append(row)
     for name, m in (out.get('media') or {}).items():
         ok = (m['catalog_ms'] is not None and bool(m['tracks']) and not m['fail']
               and all(int(t['objects'] or 0) > 0 and int(t['dups'] or 0) == 0 for t in m['tracks'].values()))
@@ -1016,7 +1048,7 @@ def verdicts(out, meta):
                         status='FAIL' if out['namespace_missing'] else 'PASS', missing=out['namespace_missing']))
     res += out.get('path_checks', [])
     res += out.get('link_checks', [])
-    res += event_status(out.get('events', []))
+    res += event_status(out.get('events', []), meta)
     if out.get('sessions'):
         res += session_verdicts(out['sessions'])
     if out.get('announce'):
@@ -1026,11 +1058,28 @@ def verdicts(out, meta):
     return res
 
 
-def event_status(events):
+def at_outside(ev, meta):
+    """An event the harness skipped because it would act at an outside relay; on and peer may name a role."""
+    if not ev.get('skipped') or not meta.get('outside'):
+        return False
+    nodes = set()
+    for name in filter(None, (ev.get('on'), ev.get('peer'))):
+        try:
+            nodes.add(topology.resolve(name, meta.get('order', [])))
+        except topology.TopologyError:
+            nodes.add(name)
+    return bool(nodes & set(meta['outside']))
+
+
+def event_status(events, meta=None):
     """A peer.* event that sets accept: accepted (2xx) or refused (4xx), as expected. No answer (0) and 5xx are
-    neither."""
+    neither. An event skipped at an outside relay is a SKIP of its own."""
     res = []
     for ev in events:
+        if ev.get('accept') is None and at_outside(ev, meta or {}):
+            at = where(ev) + (f' ({ev["label"]})' if ev.get('label') else '')
+            res.append(dict(check=f'{ev["verb"]} {at}: applied', status='SKIP', reason=ev['skipped']))
+            continue
         if ev.get('accept') is None or not ev['verb'].startswith('peer.'):
             continue
         at = where(ev) + (f' ({ev["label"]})' if ev.get('label') else '')
@@ -1048,8 +1097,12 @@ def session_verdicts(sessions):
     reports its own. SKIP only where the adapter cannot tell; a relay that did not answer is a FAIL."""
     res = []
     idents = sessions['identity']
+    outside = set(sessions.get('outside') or [])
     for link in sessions['links']:
         name, ends = link['link'], link['ends']
+        if outside & set(ends):
+            res += own_end_verdicts(name, ends, outside)
+            continue
         rows = {x: e['row'] for x, e in ends.items()}
         blind = [f'{x}: {e["reason"]}' for x, e in ends.items() if e['row'] is None]
         unread = 'SKIP' if all(e['skipped'] for e in ends.values() if e['row'] is None) else 'FAIL'
@@ -1083,6 +1136,31 @@ def session_verdicts(sessions):
                 seen = {k: row.get(k) for k in ('node_id', 'contact')}
                 told = {k: own.get(k) for k in ('node_id', 'contact')}
                 res.append(dict(check=check, status='PASS' if seen == told else 'FAIL', seen=seen, reported=told))
+    return res
+
+
+def own_end_verdicts(name, ends, outside):
+    """A link to an outside relay, judged at the harness's end only: the outside end is not read."""
+    own = [x for x in ends if x not in outside]
+    if not own:
+        return [dict(check=f'session {name}', status='SKIP', reason='a link between two outside relays')]
+    x = own[0]
+    e, y = ends[x], ends[x]['peer']
+    row = e['row']
+    checks = ((f'{x} connected', lambda r: r.get('status') in CONNECTED),
+              (f'{x} dialed', lambda r: r.get('origin') == 'dialed'),
+              (f'a round trip measured at {x}', lambda r: srtt(r) > 0),
+              (f'{x} identified the peer', lambda r: r.get('identified') is True))
+    res = []
+    for check, ok in checks:
+        if row is None:
+            res.append(dict(check=f'session {name}: {check}', status='SKIP' if e['skipped'] else 'FAIL',
+                            reason=e['reason']))
+        else:
+            res.append(dict(check=f'session {name}: {check}', status='PASS' if ok(row) else 'FAIL',
+                            seen={k: row.get(k) for k in ('status', 'origin', 'srtt_us', 'identified')}))
+    res.append(dict(check=f'session {name}: {x} sees {y}\'s node_id and contact as {y} reports them', status='SKIP',
+                    reason=f'{y} is an outside relay, whose own identity is not read'))
     return res
 
 

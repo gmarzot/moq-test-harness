@@ -252,7 +252,7 @@ class Run:
             out.setdefault(n, set()).add(self.pub_draft)
         subs = set(subscriber_nodes(self.scen, order)) | {s['on'] for s in self.subs.values()}
         for pop in self.scen['population']:
-            subs |= set(order) if pop.get('edge') == 'each' else {topology.resolve(pop['edge'], order)}
+            subs |= set(self.fab.managed) if pop.get('edge') == 'each' else {topology.resolve(pop['edge'], order)}
         if mode == 'fetch':
             subs.add(self.node('publisher'))
         for n in subs:
@@ -327,11 +327,12 @@ class Run:
                 (self.out / f'ns-sample-{n}.json').write_text(json.dumps({'t': t, 'namespaces': sorted(found)}) + '\n')
 
     def populations(self, seconds):
-        """load_sim subscribers on each population's edge, spread over the load targets."""
+        """load_sim subscribers on each population's edge, spread over the load targets. "each" is every relay the
+        harness runs; an outside relay gets a population only when one names it."""
         targets = self.fab.load_targets()
         k = 0
         for pop in self.scen['population']:
-            edges = self.fab.order if pop.get('edge') == 'each' else [topology.resolve(pop['edge'], self.fab.order)]
+            edges = self.fab.managed if pop.get('edge') == 'each' else [topology.resolve(pop['edge'], self.fab.order)]
             for edge in edges:
                 where = targets[k % len(targets)]
                 k += 1

@@ -42,15 +42,25 @@ class FabricError(RuntimeError):
     """A fabric command that failed, with what it printed."""
 
 
-def outside_addresses(spec):
-    """{outside relay: its IPv4 address, resolved from its host}."""
+def outside_addresses(spec, strict=True):
+    """{outside relay: its IPv4 address, resolved from its host on this machine}. Not strict: None for a host that
+    does not resolve, so the harness can still take its own relays down."""
     out = {}
     for n, host in spec.outside.items():
         try:
             out[n] = socket.getaddrinfo(host, None, socket.AF_INET)[0][4][0]
         except OSError as exc:
-            raise FabricError(f'{n}: cannot resolve {host}: {exc}') from exc
+            if strict:
+                raise FabricError(f'{n}: cannot resolve {host}: {exc}') from exc
+            out[n] = None
     return out
+
+
+def check_outside(fab):
+    """Refuse to start relays that would dial an outside relay whose host did not resolve."""
+    lost = [f'{n} ({fab.spec.outside[n]})' for n, ip in fab.outside.items() if ip is None]
+    if lost:
+        raise FabricError(f'cannot resolve the host of {", ".join(lost)}')
 
 
 def outside_url(node, adapter):
@@ -154,11 +164,11 @@ class DockerFabric:
         self.peers = list(self.spec.peers)
         self.clients = [n['name'] for n in deployment.nodes if 'relay' not in n['roles'] and n['name'] not in self.peers]
         self.nodes = {n['name']: n for n in [*deployment.nodes, *deployment.external]}
-        self.outside = outside_addresses(self.spec)
+        self.outside = outside_addresses(self.spec, strict=False)
         self.managed = [n for n in self.order if n not in self.outside]
         wired = [p for p in self.spec.wired(self.links) if not set(p) & set(self.outside)]
         self.addr = topology.addressing(self.managed, self.clients + self.peers, self.spec.subnet, wired)
-        self.addr['access']['hosts'].update(self.outside)
+        self.addr['access']['hosts'].update({n: ip for n, ip in self.outside.items() if ip})
         self.addr['links'].update(outside_links(self.order, self.outside))
         self.project = f'mb-{deployment.name}'.lower()
         self.host = host or Host(deployment.host)
@@ -205,7 +215,7 @@ class DockerFabric:
         return topology.link_address(self.addr, node, peer, peer)
 
     def names_by_address(self):
-        out = {ip: n for n, ip in self.addr['access']['hosts'].items()}
+        out = {ip: n for n, ip in self.addr['access']['hosts'].items() if ip}
         for pair, link in self.addr['links'].items():
             for n in pair:
                 if link[n]:
@@ -298,6 +308,7 @@ class DockerFabric:
 
     def render(self, uid=1000, gid=1000):
         """Write the stack to .testbed/fabric/<deployment>/stack; returns that folder."""
+        check_outside(self)
         stack = self.local_dir / 'stack'
         shutil.rmtree(stack / 'nodes', ignore_errors=True)
         if (stack / 'nodes').exists():

@@ -28,8 +28,8 @@ import time
 from fabric import adapter as adapters
 from fabric import certs, faults, topology
 from fabric.adapter import Unsupported
-from fabric.docker import (CLIP, ROOT, REMOTE_BIN, FabricError, Host, apply_link_delays, link_delays, outside_addresses,
-                           outside_links, outside_url, parse_timed, runtime_metrics, timed_out)
+from fabric.docker import (CLIP, ROOT, REMOTE_BIN, FabricError, Host, apply_link_delays, check_outside, link_delays,
+                           outside_addresses, outside_links, outside_url, parse_timed, runtime_metrics, timed_out)
 
 NFT_TABLE = 'moqbench_fabric'
 DOCKER = 'sudo docker'
@@ -107,7 +107,7 @@ class VMFabric:
             self.loads.append(f'load-{i}')
         self.clients = ['ref']
         self.nodes = {n['name']: n for n in [*deployment.nodes, *deployment.external]}
-        self.outside = outside_addresses(self.spec)
+        self.outside = outside_addresses(self.spec, strict=False)
         self.managed = [n for n in self.order if n not in self.outside]
         for n in self.managed:
             port = self.adapter_for(n).client_port
@@ -175,7 +175,7 @@ class VMFabric:
 
     def names_by_address(self):
         own = {h['public' if self.across else 'private']: t for t, h in self.hosts.items()}
-        return {**own, **{ip: n for n, ip in self.outside.items()}}
+        return {**own, **{ip: n for n, ip in self.outside.items() if ip}}
 
     def client_url(self, node, where=None):
         a = self.adapter_for(node)
@@ -218,6 +218,7 @@ class VMFabric:
 
     def render(self, uid=1000, gid=1000):
         """Each relay's config and certificate, and the helper scripts, under .testbed/fabric/<deployment>/stack."""
+        check_outside(self)
         stack = self.local_dir / 'stack'
         (stack / 'bin').mkdir(parents=True, exist_ok=True)
         ctx = self.ctx()

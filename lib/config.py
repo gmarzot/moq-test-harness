@@ -219,9 +219,10 @@ class Fabric:
                                   f'not {", ".join(sorted(fields - self.PEER_FIELDS))}')
             if not dials:
                 raise ConfigError(f'{where}: peer node {name}: dials names no relay')
-            if set(dials) & set(self.outside):
-                raise ConfigError(f'{where}: peer node {name}: dials an outside relay; peer nodes dial the '
-                                  'harness\'s relays only')
+            far = sorted(set(dials) & set(self.outside))
+            if far:
+                raise ConfigError(f'{where}: peer node {name}: dials {", ".join(far)}, an outside relay; peer nodes '
+                                  'dial the harness\'s relays only (without dials, the ingest relay, first in order)')
         self.dial_entries = []
         for pair in data.get('dial') or []:
             if (not isinstance(pair, list) or len(pair) != 2 or pair[0] == pair[1]

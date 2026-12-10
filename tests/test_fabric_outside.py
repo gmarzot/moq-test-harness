@@ -3,7 +3,9 @@ import importlib.machinery
 import importlib.util
 import json
 from pathlib import Path
+import socket
 import sys
+import tempfile
 import types
 import unittest
 from unittest import mock
@@ -13,7 +15,7 @@ sys.path.insert(0, str(ROOT / 'lib'))
 import config  # noqa: E402
 from fabric import faults, report, topology  # noqa: E402
 from fabric.adapter import Unsupported  # noqa: E402
-from fabric.docker import DockerFabric  # noqa: E402
+from fabric.docker import DockerFabric, FabricError  # noqa: E402
 from fabric.run import Run  # noqa: E402
 from fabric.vm import VMFabric  # noqa: E402
 
@@ -62,6 +64,9 @@ class Recorder:
         self.log.append((self.target, script))
         return type('R', (), {'stdout': '{"t0": 1.0, "t1": 1.2, "rc": 0}', 'returncode': 0})()
 
+    def push(self, local_dir, remote_dir):
+        self.log.append((self.target, f'push {remote_dir}'))
+
 
 def vm():
     fab = VMFabric(vm_deployment(), inventory=INV)
@@ -100,7 +105,10 @@ class Config(unittest.TestCase):
             (dict(fabric={'dial': [['ext', 'aio']]}), 'accepts peers only'),
             (dict(fabric={'metrics': [['ext', 'aio', 300]]}), 'its costs are set by whoever runs it'),
             (dict(fabric={'link_delays': [['aio', 'ext', 20]]}), 'names an outside relay'),
-            (dict(extra=[dict(name='probe', roles=['peer'], dials=['ext'])]), 'dials an outside relay'),
+            (dict(extra=[dict(name='probe', roles=['peer'], dials=['ext'])]), 'dials ext, an outside relay'),
+            (dict(outside={'region': 'us-ashburn-1'}), 'outside relay, which takes no region'),
+            (dict(fabric={'order': ['ext', 'aio', 'laps']}, extra=[dict(name='probe', roles=['peer'])]),
+             'without dials, the ingest relay'),
         ]
         for kw, msg in cases:
             with self.subTest(msg=msg), self.assertRaisesRegex(config.ConfigError, msg):
@@ -179,6 +187,130 @@ class Docker(unittest.TestCase):
         self.assertNotIn('hash=', links['ext'])
 
 
+class Resolve(unittest.TestCase):
+    def test_a_host_that_does_not_resolve_blocks_up_not_down(self):
+        with mock.patch('socket.getaddrinfo', side_effect=socket.gaierror('no such host')):
+            fab = DockerFabric(docker())
+            vm_fab = VMFabric(vm_deployment(), inventory=INV)
+        self.assertEqual(fab.outside, {'ext': None})
+        with self.assertRaisesRegex(FabricError, 'cannot resolve the host of ext'):
+            fab.render()
+        log = []
+        fab.host = Recorder(log, 'local')
+        fab.down()
+        self.assertIn('down', log[0][1])
+        guard = vm_fab.hostfor
+        vm_fab.hostfor = lambda t: guard(t) if t in vm_fab.outside else Recorder(log, t)
+        vm_fab.down()
+        with self.assertRaisesRegex(FabricError, 'cannot resolve'):
+            vm_fab.render()
+
+
+class Populations(unittest.TestCase):
+    def run_for(self, scenario, seconds=60):
+        run = Run(docker(), dict(type='fabric', scenario=scenario, seconds=seconds), 't', tempfile.mkdtemp())
+        run.launched = []
+        run.launch = lambda name, argv, where=None, **kw: run.launched.append((name, argv[3]))
+        return run
+
+    def test_each_population_stays_on_the_harnesss_relays(self):
+        run = self.run_for('edge-scale')
+        run.populations(30)
+        self.assertEqual([n for n, _ in run.launched], ['pop-aio-1', 'pop-laps-2'])
+        run.launched.clear()
+        run.scen['population'] = [dict(edge='ext', subs=10)]
+        run.populations(30)
+        self.assertEqual(run.launched, [('pop-ext-1', f'moqt://{EXT}:4433/moq-relay')])
+
+    def test_config_check_skips_the_outside_relay(self):
+        run = self.run_for('config-check', 30)
+        run.out.mkdir(parents=True)
+        run.fab.now = lambda: 0.0
+        run.config_check()
+        rows = json.loads((run.out / 'config-check.json').read_text())
+        self.assertIn(dict(node='ext', adapter='moqx-peering', skipped='ext is an outside relay'), rows)
+        self.assertEqual({v['status'] for v in report.config_verdicts(rows)}, {'SKIP'})
+
+
+def write_run(folder, events=(), **meta):
+    """A run's meta, a publisher at 10 objects/s and one subscriber that got every object."""
+    base = dict(label='t', order=['aio', 'laps', 'ext'], links=[['aio', 'laps'], ['aio', 'ext'], ['laps', 'ext']],
+                namespace='fab-x', track='probe', scenario={'publisher': 'ingest'}, provider='docker',
+                test={'scenario': 'x', 'topology': 'full'}, options={'rate': 10, 'group_size': 10, 'object_size': 100},
+                outside={'ext': dict(host='relay.example.org', address=EXT)},
+                addressing={'access': {'hosts': {}}, 'links': []})
+    base.update(meta)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / 'meta.json').write_text(json.dumps(base))
+    pub = [(99.5, "  Published 'x', waiting for subscriber...")]
+    pub += [(100 + i / 10, f'x TRACE: MOQT send: object {i // 10}.{i % 10} alias=0 100 bytes') for i in range(300)]
+    sub = [(99, '  Connecting...')]
+    sub += [(100 + i / 10 + 0.001, f'x TRACE: MOQT stream(3): object {i // 10}.{i % 10} alias=0 113 bytes status=0')
+            for i in range(300)]
+    for name, rows in (('pub', pub), ('sub-ext', sub)):
+        (folder / f'{name}.log').write_text(''.join(f'{t:.6f} {text}\n' for t, text in rows))
+    (folder / 'faults.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in events))
+
+
+class Report(unittest.TestCase):
+    def test_unmeasured_links(self):
+        meta = dict(links=[['aio', 'laps'], ['aio', 'ext'], ['ext', 'ext2']], outside={'ext': {}, 'ext2': {}})
+        self.assertEqual(report.unmeasured(dict(meta, provider='docker')),
+                         {frozenset(('aio', 'ext')), frozenset(('ext', 'ext2'))})
+        self.assertEqual(report.unmeasured(dict(meta, provider='vm')), {frozenset(('ext', 'ext2'))})
+        self.assertEqual(report.unmeasured(dict(links=meta['links'])), set())
+
+    def test_link_checks_need_every_link_to_say_no(self):
+        quiet = {('aio', 'laps'): [(t, 0.0) for t in range(100, 160)]}
+        exp = [dict(from_s=10, to_s=20, carries=False), dict(from_s=30, to_s=40, carries=True)]
+        meta = dict(links=[['aio', 'laps'], ['aio', 'ext']], t_zero=100, scenario=dict(expect_links=exp),
+                    provider='docker', outside={'ext': {}})
+        rows = report.link_checks(meta, quiet, 100)
+        self.assertEqual([(r['status'], r.get('reason')) for r in rows],
+                         [('SKIP', 'links to outside relays not measured')] * 2)
+        busy = {('aio', 'laps'): [(t, 1000.0) for t in range(100, 160)]}
+        self.assertEqual([r['status'] for r in report.link_checks(meta, busy, 100)], ['FAIL', 'PASS'])
+        seen = report.link_checks(dict(meta, outside={}), quiet, 100)
+        self.assertEqual([r['status'] for r in seen], ['PASS', 'FAIL'])
+        blind = report.unmeasured(meta)
+        self.assertEqual(report.carried([], quiet, 'aio', 110, 120, 100, blind), (None, None, None))
+        self.assertEqual(report.carried([], quiet, 'aio', 110, 120, 100)[0], False)
+
+    def test_vm_counters_see_what_an_outside_relay_sends(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = [dict(t_wall=100 + i, nft={'out': {'ext': [1000 * i, i]},
+                                              'in': {'ext': [2000 * i, i], 'r2': [5, 1]}}) for i in range(3)]
+            (Path(tmp) / 'monitor-r1.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
+            rates = report.nft_rates(tmp, dict(order=['r1', 'ext'], outside={'ext': {}}))
+        self.assertEqual(rates[('r1', 'ext')][-1], (102, 1000.0))
+        self.assertEqual(rates[('ext', 'r1')][-1], (102, 2000.0))
+        self.assertNotIn(('r2', 'r1'), rates)
+
+    def test_an_event_skipped_at_an_outside_relay_is_a_skip(self):
+        skipped = 'a docker fabric impairs links between its own relays only'
+        events = [dict(verb='link.impair', on='aio', peer='ext', netem='loss 100%', at_s=10, t0=110.0, t1=110.1,
+                       expect='bounded-gap', max_gap_ms=500, ok=None, skipped=skipped),
+                  dict(verb='node.stop', on='egress', at_s=20, expect='recovers', ok=None, skipped='ext is outside')]
+        with tempfile.TemporaryDirectory() as tmp:
+            write_run(Path(tmp), events)
+            v = {x['check']: x for x in report.analyze(tmp)['verdicts']}
+        self.assertEqual((v['link.impair aio-ext: applied']['status'], v['link.impair aio-ext: applied']['reason']),
+                         ('SKIP', skipped))
+        self.assertEqual(v['sub-ext link.impair aio-ext: bounded-gap']['status'], 'SKIP')
+        self.assertEqual(v['node.stop egress: applied']['status'], 'SKIP')
+
+    def test_sessions_judge_the_harnesss_end(self):
+        row = dict(status='connected', origin='dialed', srtt_us=900, identified=True)
+        ends = {'aio': dict(peer='ext', row=row, skipped=False, reason=None),
+                'ext': dict(peer='aio', row=None, skipped=True, reason='ext is an outside relay')}
+        v = {x['check']: x['status'] for x in report.session_verdicts(
+            dict(links=[dict(link='aio-ext', dialer='aio', ends=ends)], identity={}, outside=['ext']))}
+        self.assertEqual(v, {'session aio-ext: aio connected': 'PASS', 'session aio-ext: aio dialed': 'PASS',
+                             'session aio-ext: a round trip measured at aio': 'PASS',
+                             'session aio-ext: aio identified the peer': 'PASS',
+                             "session aio-ext: aio sees ext's node_id and contact as ext reports them": 'SKIP'})
+
+
 class VM(unittest.TestCase):
     def test_addresses(self):
         fab, _ = vm()
@@ -210,6 +342,24 @@ class VM(unittest.TestCase):
         fab, log = vm()
         fab.counters('r1')
         self.assertIn(f'ip daddr {EXT} counter comment "ext"', log[0][1])
+
+    def test_host_steps_never_reach_the_outside_relay(self):
+        fab, log = vm()
+        with tempfile.TemporaryDirectory() as tmp:
+            stack = Path(tmp) / 'stack'
+            for d in ('bin', 'nodes/r1', 'nodes/r2'):
+                (stack / d).mkdir(parents=True)
+            fab.render = lambda uid=1000, gid=1000: stack
+            fab.ids = lambda: (1000, 1000)
+            fab.wait_ready = fab.wait_links = lambda *a, **kw: 0.0
+            with mock.patch('fabric.vm.runtime_metrics'):
+                fab.up()
+        fab.down()
+        fab.deploy()
+        fab.clear_impairments()
+        fab.leftovers()
+        fab.telemetry('t', 30)
+        self.assertEqual({t for t, _ in log}, {'r1', 'r2', 'ref'})
 
 
 class Up(unittest.TestCase):

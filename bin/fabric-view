@@ -56,7 +56,7 @@ def names_by_address(meta):
         out[ip] = n
     for link in addr.get('links', []):
         for n in link['pair']:
-            if n in link:
+            if link.get(n):
                 out[link[n]] = n
     return out
 
@@ -226,7 +226,7 @@ class Netdev:
         self.node = node
         self.by_ip = {}
         for link in (ctx['meta'].get('addressing') or {}).get('links', []):
-            if node in link['pair'] and node in link:
+            if node in link['pair'] and link.get(node):
                 self.by_ip[link[node]] = next(m for m in link['pair'] if m != node)
         self.ifaces, self.rates = {}, {}
 

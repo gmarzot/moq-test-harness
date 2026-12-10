@@ -639,13 +639,21 @@ host). It must accept peers on UDP 33434.
   hosts. On oci their addresses join `fabric_peers`, so they may also dial in.
 - Their state, CPU and memory are not read: links and routes are seen from the
   harness's end. On VMs the nft counters measure what goes to and from them; on
-  Docker the links to them have no interface of their own and are not measured.
+  Docker the links to them have no interface of their own and are not measured,
+  so a link check that would need them reads SKIP. Session checks judge the
+  harness's end of a link to an outside relay.
 - Clients for an outside relay run on the reference host, or the client
   container. Its browser link carries no certificate hash.
 - node verbs and peer verbs on an outside relay are skipped. Link verbs toward
   one run at the harness's end on VMs (a send side at the outside relay becomes
-  the receive side here); on Docker they are skipped. `link_delays` and
-  `metrics` entries cannot start at an outside relay.
+  the receive side here); on Docker they are skipped. A skipped event is a SKIP
+  verdict, and so is each subscriber's check of it. `link_delays` and `metrics`
+  entries cannot start at an outside relay.
+- A population with `edge = "each"` runs on the harness's relays only; one that
+  names an outside relay runs there.
+- The host is resolved on the machine that runs the harness. `fabric up`,
+  `render` and `run` stop if it does not resolve; `down` and `check` still
+  work.
 - On Docker the relays linked to an outside relay, and the client containers,
   also join an `outside` network that reaches beyond the host.
 
