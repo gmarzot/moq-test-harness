@@ -615,6 +615,15 @@ class RollupTest(RollupFixture):
         strip = strip[len(strip) - (out['seconds']['edge'] - T0):]
         self.assertEqual(strip[:12], '...T.....UUU')   # 9 and 10 not settled yet; 11 has no PCR
 
+    def test_a_rebuild_times_srt_seconds_older_than_the_kept_mappings(self):
+        self.srt_pcr([480.0] * 500, off_us=T0 * 10**6)
+        self.clock_rows([dict(type='pcr', wall=T0 + 300, pid=100, pcr=0, off_us=T0 * 10**6)])
+        self.tap('srt-500', 'out', [(T0 + i, 0) for i in range(12)])
+        with mock.patch.object(rollup.Clock, 'KEEP_S', 5):
+            out = self.run_rollup(T0 + 12 + rollup.EDGE_S)
+        strip = out['seconds']['views']['srt-500@500']
+        self.assertEqual(strip[len(strip) - (out['seconds']['edge'] - T0):][:12], '.........UUU')
+
     def test_srt_without_a_mapping_of_its_pid_is_untimed(self):
         self.srt_pcr([480.0] * 500, map_pid=200, off_us=T0 * 10**6)
         self.tap('srt-500', 'out', [(T0 + i, 0) for i in range(12)])

@@ -381,7 +381,6 @@ class Rollup:
                     self.clock.add(json.loads(line))
                 except ValueError:
                     continue
-        self.clock.prune()
 
     def analyze_rows(self, lane):
         name, kind = lane['name'], lane['kind']
@@ -621,6 +620,7 @@ class Rollup:
                 self.analyze_rows(lane)
             if lane['kind'] in ('moqt', 'srt'):
                 self.tap_rows(lane)
+        self.clock.prune()   # after the lanes, so a rebuild times every SRT PCR it reads
         now = time.time() if now is None else now
         if live:
             self.write_live(now)
