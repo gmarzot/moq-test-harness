@@ -94,6 +94,7 @@ svg text { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
 .link-base { stroke: var(--ink); fill: none; opacity: .28; stroke-linecap: round; }
 @keyframes flow { from { stroke-dashoffset: 18; } to { stroke-dashoffset: 0; } }
 .node-ring { stroke: var(--surface); stroke-width: 4; }
+.node-ring.outside { stroke: var(--ink); stroke-dasharray: 10 6; }
 .node-name { fill: #fff; font-weight: 700; font-size: 19px; text-anchor: middle; dominant-baseline: central; }
 .node-sub { fill: var(--ink2); font-size: 15px; text-anchor: middle; }
 .node-role { fill: var(--ink2); font-size: 13px; font-weight: 700; letter-spacing: .08em; text-anchor: middle; }
@@ -529,12 +530,14 @@ function drawTopo(T) {
   for (const n of v.order || []) {
     const p = pos.get(n), down = nodeDown(n, T), info = impl(n);
     const g = el('g', { opacity: down ? 0.35 : 1 }, svg);
-    el('title', {}, g, `${n}: ${info.name}`);
-    el('circle', { cx: p.x, cy: p.y, r: 48, fill: css(info.color), class: 'node-ring' }, g);
+    const out = (v.outside || {})[n];
+    el('title', {}, g, `${n}: ${info.name}${out ? ` at ${out}, not run by the harness` : ''}`);
+    el('circle', { cx: p.x, cy: p.y, r: 48, fill: css(info.color), class: 'node-ring' + (out ? ' outside' : '') }, g);
     el('text', { x: p.x, y: p.y, class: 'node-name' }, g, n);
     const above = labelsAbove(n), y1 = above ? p.y - 84 : p.y + 70, y2 = above ? p.y - 64 : p.y + 90;
     const nm = nodeMetric(n, T);
-    const name = `${info.name}${nm && nm !== 100 ? ` · cost ${nm}` : ''}${down ? ' · down' : ''}`;
+    const name = `${info.name}${out ? ' · outside' : ''}${nm && nm !== 100 ? ` · cost ${nm}` : ''}`
+      + (down ? ' · down' : '');
     el('text', { x: p.x, y: y1, class: 'node-sub halo' }, g, name);
     const c = at(S.cpu.get(n), T);
     if (c && c.cores !== null && T - c.t < 3) {
@@ -729,7 +732,8 @@ function drawRelays(T) {
     const pct = cores === null ? 0 : Math.min(100, cores / peak * 100);
     const mem = c && c.mem ? `${Math.round(c.mem / 2 ** 20)} MiB` : '';
     return `<div class="relay"><span>${esc(n)}</span><span class="bar"><span style="width:${pct}%;background:var(${impl(n).color})"></span></span>
-      <span class="num">${cores === null ? '—' : cores.toFixed(2)}${c && c.basis === 'host' ? ' host' : ''}${mem ? ' · ' + mem : ''}</span></div>`;
+      <span class="num">${(S.view.outside || {})[n] ? 'outside' : cores === null ? '—' : cores.toFixed(2)}${
+        c && c.basis === 'host' ? ' host' : ''}${mem ? ' · ' + mem : ''}</span></div>`;
   }).join('');
   const basis = new Set(rows.filter(x => x.c).map(x => x.c.basis));
   $('basis').textContent = basis.size ? `CPU in cores of the ${[...basis].map(b => ({ container: 'relay container', process: 'relay process', host: 'whole host' })[b]).join(', ')}` : 'No CPU samples';

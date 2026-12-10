@@ -252,7 +252,7 @@ class Run:
             out.setdefault(n, set()).add(self.pub_draft)
         subs = set(subscriber_nodes(self.scen, order)) | {s['on'] for s in self.subs.values()}
         for pop in self.scen['population']:
-            subs |= set(order) if pop.get('edge') == 'each' else {topology.resolve(pop['edge'], order)}
+            subs |= set(self.fab.managed) if pop.get('edge') == 'each' else {topology.resolve(pop['edge'], order)}
         if mode == 'fetch':
             subs.add(self.node('publisher'))
         for n in subs:
@@ -327,11 +327,12 @@ class Run:
                 (self.out / f'ns-sample-{n}.json').write_text(json.dumps({'t': t, 'namespaces': sorted(found)}) + '\n')
 
     def populations(self, seconds):
-        """load_sim subscribers on each population's edge, spread over the load targets."""
+        """load_sim subscribers on each population's edge, spread over the load targets. "each" is every relay the
+        harness runs; an outside relay gets a population only when one names it."""
         targets = self.fab.load_targets()
         k = 0
         for pop in self.scen['population']:
-            edges = self.fab.order if pop.get('edge') == 'each' else [topology.resolve(pop['edge'], self.fab.order)]
+            edges = self.fab.managed if pop.get('edge') == 'each' else [topology.resolve(pop['edge'], self.fab.order)]
             for edge in edges:
                 where = targets[k % len(targets)]
                 k += 1
@@ -398,12 +399,13 @@ class Run:
                 '--target-latency', VIDEO_LATENCY_MS, '-t', int(seconds)]
 
     def watch_links(self):
-        """{relay: player link} for each relay with a viewer_port; without a player page, the link's query alone."""
+        """{relay: player link} for each relay with a viewer_port or viewer_url; without a player page, the link's
+        query alone. An outside relay's certificate is its own, so its link carries no hash."""
         links = {}
         page = self.fab.spec.player or ''
         for node, url in self.fab.viewers().items():
-            query = dict(url=url, ns=self.video_ns, v=self.sub_draft,
-                         hash=certs.fingerprint(self.fab.certificate(node)), catalogBootstrap='subscribe',
+            pin = {} if node in self.fab.outside else dict(hash=certs.fingerprint(self.fab.certificate(node)))
+            query = dict(url=url, ns=self.video_ns, v=self.sub_draft, **pin, catalogBootstrap='subscribe',
                          cushion=VIDEO_LATENCY_MS)
             links[node] = page + ('&' if '?' in page else '?') + urllib.parse.urlencode(query)
         return links
@@ -570,6 +572,9 @@ class Run:
         rows, checked, ctx = [], set(), fab.ctx()
         for n in fab.order:
             ad, image = fab.adapter_for(n), fab.spec.node_image(n)
+            if n in fab.outside:
+                rows.append(dict(node=n, adapter=ad.name, skipped=f'{n} is an outside relay'))
+                continue
             try:
                 cases = ad.config_cases(n, ctx, CHECK_DIR)
             except Unsupported as exc:
@@ -646,13 +651,14 @@ class Run:
                     metrics={f'{a}>{b}': m for (a, b), m in fab.spec.metrics.items()},
                     link_delays={'-'.join(p): ms for p, ms in link_delays(fab).items()},
                     peers=list(getattr(fab, 'peers', [])),
-                    regions={n: r for n in fab.order if (r := fab.nodes[n].get('region', self.dep.region))},
+                    outside={n: dict(host=fab.nodes[n]['external'], address=ip) for n, ip in fab.outside.items()},
+                    regions={n: r for n in fab.managed if (r := fab.nodes[n].get('region', self.dep.region))},
                     sub_targets={n: fab.sub_target(n) for n in fab.order},
                     tuples=self.tuple_spec() if self.scen['mode'] == 'tuples' else None,
                     named_subscribers=self.subs,
                     expect_path=self.paths,
                     peer_dials={n: fab.spec.peer_dials(n) for n in getattr(fab, 'peers', [])},
-                    namespace_nodes=[n for n in fab.order if 'state' in fab.adapter_for(n).poll_urls(n)],
+                    namespace_nodes=[n for n in fab.managed if 'state' in fab.adapter_for(n).poll_urls(n)],
                     addressing={'access': fab.addr['access'],
                                 'links': [{'pair': list(k), **v} for k, v in fab.addr['links'].items()]})
         try:
@@ -663,8 +669,9 @@ class Run:
             raise
         fab.ids()
         fab.reset(self.label)
-        meta.update(links_up_s=took, started=fab.now(), relay_image=fab.image_info(fab.spec.node_image(fab.order[0])),
-                    images={n: fab.image_info(fab.spec.node_image(n)) for n in fab.order},
+        meta.update(links_up_s=took, started=fab.now(),
+                    relay_image=fab.image_info(fab.spec.node_image(fab.managed[0])),
+                    images={n: fab.image_info(fab.spec.node_image(n)) for n in fab.managed},
                     lab_image=fab.image_info(fab.spec.lab_image) if fab.kind == 'docker' else None)
         r = fab.exec(fab.client(), f'{fab.python} -m aiomoqt.versions 2>&1 | head -5', check=False)
         meta['client_versions'] = r.stdout.strip().splitlines()
@@ -694,7 +701,7 @@ class Run:
 
     def collect(self, meta):
         fab = self.fab
-        for n in fab.order:
+        for n in fab.managed:
             final = {}
             adapter = fab.adapter_for(n)
             for name, call in (('peering', adapter.peer_state), ('state', adapter.state)):
@@ -713,7 +720,7 @@ class Run:
             meta['pull_error'] = str(exc)
         stack = fab.local_dir / 'stack'
         rendered = [stack / 'compose.yaml'] if fab.kind == 'docker' else []
-        rendered += [f for n in fab.order for f in sorted((stack / 'nodes' / n).glob('*')) if f.is_file()]
+        rendered += [f for n in fab.managed for f in sorted((stack / 'nodes' / n).glob('*')) if f.is_file()]
         for src in rendered:
             dst = self.out / 'stack' / src.relative_to(stack)
             dst.parent.mkdir(parents=True, exist_ok=True)

@@ -54,7 +54,8 @@ unless a `dial` entry says otherwise. Nodes take an optional `fabric_role`
 `image`, `admin_image`, `node_metric` (the node metric a moqx or aiomoqt-relay
 node advertises, default 100), `relay_args` (extra arguments for an aiomoqt-relay,
 such as `["--dual"]`, which serves WebTransport beside raw QUIC) and `viewer_port`
-(see [Video](#video)).
+(see [Video](#video)). A relay node with `external` is one the harness does not
+run (see [Outside relays](#outside-relays)).
 
 On the Docker host each relay is two containers, as a pod is. The holder owns
 the relay's addresses: one on the access network, one per link network. The
@@ -620,6 +621,43 @@ done
 aiomoqt-relay runs with `--node-id <node>`, so a restarted relay comes back
 under the label it had. A session metric it took through peer.metric is gone
 after a restart; in the ingest rotation the ingest relay restarts last.
+
+## Outside relays
+
+A relay the harness does not run can be a node of its fabric: a relay node with
+`external`, the relay's host name or IPv4 address. It takes only `adapter` (what
+it runs, for its client port, path and drafts), `viewer_url` (its https://
+WebTransport URL, for a browser link) and `client_url` (a moqt:// or https://
+URL for the reference clients, instead of the adapter's port and path at its
+host). It must accept peers on UDP 33434.
+
+- Each link to an outside relay is dialed by the harness's end; a `dial` entry
+  cannot make the outside relay dial. A link between two outside relays is set
+  up by whoever runs them: the live view draws it, the harness does not wait for
+  it.
+- `up`, `deploy` and `down` leave outside relays alone, and they are not cloud
+  hosts. On oci their addresses join `fabric_peers`, so they may also dial in.
+- Their state, CPU and memory are not read: links and routes are seen from the
+  harness's end. On VMs the nft counters measure what goes to and from them; on
+  Docker the links to them have no interface of their own and are not measured,
+  so a link check that would need them reads SKIP. Session checks judge the
+  harness's end of a link to an outside relay.
+- Clients for an outside relay run on the reference host, or the client
+  container. Its browser link carries no certificate hash.
+- node verbs and peer verbs on an outside relay are skipped. Link verbs toward
+  one run at the harness's end on VMs (a send side at the outside relay becomes
+  the receive side here); on Docker they are skipped. A skipped event is a SKIP
+  verdict of its own. `link_delays` and `metrics` entries cannot start at an
+  outside relay.
+- A population with `edge = "each"` runs on the harness's relays only; one that
+  names an outside relay runs there.
+- The host is resolved on the machine that runs the harness. `fabric up`,
+  `render` and `run` stop if it does not resolve; `down` and `check` still
+  work.
+- On Docker the relays linked to an outside relay, and the client containers,
+  also join an `outside` network that reaches beyond the host.
+
+`docker-outside-example` is the mixed video example with moqx outside.
 
 ## Adapters
 

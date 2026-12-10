@@ -92,7 +92,25 @@ def do_up(deployment, dry):
         return 0
     if blocked(deployment):
         return 1
-    return up_one(deployment, dry) if len(deployment.regions) == 1 else up_regions(deployment, dry)
+    from fabric.docker import FabricError
+    try:
+        outside = outside_peers(deployment)
+    except FabricError as exc:
+        print(f'{deployment.name}: {exc}', file=sys.stderr)
+        return 1
+    if len(deployment.regions) == 1:
+        if outside:
+            deployment.account['fabric_peers'] = outside
+        return up_one(deployment, dry)
+    return up_regions(deployment, dry, outside)
+
+
+def outside_peers(deployment):
+    """The fabric's outside relays as /32s, so an oci firewall lets them reach the relays too."""
+    if deployment.provider != 'oci' or deployment.fabric is None:
+        return []
+    from fabric.docker import outside_addresses
+    return [f'{ip}/32' for ip in outside_addresses(deployment.fabric).values()]
 
 
 def blocked(deployment):
@@ -112,14 +130,14 @@ def blocked(deployment):
     return bool(trouble or others)
 
 
-def up_regions(deployment, dry):
+def up_regions(deployment, dry, outside=()):
     """Each region's hosts as a testbed of its own, then one host list. The regions are opened to each other on a
-    second pass, once every host has its address."""
+    second pass, once every host has its address; outside relays from the first."""
     parts, found = deployment.parts(), {}
     for _ in range(2):
         for region, part in parts.items():
-            part.account['fabric_peers'] = [f'{h["public"]}/32' for r, inv in found.items() if r != region
-                                            for h in inv['relays'] + inv['clients'] + inv['probes']]
+            part.account['fabric_peers'] = [*outside, *(f'{h["public"]}/32' for r, inv in found.items() if r != region
+                                                        for h in inv['relays'] + inv['clients'] + inv['probes'])]
             if up_one(part, dry):
                 print(f'{part.name} failed; moqbench down {deployment.name} removes what exists', file=sys.stderr)
                 return 1
