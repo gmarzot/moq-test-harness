@@ -208,7 +208,7 @@ relay_cmd() {
       echo "awk '/^  mvfst:/{print$inject; next} {print}' moqx/config.bench.yaml > /tmp/cfg.yaml && ${MOQX_MALLOC}MOQX_BIN=\$PWD/moqx/moqx MOQX_RESOLVED_CONFIG=/tmp/r.yaml LD_LIBRARY_PATH=$RROOT/moxygen/lib moqx/moqx-run.sh --config /tmp/cfg.yaml $tls $MOQX_JFLAG --no-cache $MOQX_PMTU_FLAG --bind :: --port 4533 --admin-port 4500 --threads $threads --cc $MOQX_CC --send-pkts $MOQX_SEND --recv-pkts $MOQX_RECV --relay-thread --local-forwarders --udp-buffer 33554432 --moqt-versions $MOQX_VERSIONS" ;;
     # The public relay's settings (aiomoqt deploy/aiomoqt-relay/relay.toml). threads is unused.
     aiomoqt)
-      local args="--dual --bind 0.0.0.0 --port 4533 --cert bench/cert.pem --key bench/key.pem --draft 22,20,18,16,14 --watchdog 30 --cache-bytes 268435456${AIOMOQT_WORKERS:+ --workers $AIOMOQT_WORKERS} --cc-algo bbr${AIOMOQT_RELAY_ARGS:+ $AIOMOQT_RELAY_ARGS}"
+      local args="--dual --bind 0.0.0.0 --port 4533 --cert bench/cert.pem --key bench/key.pem --draft 22,20,18,16 --watchdog 30 --cache-bytes 268435456${AIOMOQT_WORKERS:+ --workers $AIOMOQT_WORKERS} --cc-algo bbr${AIOMOQT_RELAY_ARGS:+ $AIOMOQT_RELAY_ARGS}"
       if [[ -n $AIOMOQT_IMAGE ]]; then image_relay_cmd "$AIOMOQT_IMAGE" aiomoqt-relay "$args"
       else echo "aiomoqt/.venv/bin/aiomoqt-relay $args"; fi ;;
     cf)     echo "RUST_LOG=warn TOKIO_WORKER_THREADS=$threads MOQ_UDP_BUFFER_BYTES=33554432 moq-rs/moq-relay-ietf --bind 0.0.0.0:4533 --tls-cert bench/cert.pem --tls-key bench/key.pem --coordinator-file /tmp/c.json" ;;

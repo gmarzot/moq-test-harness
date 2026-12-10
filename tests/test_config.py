@@ -300,6 +300,7 @@ class Plans(unittest.TestCase):
                 return subprocess.run(['bash', '-c', f'source {ROOT}/lib/run.sh; relay_cmd aiomoqt 1'], cwd=d,
                                       capture_output=True, text=True, env={'PATH': '/usr/bin:/bin', **env}).stdout
         self.assertNotIn('--workers', cmd())
+        self.assertIn(' --draft 22,20,18,16 ', cmd())
         self.assertIn(' --workers 3', cmd(AIOMOQT_WORKERS='3'))
         self.assertTrue(cmd(AIOMOQT_RELAY_ARGS='--fanout').rstrip().endswith(' --cc-algo bbr --fanout'))
 
