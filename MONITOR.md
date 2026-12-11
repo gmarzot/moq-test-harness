@@ -20,8 +20,8 @@ documents every key.
 
 | Kind | What runs | Scored from |
 |---|---|---|
-| `relay` | `sub_media --analyze -i 1` on the receiver, subscribed to a track through a relay; with a list of `url`s and `ha = "merge"` or `"failover"`, through all of them as one stream (`sub_media --ha`) | sub_media's interval rows: each object's delay from its source timestamp, loss, continuity |
-| `moqt` | `pub_media --msfts --timestamp-mapping` on the sender dials `sub_media -Q` on the receiver directly | sub_media's rows for delay and loss; the receiver's TS tap for rate and continuity |
+| `relay` | `sub_media --analyze -i 1` on the receiver, subscribed to a track through a relay; with a list of `url`s and `ha = "merge"` or `"failover"`, through all of them as one stream (`sub_media --ha`) | fed by the monitor's `publisher`: as `moqt`; else sub_media's interval rows: each object's delay from its source timestamp, loss, continuity |
+| `moqt` | `pub_media --msfts --timestamp-mapping` on the sender dials `sub_media -Q` on the receiver directly | the TS tap on sub_media's output: each PCR's release, timed by the sender's source clock, rate and continuity; sub_media's rows for loss |
 | `srt` | an SRT caller on the sender, a listener with `latency = latency_ms` on the receiver | the TS tap on the listener's output: each PCR's release, timed by the sender's source clock |
 
 Every lane can carry the same source. `source` writes the TS to a local UDP port on the sender, and a fan-out
@@ -46,11 +46,12 @@ is picked up that way; the seconds in between are scored.
 
 ## Delay from the source
 
-A packet's delay is the time from when it left the source on the sender to when it arrived (MoQT: its whole
-object) or was released (SRT, whose output is its playout). MoQT objects carry their source time
-(`--timestamp-mapping`: the PCR on the sender's wall clock). For SRT, `clock.py send` on the sender maps the
-source's PCR to the sender's wall clock the same way, once a second, and the rollup times each PCR the tap saw
-leave the listener.
+A packet's delay is the time from when it left the source on the sender to when the lane's receiver released
+it to the tap: SRT's listener, or sub_media's TS output. `clock.py send` on the sender maps the source's PCR to
+the sender's wall clock once a second, and the rollup times each PCR the tap saw by that mapping, the same for
+every lane with a tap. A `relay` lane without a tap, or any MoQT lane without `clock_port`, is timed by
+sub_media: its whole object's arrival less the object's source time (`--timestamp-mapping`: the PCR on the
+sender's wall clock).
 
 With `clock_port` set, `clock.py send` also probes the receiver every 2 s, and `clock.py serve` there logs the
 offset between the two wall clocks (`clock/<date>.jsonl`). Every delay is corrected by the probe with the lowest
