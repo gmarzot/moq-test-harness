@@ -47,12 +47,10 @@ namespace = "a/b/c"
 name = "moqt"
 kind = "moqt"
 port = 4440
-buffers = [500, 240]
 [[lane]]
 name = "moqt-repair"
 kind = "moqt"
 port = 4441
-buffers = [500]
 repair_ms = 250
 [[lane]]
 name = "srt-500"
@@ -106,7 +104,7 @@ class SpecTest(unittest.TestCase):
             'repeated port': SPEC.replace('port = 4441', 'port = 4440'),
             'unknown kind': SPEC.replace('kind = "srt"', 'kind = "rist"'),
             'srt without latency': SPEC.replace('latency_ms = 500\n', ''),
-            'moqt without buffers': SPEC.replace('buffers = [500]\n', ''),
+            'moqt with buffers': SPEC.replace('port = 4440\n', 'port = 4440\nbuffers = [500]\n'),
             'bad name': SPEC.replace('name = "moqt"\n', 'name = "MoQT"\n'),
             'unknown key': SPEC.replace('rtt_ms = 60', 'rtt_ms = 60\nlatency = 1'),
             'label not a string': SPEC.replace('rtt_ms = 60', 'rtt_ms = 60\nlabel = 5'),
@@ -138,7 +136,7 @@ class SpecTest(unittest.TestCase):
             'clock on a lane port': PUB.replace('clock_port = 4449', 'clock_port = 4440'),
             'a lane budget not scored': PUB.replace('rtt_ms = 60', 'rtt_ms = 60\nbudget_ms = 300'),
             'srt latency at its budget': PUB.replace('rtt_ms = 60', 'rtt_ms = 60\nbudget_ms = 500'),
-            'a negative lane budget': PUB.replace('buffers = [500]\n', 'buffers = [500]\nbudget_ms = -1\n'),
+            'a negative lane budget': PUB.replace('repair_ms = 250\n', 'repair_ms = 250\nbudget_ms = -1\n'),
         }
         for why, text in bad.items():
             with self.subTest(why), self.assertRaises(spec.SpecError):
@@ -177,10 +175,10 @@ class ScriptTest(unittest.TestCase):
 
     def test_moqt_lane_ports_match(self):
         s = deploy.rx_lane_script(self.mon, 1, self.mon.lanes[1], '/home/u')
-        p0, outs = deploy.tap_ports(1, self.mon.lanes[1])
+        p0, _ = deploy.tap_ports(1, self.mon.lanes[1])
         self.assertIn(f'--ts-out udp://127.0.0.1:{p0}', s)
-        self.assertIn(f'playout.py --udp 127.0.0.1:{p0} --out 500:127.0.0.1:{outs[500]} --out 240:127.0.0.1:{outs[240]}', s)
-        self.assertIn(f'--udp b500=127.0.0.1:{outs[500]} --udp b240=127.0.0.1:{outs[240]} --clock real', s)
+        self.assertIn(f'tstap.py --udp out=127.0.0.1:{p0} --clock real', s)
+        self.assertNotIn('playout', s)
         self.assertIn('-Q -p 4440 --cert tls/cert.pem --key tls/key.pem -N moqmon/t/moqt', s)
         self.assertNotIn('--repair', s)
         self.assertIn('--repair 250', deploy.rx_lane_script(self.mon, 2, self.mon.lanes[2], '/home/u'))
@@ -220,7 +218,7 @@ class ScriptTest(unittest.TestCase):
         self.assertIn('sub_media moqt://a.example:4433 moqt://b.example:4433 -N moqmon/t/pub --draft 18 --ha merge', s)
         check = 'bin/frames.py --source /home/u/mon/clock/frames --log frames '
         self.assertIn(check + '--udp out=127.0.0.1:6040', deploy.rx_lane_script(mon, 4, mon.lanes[4], '/home/u'))
-        self.assertIn(check + '--udp b500=', deploy.rx_lane_script(mon, 1, mon.lanes[1], '/home/u'))
+        self.assertIn(check + '--udp out=127.0.0.1:6010', deploy.rx_lane_script(mon, 1, mon.lanes[1], '/home/u'))
         self.assertIn(check + '--udp out=', deploy.rx_lane_script(mon, 3, mon.lanes[3], '/home/u'))
         foreign = deploy.rx_lane_script(mon, 0, mon.lanes[0], '/home/u')       # not the monitor's source
         self.assertNotIn('frames.py', foreign + deploy.rx_lane_script(self.mon, 3, self.mon.lanes[3], '/home/u'))
@@ -251,7 +249,7 @@ class ScriptTest(unittest.TestCase):
         m = json.loads(files['monitor.json'])
         self.assertEqual(m['lanes'][3], dict(name='srt-500', kind='srt', buffers=list(spec.BUDGETS), tap='out'))
         self.assertEqual((m['lanes'][0]['buffers'], m['lanes'][1]['tap'], m['budgets'], m['clock']),
-                         (list(spec.BUDGETS), 'b500', list(spec.BUDGETS), False))
+                         (list(spec.BUDGETS), 'out', list(spec.BUDGETS), False))
 
     def test_lane_budget(self):
         mon = load(PUB.replace('latency_ms = 500', 'latency_ms = 450\nbudget_ms = 500'))
@@ -326,8 +324,8 @@ class ScriptTest(unittest.TestCase):
         self.assertIn('\n/home/u/venv/bin/python /home/u/mon/bin/tstap.py ', files['run/rx-moqt.sh'])
         self.assertNotIn('nice', files['run/rx-moqt.sh'])
         weight = {n: next((x for x in u.splitlines() if x.startswith('CPUWeight=')), None) for n, u in units.items()}
-        self.assertEqual(weight['moqmon-t-rx-moqt.service'], f'CPUWeight={deploy.MOQT_WEIGHT}')
-        self.assertEqual(weight['moqmon-t-rx-moqt-repair.service'], f'CPUWeight={deploy.MOQT_WEIGHT}')
+        self.assertEqual(weight['moqmon-t-rx-moqt.service'], f'CPUWeight={deploy.TAP_WEIGHT}')
+        self.assertEqual(weight['moqmon-t-rx-moqt-repair.service'], f'CPUWeight={deploy.TAP_WEIGHT}')
         self.assertEqual(weight['moqmon-t-rx-rollup.service'], 'CPUWeight=10')
         self.assertEqual(weight['moqmon-t-rx-web.service'], 'CPUWeight=10')
         self.assertIsNone(weight['moqmon-t-rx-relay-a.service'])
@@ -398,7 +396,7 @@ class RollupFixture(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         lanes = [dict(name='relay-a', kind='relay', buffers=list(spec.RELAY_BUFFERS)),
-                 dict(name='moqt', kind='moqt', buffers=[500], tap='b500'),
+                 dict(name='moqt', kind='moqt', buffers=[500], tap='out'),
                  dict(name='srt-500', kind='srt', buffers=[500], tap='out', label='SRT, direct',
                       detail='latency 500 ms')]
         (self.root / 'monitor.json').write_text(json.dumps(dict(name='t', lanes=lanes, run=RUN)))
@@ -459,11 +457,17 @@ class RollupTest(RollupFixture):
         self.assertEqual(lane['exits'][0], 1)
         self.assertAlmostEqual(lane['mbps'][0], 13300 * 188 * 8 / 1e6, places=2)
 
+    def test_tap_of_an_older_run(self):
+        self.tap('moqt', 'b500', [(T0 + i, 3 if i == 10 else 0) for i in range(30)])
+        self.rows('moqt', [interval(T0 + i + 1.002) for i in range(30)])
+        out = self.run_rollup(T0 + 29 + rollup.EDGE_S + 1)
+        self.assertEqual(self.view(out, 'moqt@500')['causes']['continuity'], 1)
+
     def test_tap_seconds_and_sources(self):
         secs = [(T0 + i, 0) for i in range(60) if i not in (20, 21)]
         secs[5] = (T0 + 5, 7)
         self.tap('srt-500', 'out', secs, gaps=[((T0 + 40) * 10**9 + 1, (T0 + 40) * 10**9 + 300_000_000)])
-        self.tap('moqt', 'b500', [(T0 + i, 0) for i in range(60)])
+        self.tap('moqt', 'out', [(T0 + i, 0) for i in range(60)])
         self.rows('moqt', [interval(T0 + i + 1.002, e2e=600.0 if i == 31 else 50.0) for i in range(60)])
         (self.root / 'events.tsv').write_text(f'{T0 + 20}\t{T0 + 22}\tsrt-500\trenewal\n')
         out = self.run_rollup(T0 + 59 + rollup.EDGE_S + 1)
@@ -772,7 +776,7 @@ class RollupTest(RollupFixture):
 
     def test_late_rows_clear_provisional_stall(self):
         self.rows('relay-a', [interval(T0 + i + 1.002) for i in range(40)])
-        self.tap('moqt', 'b500', [(T0 + i, 0) for i in range(40)])
+        self.tap('moqt', 'out', [(T0 + i, 0) for i in range(40)])
         r = rollup.Rollup(str(self.root))
         r.step(T0 + 100 + rollup.EDGE_S)                 # the rollup is behind: 40..99 marked
         self.assertTrue(all(x & rollup.DOWN for x in self.bits(r, 'relay-a@500', 40, 99)))
@@ -781,7 +785,7 @@ class RollupTest(RollupFixture):
         r = rollup.Rollup(str(self.root))
         r.load()                                         # provisional marks survive a restart
         self.rows('relay-a', [interval(T0 + i + 1.002, cc=1 if i == 70 else 0) for i in range(40, 110)])
-        self.tap('moqt', 'b500', [(T0 + i, 0) for i in range(110)])
+        self.tap('moqt', 'out', [(T0 + i, 0) for i in range(110)])
         r.step(T0 + 110 + rollup.EDGE_S)
         relay, moqt = self.bits(r, 'relay-a@500', 0, 110), self.bits(r, 'moqt@500', 0, 110)
         self.assertEqual([i for i, x in enumerate(relay) if x & rollup.ERR], [70])
@@ -998,7 +1002,7 @@ class LiveTest(RollupFixture):
             rows.append(row)
         self.rows('relay-a', rows)
         end = T0 + rollup.LIVE_S + 39
-        self.tap('moqt', 'b500', [(T0 + i, 3 if i == rollup.LIVE_S + 5 else 0) for i in range(rollup.LIVE_S + 40)])
+        self.tap('moqt', 'out', [(T0 + i, 3 if i == rollup.LIVE_S + 5 else 0) for i in range(rollup.LIVE_S + 40)])
         self.tap('srt-500', 'out', [(T0 + i, 0) for i in range(rollup.LIVE_S + 40)],
                  gaps=[((end - 10) * 10**9, (end - 10) * 10**9 + 300_000_000)])
         run = self.root / 'lanes' / 'srt-500' / 'tap' / 'run1'
