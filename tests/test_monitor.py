@@ -225,6 +225,9 @@ class ScriptTest(unittest.TestCase):
         foreign = deploy.rx_lane_script(mon, 0, mon.lanes[0], '/home/u')       # not the monitor's source
         self.assertNotIn('frames.py', foreign + deploy.rx_lane_script(self.mon, 3, self.mon.lanes[3], '/home/u'))
         self.assertNotIn('--ts-out', foreign)
+        units = deploy.receiver_files(mon, '/home/u', 'u')[1]
+        self.assertIn('CPUWeight=200', units['moqmon-t-rx-via-a.service'])
+        self.assertNotIn('CPUWeight', units['moqmon-t-rx-relay-a.service'])
         files, units = deploy.receiver_files(mon, '/home/u', 'u')
         self.assertIn('/home/u/mon/bin/clock.py serve --port 4449 --out /home/u/mon/clock\n', files['run/rx-clock.sh'])
         self.assertIn('Nice=-5', units['moqmon-t-rx-clock.service'])

@@ -21,11 +21,12 @@ SUB_LOG = '--log-level warning'
 WATCHDOG_S = 30      # a relay listener this long without media in time resubscribes
 RETRY_S = 10         # a relay listener that ends sooner than WATCHDOG_S (no track yet) retries after this
 # Taps read kernel receive timestamps, so a late read costs nothing until the socket overflows. The moqt tap
-# wakes per datagram (playout paces one at a time), so it runs at lane priority.
+# wakes per datagram (playout paces one at a time) and a relay lane's subscriber writes in bursts, so those two
+# run at lane priority.
 LANE_NICE, TAP_NICE, BACKGROUND_NICE = -5, 15, 10
-# cgroup CPU weights (systemd default 100): a moqt lane's unit runs three processes, so it gets three shares;
-# rollup and web yield to every lane.
-MOQT_WEIGHT, BACKGROUND_WEIGHT = 300, 10
+# cgroup CPU weights (systemd default 100): a moqt lane's unit runs three processes, so it gets three shares, and
+# a relay lane with a tap two; rollup and web yield to every lane.
+MOQT_WEIGHT, RELAY_TAP_WEIGHT, BACKGROUND_WEIGHT = 300, 200, 10
 
 
 def path(home, p):
@@ -90,7 +91,7 @@ def rx_lane_script(mon, i, lane, home):
                 f'[ $((SECONDS - s)) -ge {WATCHDOG_S} ] && sleep 1 || sleep {RETRY_S}; done')
         if not ts:
             return head + loop + '\n'
-        return head + run + (f'nice -n {TAP_NICE} {tap} --udp out=127.0.0.1:{p0} {opts} &\n'
+        return head + run + (f'{tap} --udp out=127.0.0.1:{p0} {opts} &\n'
                              f'( {loop} ) &\nwait -n\nexit 1\n')
     if lane.kind == 'moqt':
         p0, outs = tap_ports(i, lane)
@@ -229,10 +230,11 @@ def receiver_files(mon, home, user, builds=None):
         files[f'lanes/{lane.name}/.keep'] = ''
         helpers = sorted({*uses[lane.kind], *(check if checks_frames(mon, lane) else ())})
         deps = script + ''.join(files[f'bin/{h}'] for h in helpers)
+        weights = {'moqt': MOQT_WEIGHT, 'relay': RELAY_TAP_WEIGHT if checks_frames(mon, lane) else 0}
         units[unit_name(mon, 'rx', lane.name)] = unit(f'moqbench monitor {mon.name}: {lane.name}', user,
                                                       f'{d}/lanes/{lane.name}', f'{d}/run/rx-{lane.name}.sh',
                                                       deps=deps, nice=LANE_NICE,
-                                                      weight=MOQT_WEIGHT if lane.kind == 'moqt' else 0)
+                                                      weight=weights.get(lane.kind, 0))
     if mon.clock():
         files['run/rx-clock.sh'] = f'#!/bin/bash\nexec {py} {d}/bin/clock.py serve --port {rx.clock_port} --out {d}/clock\n'
         units[unit_name(mon, 'rx', 'clock')] = unit(f'moqbench monitor {mon.name}: source clock', user, d,
