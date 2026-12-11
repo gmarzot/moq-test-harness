@@ -6,7 +6,8 @@
 DIR/monitor.json (written by `moqbench monitor deploy`) lists the lanes, the budgets each is scored at,
 their display labels and the run (source, path, builds). Inputs:
   relay, moqt: lanes/<lane>/data/*.jsonl[.gz]  sub_media --analyze rows (-i 1), stamped with 'wall'
-  moqt, srt:   lanes/<lane>/tap/<run>/<tap>-sec.csv, -gaps.csv; srt also <tap>-pcr.csv and srt-rcv.json
+  tap:         lanes/<lane>/tap/<run>/<tap>-sec.csv, -gaps.csv, -pcr.csv, for every lane monitor.json gives a
+               tap (srt, moqt, a relay lane fed by the monitor's publisher); srt also srt-rcv.json
                (srt-live-transmit -pf:json stats)
   all:         lanes/<lane>/frames/*.jsonl[.gz]  frames.py: each second's received, lost and corrupt video frames
   DIR/clock/*.jsonl[.gz]  clock.py serve: the receiver-minus-sender clock offset and the sender's
@@ -17,9 +18,10 @@ availability and counted as source. A planned event's stay in; a window that hol
 without_planned, the same figures with those seconds left out. The window `together` starts when the last of a
 budget's lanes did, so its lanes compare over the same time.
 
-A view is one lane at one budget L: the time from the source to playout. A packet's delay is its arrival
-(MoQT: its object's, by the object's source timestamp) or its release (SRT: by the sender's PCR mapping)
-less the time it left the source, corrected by the clock offset. A second of a view is errored when it
+A view is one lane at one budget L: the time from the source to playout. A packet's delay is the time its PCR
+reached the lane's tap less the time that PCR left the source by the sender's PCR mapping, corrected by the
+clock offset. A lane without a tap, or a monitor without the source clock, takes MoQT's delay from sub_media:
+its object's arrival less the object's source timestamp. A second of a view is errored when it
 has no data, a continuity error, a lost object, missing group or lost frame, a corrupt frame (not as the source
 sent it, or decoded from one that was not), a delay over L, or no report while the lane was running. A second
 with media but no delay is untimed: counted, not errored.
@@ -59,7 +61,7 @@ STATE_VERSION = 3
 PCR_WRAP_US = (1 << 33) * 300 / 27
 THETA_HOLD_MIN = 10     # a minute without an offset sample takes the newest of the 10 before it
 MAP_STALE_S = 120       # a PCR mapping older than this times nothing
-SRT_SETTLE_S = 2        # an srt second's delays are scored once PCRs this much newer have arrived
+PCR_SETTLE_S = 2        # a second's PCR delays are scored once PCRs this much newer have arrived
 LIVE_S = 300        # seconds kept per lane for live.json
 LIVE_EDGE_S = 2     # newest seconds left out of live.json while their rows arrive
 DAY = 86400
@@ -322,8 +324,8 @@ class Rollup:
         self.srt_prev = {}    # stats file -> (sid, time ms) of its last line
         self.ha_relays = {}   # lane -> relay URLs of its last --ha row
         self.clock = Clock()
-        self.srt_e2e = {}     # lane -> {second: [delays ms]} not yet scored
-        self.srt_timed = {}   # lane -> recent seconds that have delays, whose tap rows are not untimed
+        self.pcr_e2e = {}     # PCR-timed lane -> {second: [delays ms]} not yet scored
+        self.pcr_timed = {}   # PCR-timed lane -> recent seconds that have delays, whose tap rows are not untimed
         for lane in self.spec['lanes']:
             for d in lane['buffers']:
                 v = f"{lane['name']}@{d}"
@@ -335,8 +337,9 @@ class Rollup:
             self.live[lane['name']] = Ring()
             if lane['kind'] == 'srt':
                 self.srt[lane['name']] = collections.deque(maxlen=LIVE_S)
-                self.srt_e2e[lane['name']] = {}
-                self.srt_timed[lane['name']] = set()
+            if self.by_pcr(lane):
+                self.pcr_e2e[lane['name']] = {}
+                self.pcr_timed[lane['name']] = set()
 
     # state
     def state_path(self):
@@ -356,8 +359,9 @@ class Rollup:
         self.stalled = st.get('stalled', {})
         self.provisional = st.get('provisional', {})
         self.clock = st.get('clock') or Clock()
-        self.srt_e2e.update(st.get('srt_e2e') or {})
-        self.srt_timed.update(st.get('srt_timed') or {})
+        for mine, keys in ((self.pcr_e2e, ('pcr_e2e', 'srt_e2e')), (self.pcr_timed, ('pcr_timed', 'srt_timed'))):
+            saved = st.get(keys[0]) or st.get(keys[1]) or {}
+            mine.update((k, v) for k, v in saved.items() if k in mine)
 
     def save(self):
         os.makedirs(os.path.dirname(self.state_path()), exist_ok=True)
@@ -366,7 +370,7 @@ class Rollup:
             pickle.dump(dict(version=STATE_VERSION, views_keys=sorted(self.views), views=self.views,
                              minutes=self.minutes, frames=self.frames, offsets=self.offsets, prev=self.prev,
                              exits=self.exits, stalled=self.stalled, provisional=self.provisional,
-                             clock=self.clock, srt_e2e=self.srt_e2e, srt_timed=self.srt_timed), f)
+                             clock=self.clock, pcr_e2e=self.pcr_e2e, pcr_timed=self.pcr_timed), f)
         os.replace(tmp, self.state_path())
 
     # inputs
@@ -406,6 +410,11 @@ class Rollup:
     def lane_views(self, lane):
         return [f"{lane['name']}@{d}" for d in lane['buffers']]
 
+    def by_pcr(self, lane):
+        """True when the lane's delays come from its tap's PCRs: srt always, moqt and relay with a tap and the
+        source clock."""
+        return lane['kind'] == 'srt' or bool(lane.get('tap') and self.spec.get('clock'))
+
     def timed(self, lane, sec, worst):
         """{view: LATE or 0} for a second whose worst delay is worst ms; UNTIMED on every view without one."""
         views = self.lane_views(lane)
@@ -427,7 +436,10 @@ class Rollup:
                     continue
 
     def analyze_rows(self, lane):
-        name, kind = lane['name'], lane['kind']
+        """sub_media's seconds: lost objects, delay variation, HA state; rate and continuity on a lane without a
+        tap; the delay on a lane not timed by its PCRs."""
+        name = lane['name']
+        tapped, by_pcr = self.has_tap(lane), self.by_pcr(lane)
         views = self.lane_views(lane)
         mins, ring = self.minutes[name], self.live[name]
         for path in sorted(glob.glob(os.path.join(self.root, 'lanes', name, 'data', '*.jsonl*'))):
@@ -453,19 +465,23 @@ class Rollup:
                 delay = row.get('delay_ms') or {}
                 e2e = row.get('e2e_ms') or {}
                 media = bool(row.get('ts_packets'))
-                p50, worst = self.corrected(sec, e2e.get('p50')), self.corrected(sec, e2e.get('p100'))
-                timed = self.timed(lane, sec, worst) if media else dict.fromkeys(views, 0)
-                if kind == 'relay':  # a moqt lane's rate and continuity come from its tap
+                if not tapped:
                     mins.add(sec, n=1, bytes=(row.get('ts_packets') or 0) * 188, cc=cc)
-                mins.add(sec, lost=lost, d99=delay.get('p99'), d100=delay.get('p100'),
-                         e2e_sum=p50 or 0, e2e_n=1 if p50 is not None else 0, e2e_max=worst,
-                         untimed=1 if media and worst is None else 0,
-                         late=1 if timed[views[0]] & LATE else 0)
+                mins.add(sec, lost=lost, d99=delay.get('p99'), d100=delay.get('p100'))
+                timed = dict.fromkeys(views, 0)
+                if not by_pcr:
+                    p50, worst = self.corrected(sec, e2e.get('p50')), self.corrected(sec, e2e.get('p100'))
+                    if media:
+                        timed = self.timed(lane, sec, worst)
+                    mins.add(sec, e2e_sum=p50 or 0, e2e_n=1 if p50 is not None else 0, e2e_max=worst,
+                             untimed=1 if media and worst is None else 0, late=1 if timed[views[0]] & LATE else 0)
                 slot = ring.at(sec)
                 if slot is not None:
-                    slot.update(d50=delay.get('p50'), d99=delay.get('p99'), e2e=p50, e2e_max=worst, lost=lost,
-                                late={d: 1 if timed[v] & LATE else 0 for d, v in zip(lane['buffers'], views)})
-                    if kind == 'relay':
+                    slot.update(d50=delay.get('p50'), d99=delay.get('p99'), lost=lost)
+                    if not by_pcr:
+                        slot.update(e2e=p50, e2e_max=worst,
+                                    late={d: 1 if timed[v] & LATE else 0 for d, v in zip(lane['buffers'], views)})
+                    if not tapped:
                         slot.update(bytes=(row.get('ts_packets') or 0) * 188, cc=cc)
                     ha = row.get('ha')
                     if ha:
@@ -474,9 +490,12 @@ class Rollup:
                         slot.update(ha=next((i for i, r in enumerate(relays) if r.get('role') == 'active'), None),
                                     sw=ha.get('switches') or 0, up=sum(1 for r in relays if r.get('up')))
                 common = LOST if lost else 0
-                if kind == 'relay':
+                if not tapped:
                     common |= (NODATA if not media else 0) | (CC if cc else 0)
                 self.mark_row(('analyze', name), views, sec, {v: common | timed[v] for v in views})
+
+    def has_tap(self, lane):
+        return lane['kind'] in ('moqt', 'srt') or bool(lane.get('tap'))
 
     def tap_rows(self, lane):
         name, kind = lane['name'], lane['kind']
@@ -486,7 +505,8 @@ class Rollup:
             tap = run_tap(run, lane.get('tap') or 'out')
             if kind == 'srt':
                 self.srt_rows(name, os.path.join(run, 'srt-rcv.json'))
-                self.srt_delays(lane, os.path.join(run, f'{tap}-pcr.csv'))
+            if name in self.pcr_timed:
+                self.pcr_delays(lane, os.path.join(run, f'{tap}-pcr.csv'))
             key = ('tap', name)
             path = os.path.join(run, f'{tap}-sec.csv')
             if os.path.exists(path):
@@ -496,7 +516,7 @@ class Rollup:
                         continue
                     sec, _, nbytes, packets, _, cc = map(int, r[:6])
                     bits = (CC if cc else 0) | (NODATA if not packets else 0)
-                    if kind == 'srt' and packets and sec not in self.srt_timed[name]:
+                    if name in self.pcr_timed and packets and sec not in self.pcr_timed[name]:
                         bits |= UNTIMED      # until its PCRs' delays arrive
                     prev = self.prev.get(key)
                     if prev is not None and sec > prev + 1:
@@ -548,12 +568,12 @@ class Rollup:
                 if slot is not None:
                     slot.update(f_lost=slot.get('f_lost', 0) + lost, f_corrupt=slot.get('f_corrupt', 0) + corrupt)
 
-    def srt_delays(self, lane, path):
-        """Each released PCR's delay from the source; a second is scored once newer PCRs show it complete."""
+    def pcr_delays(self, lane, path):
+        """Each PCR's delay from the source to the tap; a second is scored once newer PCRs show it complete."""
         if not os.path.exists(path):
             return
         name = lane['name']
-        pending = self.srt_e2e[name]
+        pending = self.pcr_e2e[name]
         lines, self.offsets[path] = lines_from(path, self.offsets.get(path, 0))
         for r in csv.reader(lines):
             if len(r) < 3 or not r[0].isdigit():
@@ -562,21 +582,21 @@ class Rollup:
             sec = t_ns // 10**9
             src = self.clock.source_us(pid, pcr, t_ns / 1000)
             pending.setdefault(sec, []).append(None if src is None else (t_ns / 1000 - src) / 1000)
-        seen = self.srt_timed[name]
+        seen = self.pcr_timed[name]
         if len(seen) > 2 * LIVE_S:
             low = max(seen) - LIVE_S
             seen.difference_update([x for x in seen if x < low])
         if not pending:
             return
         newest = max(pending)
-        for sec in sorted(x for x in pending if x <= newest - SRT_SETTLE_S):
+        for sec in sorted(x for x in pending if x <= newest - PCR_SETTLE_S):
             ds = pending.pop(sec)
             timed_ds = sorted(d for d in ds if d is not None)
             worst = self.corrected(sec, timed_ds[-1]) if timed_ds else None
             p50 = self.corrected(sec, timed_ds[len(timed_ds) // 2]) if timed_ds else None
             timed = self.timed(lane, sec, worst)
             if worst is not None:
-                self.srt_timed[name].add(sec)
+                seen.add(sec)
             for v, bits in timed.items():
                 self.unstall(v, sec)
                 if worst is not None and sec // DAY in self.views[v].days:
@@ -686,10 +706,10 @@ class Rollup:
         for lane in self.spec['lanes']:
             if lane['kind'] in ('relay', 'moqt'):
                 self.analyze_rows(lane)
-            if lane['kind'] in ('moqt', 'srt'):
+            if self.has_tap(lane):
                 self.tap_rows(lane)
             self.frame_rows(lane)
-        self.clock.prune()   # after the lanes, so a rebuild times every SRT PCR it reads
+        self.clock.prune()   # after the lanes, so a rebuild times every PCR it reads
         now = time.time() if now is None else now
         if live:
             self.write_live(now)

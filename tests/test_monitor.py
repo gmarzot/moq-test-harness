@@ -265,7 +265,8 @@ class ScriptTest(unittest.TestCase):
         self.assertEqual(mon.order, ['relay-a', 'moqt', 'moqt-repair', 'srt-500', 'via-a', 'merge'])
         m = json.loads(deploy.monitor_json(mon))
         self.assertEqual([x['name'] for x in m['lanes']], mon.order[:-1])
-        self.assertEqual(m['paused'], [dict(name='merge', kind='relay', buffers=[200, 500])])
+        self.assertEqual([x.get('tap') for x in m['lanes']], [None, 'out', 'out', 'out', 'out'])  # relay-a: no publisher
+        self.assertEqual(m['paused'], [dict(name='merge', kind='relay', buffers=[200, 500], tap='out')])
         self.assertEqual(m['order'], mon.order)
         files, units = deploy.receiver_files(mon, '/home/u', 'u')
         self.assertFalse([k for k in [*files, *units] if 'merge' in k])
@@ -625,7 +626,7 @@ class RollupTest(RollupFixture):
         self.assertEqual(out['status']['clock'], dict(at=T0, theta_ms=10.0, rtt_ms=20.0, minutes_24h=1))
         self.assertEqual(out['minutes']['lanes']['relay-a']['e2e_max'][0], 495.0)
 
-    def srt_pcr(self, delays_ms, pid=100, start=T0, off_us=7_000_000, map_pid=100):
+    def srt_pcr(self, delays_ms, pid=100, start=T0, off_us=7_000_000, map_pid=100, lane='srt-500'):
         """A PCR every 20 ms released delays_ms[k] after it left the source, by a sender mapping of off_us."""
         self.clock_rows([dict(type='pcr', wall=start + k, pid=map_pid, pcr=0, off_us=off_us)
                          for k in range(len(delays_ms) // 50 + 2)])
@@ -634,7 +635,7 @@ class RollupTest(RollupFixture):
             pcr = k * 20_000 * 27                                    # 20 ms apart
             src_us = pcr / 27 + off_us + start * 10**6 - off_us     # sender wall time it left
             lines.append(f'{pid},{pcr},{int((src_us + d * 1000) * 1000)},0\n')
-        run = self.root / 'lanes' / 'srt-500' / 'tap' / 'run1'
+        run = self.root / 'lanes' / lane / 'tap' / 'run1'
         run.mkdir(parents=True, exist_ok=True)
         (run / 'out-pcr.csv').write_text('pid,pcr,t_ns,n\n' + ''.join(lines))
 
@@ -677,6 +678,61 @@ class RollupTest(RollupFixture):
         self.assertIsNone(c.source_us(101, pcr, (T0 + 1.5) * 1e6))
         self.assertIsNone(c.source_us(100, pcr, (T0 + rollup.MAP_STALE_S + 5) * 1e6))
 
+
+    def tap_timed(self):
+        """A monitor with the source clock: a moqt lane and a relay lane with taps, a relay lane without one."""
+        lanes = [dict(name='moqt', kind='moqt', buffers=[100, 200], tap='out'),
+                 dict(name='via', kind='relay', buffers=[100, 200], tap='out'),
+                 dict(name='relay-a', kind='relay', buffers=[100, 200])]
+        (self.root / 'monitor.json').write_text(json.dumps(dict(name='t', clock=True, lanes=lanes, run=RUN)))
+
+    def strip(self, out, view, n=12):
+        s = out['seconds']['views'][view]
+        return s[len(s) - (out['seconds']['edge'] - T0):][:n]
+
+    def test_moqt_and_relay_lanes_are_timed_by_their_taps_pcrs(self):
+        self.tap_timed()
+        delays = [80.0] * 500
+        delays[150] = 150.0                                          # second 3: late at 100, on time at 200
+        for lane in ('moqt', 'via'):
+            self.srt_pcr(delays, off_us=T0 * 10**6, lane=lane)
+            self.tap(lane, 'out', [(T0 + i, 0) for i in range(12)])
+            self.rows(lane, [interval(T0 + i + 1.002, e2e=600.0, lost=1 if i == 5 else 0) for i in range(12)])
+        out = self.run_rollup(T0 + 12 + rollup.EDGE_S)
+        for lane in ('moqt', 'via'):
+            self.assertEqual(self.strip(out, f'{lane}@100'), '...T.L...UUU')   # sub_media's 600 ms is not used
+            self.assertEqual(self.strip(out, f'{lane}@200'), '.....L...UUU')
+            m = out['minutes']['lanes'][lane]
+            self.assertEqual((m['e2e_max'][0], m['e2e'][0]), (150.0, 80.0))
+            self.assertAlmostEqual(m['mbps'][0], 2500400 * 8 / 1e6, places=2)  # the rate is the tap's
+
+    def test_a_tapped_lanes_seconds_are_untimed_until_their_pcrs_arrive(self):
+        self.tap_timed()
+        self.tap('moqt', 'out', [(T0 + i, 0) for i in range(12)])
+        r = rollup.Rollup(str(self.root))
+        r.step(T0 + 12 + rollup.EDGE_S)
+        status = json.loads((self.root / 'www' / 'data' / 'status.json').read_text())
+        w = next(v for v in status['views'] if v['view'] == 'moqt@100')['windows']['all']
+        self.assertEqual((w['observed'], w['untimed'], w['errored']), (12, 12, 0))
+        self.srt_pcr([80.0] * 500, off_us=T0 * 10**6, lane='moqt')
+        r.step(T0 + 12 + rollup.EDGE_S)
+        status = json.loads((self.root / 'www' / 'data' / 'status.json').read_text())
+        w = next(v for v in status['views'] if v['view'] == 'moqt@100')['windows']['all']
+        self.assertEqual((w['observed'], w['untimed'], w['errored']), (12, 3, 0))
+
+    def test_a_relay_lane_without_a_tap_keeps_sub_medias_delay(self):
+        self.tap_timed()
+        self.rows('relay-a', [interval(T0 + i + 1.002, e2e=150.0 if i == 3 else 80.0) for i in range(12)])
+        out = self.run_rollup(T0 + 12 + rollup.EDGE_S)
+        self.assertEqual(self.strip(out, 'relay-a@100'), '...T........')
+        self.assertEqual(self.strip(out, 'relay-a@200'), '............')
+        self.assertEqual(out['minutes']['lanes']['relay-a']['e2e_max'][0], 150.0)
+
+    def test_without_the_source_clock_moqt_keeps_sub_medias_delay(self):
+        self.tap('moqt', 'out', [(T0 + i, 0) for i in range(12)])
+        self.rows('moqt', [interval(T0 + i + 1.002, e2e=600.0 if i == 3 else 50.0) for i in range(12)])
+        out = self.run_rollup(T0 + 12 + rollup.EDGE_S)
+        self.assertEqual(self.strip(out, 'moqt@500'), '...T........')
 
     def test_a_lost_or_corrupt_frame_errors_its_second_at_every_budget(self):
         self.rows('relay-a', [interval(T0 + i + 1.002) for i in range(30)])
