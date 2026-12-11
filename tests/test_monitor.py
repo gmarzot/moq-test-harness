@@ -662,6 +662,17 @@ class RollupTest(RollupFixture):
         self.assertIsNone(c.source_us(100, pcr, (T0 + rollup.MAP_STALE_S + 5) * 1e6))
 
 
+    def test_a_budgets_lanes_are_counted_from_when_the_last_one_started(self):
+        self.rows('relay-a', [interval(T0 + i + 1.002, e2e=600.0 if i in (5, 45) else 50.0) for i in range(60)])
+        self.tap('srt-500', 'out', [(T0 + i, 0) for i in range(40, 60)])
+        out = self.run_rollup(T0 + 60 + rollup.EDGE_S)
+        late = lambda view, window: (lambda w: (w['observed'], w['causes']['late']))(self.view(out, view, window))
+        self.assertEqual(late('relay-a@500', 'all'), (60, 2))
+        self.assertEqual(late('relay-a@500', 'together'), (20, 1))
+        self.assertEqual(late('relay-a@1000', 'together'), (60, 0))      # no other lane at this budget
+        self.assertEqual(self.view(out, 'srt-500@500', 'together')['observed'], 20)
+        self.assertEqual({v['together'] for v in out['status']['views'] if v['D'] == 500 and v['first']}, {T0 + 40})
+
     def test_a_paused_lane_is_listed_not_scored(self):
         spec_ = json.loads((self.root / 'monitor.json').read_text())
         spec_['paused'] = [dict(name='relay-b', kind='relay', buffers=list(spec.RELAY_BUFFERS), label='Relay B')]

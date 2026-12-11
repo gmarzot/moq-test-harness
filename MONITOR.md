@@ -79,7 +79,9 @@ Availability is 1 − errored seconds ÷ observed seconds. Nines is −log10 of 
 errored second in n seconds, the dashboard shows the 95 % confidence bound log10(n / 3) instead (the rule of
 three): claiming five nines with no errored second takes about 300,000 s, or 3.5 days.
 
-The dashboard opens with these nines since the run began, one cell per budget: a row for lanes scored at their
+The dashboard opens with these nines, one cell per budget, each counted from when the last of that budget's
+running lanes started, so its lanes compare over the same time. Adding or resuming a lane therefore starts the
+count again at its budgets; the history cards keep each lane's own count. There is a row for lanes scored at their
 own budget, a row for lanes scored at every budget, each with its late, lost, continuity and down seconds and
 its worst latency over the last 5 minutes. A restart of the rollup keeps the count.
 

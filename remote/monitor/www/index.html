@@ -12,7 +12,7 @@
   --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink2: #666666; --grid: #e7e7e7; --axis: #c2c2c2;
   --border: rgba(11, 11, 11, .10); --wash: rgba(11, 11, 11, .04);
   --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600; --s5: #ee7fac; --s6: #008a17; --s7: #6a4ce2; --s8: #ec4647;
-  --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d; --hl: #ffe98a;
+  --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d; --hl: #2d2f8f; --hl-ink: #ffe45c;
   --r1: #666666; --r2: #c2c2c2; --r3: #9c9c9c;
   --ok: #cfe8d6; --source: #d5d9de;
   --down: #5d6670; --nodata: #8e5bd1; --cc: #d1343a; --lost: #e8743b; --untimed: #d9a400; --late: #2a78d6;
@@ -23,7 +23,7 @@
   --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink2: #9c9c9c; --grid: #303030; --axis: #474747;
   --border: rgba(255, 255, 255, .10); --wash: rgba(255, 255, 255, .05);
   --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263;
-  --r1: #9c9c9c; --r2: #474747; --r3: #6e6e6e; --hl: #5c4b00;
+  --r1: #9c9c9c; --r2: #474747; --r3: #6e6e6e;
   --ok: #24452f; --source: #3a4048; --down: #8b949e; --nodata: #a97ff0; --cc: #f0545a; --lost: #f08f5a; --untimed: #e6bb2e; --late: #5a9cf0;
 } }
 :root[data-theme="dark"] {
@@ -31,7 +31,7 @@
   --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink2: #9c9c9c; --grid: #303030; --axis: #474747;
   --border: rgba(255, 255, 255, .10); --wash: rgba(255, 255, 255, .05);
   --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263;
-  --r1: #9c9c9c; --r2: #474747; --r3: #6e6e6e; --hl: #5c4b00;
+  --r1: #9c9c9c; --r2: #474747; --r3: #6e6e6e;
   --ok: #24452f; --source: #3a4048; --down: #8b949e; --nodata: #a97ff0; --cc: #f0545a; --lost: #f08f5a; --untimed: #e6bb2e; --late: #5a9cf0;
 }
 * { box-sizing: border-box; }
@@ -132,11 +132,12 @@ td.hot { font-weight: 650; }
 .bcells { display: grid; gap: 12px; grid-template-columns: repeat(var(--cols, 4), minmax(0, 1fr)); }
 .bcell { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px 8px;
   display: grid; gap: 8px; align-content: start; min-width: 0; }
-.bcell .bud { font-size: 13px; font-weight: 650; }
+.bcell .bud { font-size: 13px; font-weight: 650; display: flex; justify-content: space-between; gap: 8px; }
+.bcell .bud small { font-size: 12px; font-weight: 400; color: var(--ink2); font-variant-numeric: tabular-nums; }
 .bline { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 10px; align-items: baseline;
   border-top: 1px solid var(--grid); padding-top: 6px; }
 .bline .n9 { font-size: 24px; font-weight: 650; letter-spacing: -.01em; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.bline .n9 mark { background: var(--hl); color: var(--ink); border-radius: 6px; padding: 0 6px; }
+.bline .n9 mark { background: var(--hl); color: var(--hl-ink); border-radius: 6px; padding: 0 6px; }
 .bline .n9 small { font-size: 12px; font-weight: 500; color: var(--ink2); margin-left: 3px; }
 .bline .facts { grid-column: 1 / -1; font-size: 12px; color: var(--ink2); display: flex; flex-wrap: wrap; gap: 0 10px;
   font-variant-numeric: tabular-nums; }
@@ -655,7 +656,7 @@ function boardLine(m, d) {
   const cls = `bline${m.paused ? ' paused' : ''}`;
   const name = `<span class="name" title="${esc(lab(m.name))}"><span class="swatch" style="background:${laneColor(m.name)}"></span><span>${esc(lab(m.name))}</span></span>`;
   if (m.paused) return `<div class="${cls}">${name}<span class="n9">–</span><div class="facts"><span>paused · not deployed or scored</span></div></div>`;
-  const v = data.status?.views.find(x => x.lane === m.name && x.D === d), w = v?.windows?.all;
+  const v = data.status?.views.find(x => x.lane === m.name && x.D === d), w = v?.windows?.together;
   const [n9, unit] = ninesOf(w);
   const c = w?.causes || {}, fact = (label, n) => `<span>${label} ${n ? `<b>${n}</b>` : 0}</span>`;
   const facts = !w ? '<span>no data yet</span>' : [
@@ -673,17 +674,18 @@ function renderBoard() {
   if (key !== boardKey) {
     for (const id in charts) if (id.startsWith('b-')) { charts[id].u.destroy(); delete charts[id]; }
     grid.innerHTML = rows.map(([r, sub], ri) => `<div class="brow"><h3>${[...new Set(r.map(l => ROW_KIND[l.kind] || l.kind))].join(' · ')}<small>${sub}</small></h3>
-      <div class="bcells" style="--cols:${budgets.length}">${budgets.map(d => `<div class="bcell"><div class="bud">${d} ms budget</div>
+      <div class="bcells" style="--cols:${budgets.length}">${budgets.map(d => `<div class="bcell"><div class="bud"><span>${d} ms budget</span><small id="bs-${ri}-${d}"></small></div>
         <div class="blines" id="bl-${ri}-${d}"></div>
         <figure class="chart" data-chart="b-${ri}-${d}"><figcaption><span class="t">Worst latency</span><span class="unit">ms, each second, last 5 min</span></figcaption><div class="plot" id="b-${ri}-${d}"></div></figure>
       </div>`).join('')}</div></div>`).join('');
     boardKey = key;
   }
-  const first = Math.min(...(data.status?.views || []).map(v => v.first).filter(x => x != null));
-  $('board-sub').textContent = `every second scored from the source to playout${Number.isFinite(first) ? ` since ${utc(first)} UTC` : ''}; ` +
+  const since = new Map((data.status?.views || []).filter(v => v.together).map(v => [v.D, v.together]));
+  $('board-sub').textContent = 'every second scored from the source to playout, each budget since the last of its lanes started; ' +
     'nines = −log10 of the share of errored seconds, or with none errored its 95 % bound (3 / seconds); restarts keep the count. Lost and corrupted frames are not counted yet.';
   rows.forEach(([r], ri) => budgets.forEach(d => {
-    const at = r.filter(l => l.buffers.includes(d));
+    const at = r.filter(l => l.buffers.includes(d)), t0 = since.get(d);
+    $(`bs-${ri}-${d}`).textContent = t0 ? `since ${utc(t0).slice(5, 16)} UTC` : '';
     $(`bl-${ri}-${d}`).innerHTML = at.map(l => boardLine(l, d)).join('') || '<div class="empty">No lane at this budget.</div>';
     if (!live) return;
     const byName = new Map(live.lanes.map(l => [l.name, l]));

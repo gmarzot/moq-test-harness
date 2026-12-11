@@ -13,7 +13,8 @@ their display labels and the run (source, path, builds). Inputs:
 DIR/events.tsv holds events, one a line, tab-separated: START END LANES LABEL [planned] (epoch seconds or
 ISO 8601 UTC, END - while open; LANES is * or a comma list). A source event's seconds are left out of
 availability and counted as source. A planned event's stay in; a window that holds one also gets
-without_planned, the same figures with those seconds left out.
+without_planned, the same figures with those seconds left out. The window `together` starts when the last of a
+budget's lanes did, so its lanes compare over the same time.
 
 A view is one lane at one budget L: the time from the source to playout. A packet's delay is its arrival
 (MoQT: its object's, by the object's source timestamp) or its release (SRT: by the sender's PCR mapping)
@@ -687,19 +688,24 @@ class Rollup:
                       lanes=self.lanes_meta(), views=[], sources=labels, clock=self.clock.latest(),
                       buffers=sorted({d for lane in self.spec['lanes'] for d in lane['buffers']}))
         seconds, events = {}, []
+        together = {}   # budget -> when the last of its lanes started
+        for v, s in self.views.items():
+            if s.first is not None:
+                d = self.view_meta[v][2]
+                together[d] = max(together.get(d, 0), s.first)
         for v, s in self.views.items():
             lane, kind, d = self.view_meta[v]
             wins = {}
             if s.first is not None:
-                for wname, length in WINDOWS:
-                    start = s.first if length is None else max(s.first, edge - length)
+                starts = {name: s.first if length is None else max(s.first, edge - length) for name, length in WINDOWS}
+                for wname, start in {**starts, 'together': together[d]}.items():
                     w = wins[wname] = availability(count(s, start, edge, srcs[lane]))
                     if any(a < edge and z > start for a, z in planned[lane]):
                         c = count(s, start, edge, union(srcs[lane] + planned[lane]))
                         c['planned'] = c.pop('source') - w['source']
                         w['without_planned'] = availability(c)
             status['views'].append(dict(view=v, lane=lane, kind=kind, D=d, first=s.first, last=s.last,
-                                        windows=wins))
+                                        together=together.get(d), windows=wins))
             strip = [letter(x) for x in s.span(edge - 3600, edge)]
             for a, z in srcs[lane]:
                 for i in range(max(a, edge - 3600) - (edge - 3600), min(z, edge) - (edge - 3600)):
