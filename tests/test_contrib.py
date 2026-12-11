@@ -845,3 +845,17 @@ class Calibration(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class Tiers(unittest.TestCase):
+    def test_30fps_tiers_keep_rate_and_gop(self):
+        for name, size in (('h264-720p30', '1280x720'), ('h264-1080p30', '1920x1080')):
+            t = sources.TIERS[name]
+            args = t.ffmpeg_args(120)
+            self.assertIn(f'testsrc2=size={size}:rate=30', args)
+            self.assertEqual(args[args.index('-g') + 1], '60')
+            self.assertEqual(args[args.index('-keyint_min') + 1], '60')
+            self.assertLess(int(args[args.index('-b:v') + 1].rstrip('k')) * 1000 + 192_000, t.mux_bps)
+        old = sources.TIERS['h264-20m'].ffmpeg_args(60)
+        self.assertIn('testsrc2=size=1920x1080:rate=25', old)
+        self.assertEqual(old[old.index('-g') + 1], '25')
