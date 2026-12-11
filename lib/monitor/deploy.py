@@ -12,19 +12,21 @@ from contrib.lanes import REPAIR_HISTORY_S, srt_buffers
 
 ROOT = Path(__file__).resolve().parents[2]
 RX_HELPERS = ('remote/monitor/stamp.py', 'remote/monitor/rollup.py', 'remote/monitor/clock.py',
-              'remote/contrib/tslib.py', 'remote/contrib/tstap.py', 'remote/contrib/playout.py')
-TX_HELPERS = ('remote/monitor/udpfan.py', 'remote/monitor/clock.py', 'remote/contrib/tslib.py')
+              'remote/monitor/frames.py', 'remote/contrib/tslib.py', 'remote/contrib/tstap.py', 'remote/contrib/playout.py')
+TX_HELPERS = ('remote/monitor/udpfan.py', 'remote/monitor/clock.py', 'remote/monitor/frames.py',
+              'remote/contrib/tslib.py')
 TAP_PORT0 = 6000      # receiver: lane i uses 127.0.0.1 ports TAP_PORT0 + 10 i ...
 GAP_MS = 200          # an output gap this long is errored
 SUB_LOG = '--log-level warning'
 WATCHDOG_S = 30      # a relay listener this long without media in time resubscribes
 RETRY_S = 10         # a relay listener that ends sooner than WATCHDOG_S (no track yet) retries after this
 # Taps read kernel receive timestamps, so a late read costs nothing until the socket overflows. The moqt tap
-# wakes per datagram (playout paces one at a time), so it runs at lane priority.
+# wakes per datagram (playout paces one at a time) and a relay lane's subscriber writes in bursts, so those two
+# run at lane priority.
 LANE_NICE, TAP_NICE, BACKGROUND_NICE = -5, 15, 10
-# cgroup CPU weights (systemd default 100): a moqt lane's unit runs three processes, so it gets three shares;
-# rollup and web yield to every lane.
-MOQT_WEIGHT, BACKGROUND_WEIGHT = 300, 10
+# cgroup CPU weights (systemd default 100): a moqt lane's unit runs three processes, so it gets three shares, and
+# a relay lane with a tap two; rollup and web yield to every lane.
+MOQT_WEIGHT, RELAY_TAP_WEIGHT, BACKGROUND_WEIGHT = 300, 200, 10
 
 
 def path(home, p):
@@ -63,20 +65,34 @@ def fan_outputs(mon):
     return out + ([('clock', 'clock', None)] if mon.clock() else [])
 
 
+def checks_frames(mon, lane):
+    """True when the lane carries the monitor's source and the clock's link lists its frames."""
+    return mon.clock() and (lane.kind != 'relay' or bool(lane.publisher))
+
+
 def rx_lane_script(mon, i, lane, home):
     rx = mon.receiver
     d, py = path(home, rx.dir), path(home, rx.python)
+    tap = (f'{py} {d}/bin/frames.py --source {d}/clock/frames --log frames' if checks_frames(mon, lane)
+           else f'{py} {d}/bin/tstap.py')
+    opts = f'--clock real --gap-ms {GAP_MS} --out tap/$run'
+    run = 'run=$(date -u +%Y%m%dT%H%M%SZ); mkdir -p tap/$run\n'
     head = f'#!/bin/bash\nset -u\ncd {d}/lanes/{lane.name}\n'
     if lane.kind == 'relay':
         urls = ' '.join(lane.url) if isinstance(lane.url, list) else lane.url
         ha = f' --ha {lane.ha}' if lane.ha else ''
         repair = f' --repair {lane.repair_ms}' if lane.repair_ms else ''
+        p0, _ = tap_ports(i, lane)
+        ts = f' --ts-out udp://127.0.0.1:{p0}' if checks_frames(mon, lane) else ''
         sub = (f'{py} -m aiomoqt.tools.sub_media {urls} -N {shlex.quote(relay_namespace(mon, lane))} '
                f'--draft {lane.draft}{ha}'
-               f'{repair} --analyze -i 1 --report - -t 0 {SUB_LOG}')
-        return head + (f'while :; do s=$SECONDS; {py} {d}/bin/stamp.py data --watchdog {WATCHDOG_S} -- {sub}; '
-                       f'[ $((SECONDS - s)) -ge {WATCHDOG_S} ] && sleep 1 || sleep {RETRY_S}; done\n')
-    run = 'run=$(date -u +%Y%m%dT%H%M%SZ); mkdir -p tap/$run\n'
+               f'{repair}{ts} --analyze -i 1 --report - -t 0 {SUB_LOG}')
+        loop = (f'while :; do s=$SECONDS; {py} {d}/bin/stamp.py data --watchdog {WATCHDOG_S} -- {sub}; '
+                f'[ $((SECONDS - s)) -ge {WATCHDOG_S} ] && sleep 1 || sleep {RETRY_S}; done')
+        if not ts:
+            return head + loop + '\n'
+        return head + run + (f'{tap} --udp out=127.0.0.1:{p0} {opts} &\n'
+                             f'( {loop} ) &\nwait -n\nexit 1\n')
     if lane.kind == 'moqt':
         p0, outs = tap_ports(i, lane)
         taps = ' '.join(f'--udp b{b}=127.0.0.1:{p}' for b, p in outs.items())
@@ -88,7 +104,7 @@ def rx_lane_script(mon, i, lane, home):
         return head + (
             '[ -s tls/cert.pem ] || { mkdir -p tls && openssl req -x509 -newkey rsa:2048 -nodes -days 3650 '
             '-subj /CN=moqmon -keyout tls/key.pem -out tls/cert.pem 2>/dev/null; }\n' + run +
-            f'{py} {d}/bin/tstap.py {taps} --clock real --gap-ms {GAP_MS} --out tap/$run &\n'
+            f'{tap} {taps} {opts} &\n'
             f'{py} {d}/bin/playout.py --udp 127.0.0.1:{p0} {play} --log tap/$run/playout.jsonl &\n'
             f'( {again(sub)} | {py} {d}/bin/stamp.py data ) &\n'
             'wait -n\nexit 1\n')
@@ -100,7 +116,7 @@ def rx_lane_script(mon, i, lane, home):
               f'"srt://:{lane.port}?mode=listener&latency={lane.latency_ms}&lossmaxttl=32&fc={fc}&rcvbuf={buf}" '
               f'"udp://127.0.0.1:{p0}"')
     return head + run + (
-        f'nice -n {TAP_NICE} {py} {d}/bin/tstap.py --udp out=127.0.0.1:{p0} --clock real --gap-ms {GAP_MS} --out tap/$run &\n'
+        f'nice -n {TAP_NICE} {tap} --udp out=127.0.0.1:{p0} {opts} &\n'
         f'( while :; do {listen}; sleep 1; done ) &\n'
         'wait -n\nexit 1\n')
 
@@ -207,20 +223,24 @@ def receiver_files(mon, home, user, builds=None):
     files['monitor.json'] = monitor_json(mon, builds)
     uses = {'relay': ('stamp.py',), 'moqt': ('stamp.py', 'tstap.py', 'playout.py', 'tslib.py'),
             'srt': ('tstap.py', 'tslib.py')}
+    check = ('frames.py', 'clock.py', 'tstap.py', 'tslib.py')
     units = {}
     for i, lane in enumerate(mon.lanes):
         script = files[f'run/rx-{lane.name}.sh'] = rx_lane_script(mon, i, lane, home)
         files[f'lanes/{lane.name}/.keep'] = ''
-        deps = script + ''.join(files[f'bin/{h}'] for h in uses[lane.kind])
+        helpers = sorted({*uses[lane.kind], *(check if checks_frames(mon, lane) else ())})
+        deps = script + ''.join(files[f'bin/{h}'] for h in helpers)
+        weights = {'moqt': MOQT_WEIGHT, 'relay': RELAY_TAP_WEIGHT if checks_frames(mon, lane) else 0}
         units[unit_name(mon, 'rx', lane.name)] = unit(f'moqbench monitor {mon.name}: {lane.name}', user,
                                                       f'{d}/lanes/{lane.name}', f'{d}/run/rx-{lane.name}.sh',
                                                       deps=deps, nice=LANE_NICE,
-                                                      weight=MOQT_WEIGHT if lane.kind == 'moqt' else 0)
+                                                      weight=weights.get(lane.kind, 0))
     if mon.clock():
         files['run/rx-clock.sh'] = f'#!/bin/bash\nexec {py} {d}/bin/clock.py serve --port {rx.clock_port} --out {d}/clock\n'
         units[unit_name(mon, 'rx', 'clock')] = unit(f'moqbench monitor {mon.name}: source clock', user, d,
                                                     f'{d}/run/rx-clock.sh',
-                                                    deps=files['run/rx-clock.sh'] + files['bin/clock.py'],
+                                                    deps=files['run/rx-clock.sh'] + files['bin/clock.py'] +
+                                                    files['bin/frames.py'],
                                                     nice=LANE_NICE)
     files['run/rollup.sh'] = f'#!/bin/bash\nexec {py} {d}/bin/rollup.py {d} --loop 30 --live 5\n'
     files['run/web.sh'] = (f'#!/bin/bash\nexec {py} -m http.server {rx.web_port} --bind 127.0.0.1 '
@@ -243,7 +263,7 @@ def sender_files(mon, home, user):
     for name, text in tx_scripts(mon, home).items():
         files[f'run/tx-{name}.sh'] = text
         deps = text + {'fan': files['bin/udpfan.py'],
-                       'clock': files['bin/clock.py'] + files['bin/tslib.py']}.get(name, '')
+                       'clock': files['bin/clock.py'] + files['bin/frames.py'] + files['bin/tslib.py']}.get(name, '')
         units[unit_name(mon, 'tx', name)] = unit(f'moqbench monitor {mon.name}: send {name}', user, d,
                                                  f'{d}/run/tx-{name}.sh', tx.cpus, deps=deps,
                                                  stop=tx.source_stop if name == 'source' else '')

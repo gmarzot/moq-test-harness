@@ -15,7 +15,7 @@
   --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d; --hl: #2d2f8f; --hl-ink: #ffe45c;
   --r1: #666666; --r2: #c2c2c2; --r3: #9c9c9c;
   --ok: #cfe8d6; --source: #d5d9de;
-  --down: #5d6670; --nodata: #8e5bd1; --cc: #d1343a; --lost: #e8743b; --untimed: #d9a400; --late: #2a78d6;
+  --down: #5d6670; --nodata: #8e5bd1; --cc: #d1343a; --lost: #e8743b; --untimed: #d9a400; --late: #2a78d6; --corrupt: #c2358f;
   --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
@@ -24,7 +24,7 @@
   --border: rgba(255, 255, 255, .10); --wash: rgba(255, 255, 255, .05);
   --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263;
   --r1: #9c9c9c; --r2: #474747; --r3: #6e6e6e;
-  --ok: #24452f; --source: #3a4048; --down: #8b949e; --nodata: #a97ff0; --cc: #f0545a; --lost: #f08f5a; --untimed: #e6bb2e; --late: #5a9cf0;
+  --ok: #24452f; --source: #3a4048; --down: #8b949e; --nodata: #a97ff0; --cc: #f0545a; --lost: #f08f5a; --untimed: #e6bb2e; --late: #5a9cf0; --corrupt: #f06bc0;
 } }
 :root[data-theme="dark"] {
   color-scheme: dark;
@@ -32,7 +32,7 @@
   --border: rgba(255, 255, 255, .10); --wash: rgba(255, 255, 255, .05);
   --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263;
   --r1: #9c9c9c; --r2: #474747; --r3: #6e6e6e;
-  --ok: #24452f; --source: #3a4048; --down: #8b949e; --nodata: #a97ff0; --cc: #f0545a; --lost: #f08f5a; --untimed: #e6bb2e; --late: #5a9cf0;
+  --ok: #24452f; --source: #3a4048; --down: #8b949e; --nodata: #a97ff0; --cc: #f0545a; --lost: #f08f5a; --untimed: #e6bb2e; --late: #5a9cf0; --corrupt: #f06bc0;
 }
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; }
@@ -200,7 +200,7 @@ td.hot { font-weight: 650; }
           <figure class="chart" data-chart="l-rate"><figcaption><span class="t">Received rate</span><span class="unit">Mb/s</span></figcaption><div class="plot" id="l-rate"></div></figure>
           <figure class="chart" data-chart="l-delay"><figcaption><span class="t">Jitter, delay p99 − p50</span><span class="unit">ms</span></figcaption><div class="plot" id="l-delay"></div></figure>
           <figure class="chart" data-chart="l-e2e"><figcaption><span class="t">End-to-end latency, worst</span><span class="unit">ms, source to arrival (SRT: release), each second; dashed: the budget</span></figcaption><div class="plot" id="l-e2e"></div></figure>
-          <figure class="chart" data-chart="l-err"><figcaption><span class="t">Errors</span><span class="unit">per second: late at the budget, lost, continuity</span></figcaption><div class="plot" id="l-err"></div></figure>
+          <figure class="chart" data-chart="l-err"><figcaption><span class="t">Errors</span><span class="unit">per second: late at the budget, lost, corrupt, continuity</span></figcaption><div class="plot" id="l-err"></div></figure>
         </div>
       </div>
       <div class="panel">
@@ -253,7 +253,7 @@ td.hot { font-weight: 650; }
 <div id="tip" role="tooltip"></div>
 <script>
 const CAUSES = [['.', 'ok', '--ok'], ['D', 'down', '--down'], ['N', 'no data', '--nodata'], ['C', 'continuity', '--cc'],
-                ['L', 'lost', '--lost'], ['T', 'late', '--late'], ['U', 'untimed (not errored)', '--untimed'],
+                ['L', 'lost', '--lost'], ['X', 'corrupt', '--corrupt'], ['T', 'late', '--late'], ['U', 'untimed (not errored)', '--untimed'],
                 ['S', 'source event', '--source']];
 const RANGE = {'1h': 3600, '24h': 86400, '7d': 604800};
 const KIND = {srt: 'SRT', moqt: 'MoQT p2p', relay: 'MoQT relay'};
@@ -490,7 +490,7 @@ function lastVal(a, n = 1) {
   return v.length ? v.reduce((x, y) => x + y, 0) / v.length : null;
 }
 function errors(l, d) {
-  const parts = [l.cc, l.lost, l.late[String(d)]].filter(Boolean);
+  const parts = [l.cc, l.lost, l.frames_lost, l.frames_corrupt, l.late[String(d)]].filter(Boolean);
   return live.t.map((_, i) => { let s = null; for (const a of parts) if (a[i] != null) s = (s || 0) + a[i]; return s; });
 }
 function laneD(l) { const d = buffer(); return l.buffers.includes(d) ? d : l.buffers[0]; }
@@ -537,7 +537,8 @@ function renderTiles() {
     const second = l.kind === 'srt' && l.srt
       ? {lab: 'Round-trip time', v: lastVal(l.srt.rtt), u: 'ms', s: l.srt.rtt, zero: false}
       : {lab: 'Jitter p99 − p50', v: lastVal(jitter(l)), u: 'ms', s: jitter(l), zero: true};
-    const parts = [['late', l.late[String(d)]], ['lost', l.lost], ['cc', l.cc], ['gaps', l.gaps]]
+    const parts = [['late', l.late[String(d)]], ['lost', l.lost], ['frames lost', l.frames_lost], ['corrupt', l.frames_corrupt],
+                   ['cc', l.cc], ['gaps', l.gaps]]
       .filter(([, a]) => a).map(([n, a]) => `${n} ${num(sumLast(a, 60) ?? 0, 0)}`).join(' · ');
     const ha = l.ha ? ` · HA` : '';
     return `<div class="tile">
@@ -661,9 +662,13 @@ function boardLine(m, d) {
   const c = w?.causes || {}, fact = (label, n) => `<span>${label} ${n ? `<b>${n}</b>` : 0}</span>`;
   const facts = !w ? '<span>no data yet</span>' : [
     `<span>${fmtPct(w.availability)} of ${fmtDur(w.observed)}</span>`,
-    fact('late', c.late), fact('lost', c.lost), fact('continuity', c.continuity), fact('down', (c.down || 0) + (c['no data'] || 0)),
+    fact('late', c.late), fact('lost', c.lost), fact('corrupt', c.corrupt), fact('continuity', c.continuity),
+    fact('down', (c.down || 0) + (c['no data'] || 0)),
     w.without_planned ? `<span>without planned restarts ${ninesOf(w.without_planned).join(' ')}</span>` : ''].join('');
-  return `<div class="${cls}">${name}<span class="n9">${w?.observed ? `<mark>${n9}</mark>` : n9}<small>${unit}</small></span><div class="facts">${facts}</div></div>`;
+  const f = w?.frames, frames = !w ? '' : !f ? '<span>no video frame checked yet</span>' :
+    `<span>${(f.frames - f.unchecked).toLocaleString('en-US')} frames checked</span>` + fact('lost', f.lost) + fact('corrupt', f.corrupt) +
+    (f.unchecked ? fact('unchecked', f.unchecked) : '');
+  return `<div class="${cls}">${name}<span class="n9">${w?.observed ? `<mark>${n9}</mark>` : n9}<small>${unit}</small></span><div class="facts">${facts}</div><div class="facts">${frames}</div></div>`;
 }
 
 let boardKey = '';
@@ -682,7 +687,8 @@ function renderBoard() {
   }
   const since = new Map((data.status?.views || []).filter(v => v.together).map(v => [v.D, v.together]));
   $('board-sub').textContent = 'every second scored from the source to playout, each budget since the last of its lanes started; ' +
-    'nines = −log10 of the share of errored seconds, or with none errored its 95 % bound (3 / seconds); restarts keep the count. Lost and corrupted frames are not counted yet.';
+    'nines = −log10 of the share of errored seconds, or with none errored its 95 % bound (3 / seconds); restarts keep the count. ' +
+    'Every video frame is compared with the one the source sent: a lost frame, or one that is not pixel exact, errors its second.';
   rows.forEach(([r], ri) => budgets.forEach(d => {
     const at = r.filter(l => l.buffers.includes(d)), t0 = since.get(d);
     $(`bs-${ri}-${d}`).textContent = t0 ? `since ${utc(t0).slice(5, 16)} UTC` : '';
