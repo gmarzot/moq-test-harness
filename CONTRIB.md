@@ -261,6 +261,8 @@ source datagram.
 | `mpeg2-8m` | 720p25 MPEG-2, 6.5 Mb/s | as above | 8 Mb/s |
 | `mpeg2-40m` | 1080p25 MPEG-2, 36 Mb/s | as above | 40 Mb/s |
 | `h264-20m` (LOC lane) | 1080p25 H.264, 17 Mb/s CBR, 1 s GOP | AAC 192 kb/s | 20 Mb/s |
+| `h264-720p30` | 720p30 H.264, 1.8 Mb/s CBR, 2 s GOP | AAC 192 kb/s | 2.2 Mb/s |
+| `h264-1080p30` | 1080p30 H.264, 3.7 Mb/s CBR, 2 s GOP | AAC 192 kb/s | 4.3 Mb/s |
 
 - **Fixture.** PAT/PMT every 100 ms and PCR every 20 ms. FFmpeg n9.0.2 encodes `testsrc2` once
   per tier and length into `.testbed/contrib/<deployment>/sources/`.
