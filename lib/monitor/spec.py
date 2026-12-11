@@ -31,7 +31,7 @@ monitors/<name>.local.toml (or any path):
   [[lane]]                               # several relays: sub_media --ha merges them or fails over
   name = "ha"; kind = "relay"; url = ["moqt://a:4433", "moqt://b:4433"]; ha = "failover"; namespace = "a/b"
   [[lane]]                               # kind = moqt: pub_media dials sub_media on the receiver
-  name = "moqt"; kind = "moqt"; port = 4440; buffers = [500]; repair_ms = 0; msfts_packets = 348; cc = "bbr"
+  name = "moqt"; kind = "moqt"; port = 4440; repair_ms = 0; msfts_packets = 348; cc = "bbr"
   [[lane]]                               # kind = srt: an SRT caller to a listener on the receiver
   name = "srt-500"; kind = "srt"; port = 4442; latency_ms = 450; rtt_ms = 60
   budget_ms = 500                        # any lane, optional: scored at this budget only (default: every budget);
@@ -170,8 +170,8 @@ def lane(d):
     else:
         if not 0 < ln.port < 65536:
             raise SpecError(f'lane {name}: needs the receiver UDP port')
-    if kind == 'moqt' and not ln.buffers:
-        raise SpecError(f'lane {name}: a moqt lane needs buffers (playout outputs in ms)')
+    if kind == 'moqt' and ln.buffers:
+        raise SpecError(f'lane {name}: a moqt lane takes no buffers; it is scored at the budgets')
     if kind == 'srt':
         if ln.latency_ms <= 0:
             raise SpecError(f'lane {name}: an srt lane needs latency_ms')
