@@ -8,19 +8,24 @@ their display labels and the run (source, path, builds). Inputs:
   relay, moqt: lanes/<lane>/data/*.jsonl[.gz]  sub_media --analyze rows (-i 1), stamped with 'wall'
   moqt, srt:   lanes/<lane>/tap/<run>/<tap>-sec.csv, -gaps.csv; srt also <tap>-pcr.csv and srt-rcv.json
                (srt-live-transmit -pf:json stats)
+  all:         lanes/<lane>/frames/*.jsonl[.gz]  frames.py: each second's received, lost and corrupt video frames
   DIR/clock/*.jsonl[.gz]  clock.py serve: the receiver-minus-sender clock offset and the sender's
                PCR-to-wall mapping of the source
 DIR/events.tsv holds events, one a line, tab-separated: START END LANES LABEL [planned] (epoch seconds or
 ISO 8601 UTC, END - while open; LANES is * or a comma list). A source event's seconds are left out of
 availability and counted as source. A planned event's stay in; a window that holds one also gets
-without_planned, the same figures with those seconds left out.
+without_planned, the same figures with those seconds left out. The window `together` starts when the last of a
+budget's lanes did, so its lanes compare over the same time.
 
 A view is one lane at one budget L: the time from the source to playout. A packet's delay is its arrival
 (MoQT: its object's, by the object's source timestamp) or its release (SRT: by the sender's PCR mapping)
 less the time it left the source, corrected by the clock offset. A second of a view is errored when it
-has no data, a continuity error, a lost object or missing group, a delay over L, or no report while the
-lane was running. A second with media but no delay is untimed: counted, not errored. Writes DIR/www/data/{status,minutes,seconds,events}.json; the per-second
-strip marks source seconds S, and events.json keeps the newest EVENTS_PER_VIEW errored stretches per view.
+has no data, a continuity error, a lost object, missing group or lost frame, a corrupt frame (not as the source
+sent it, or decoded from one that was not), a delay over L, or no report while the lane was running. A second
+with media but no delay is untimed: counted, not errored.
+
+Writes DIR/www/data/{status,minutes,seconds,events}.json; the per-second strip marks source seconds S, and
+events.json keeps the newest EVENTS_PER_VIEW errored stretches per view.
 
 With --live, new lines are read every --live seconds and DIR/www/data/live.json holds the last LIVE_S
 seconds per lane; the full outputs above are written every --loop seconds.
@@ -40,16 +45,17 @@ import re
 import sys
 import time
 
-OBS, NODATA, CC, LOST, LATE, DOWN, SOURCE, UNTIMED = 1, 2, 4, 8, 16, 32, 64, 128
-ERR = NODATA | CC | LOST | LATE | DOWN
-CAUSES = (('down', DOWN), ('no data', NODATA), ('continuity', CC), ('lost', LOST), ('late', LATE))
-LETTER = {DOWN: 'D', NODATA: 'N', CC: 'C', LOST: 'L', LATE: 'T'}
+OBS, NODATA, CC, LOST, LATE, DOWN, CORRUPT, UNTIMED = 1, 2, 4, 8, 16, 32, 64, 128
+ERR = NODATA | CC | LOST | LATE | DOWN | CORRUPT
+CAUSES = (('down', DOWN), ('no data', NODATA), ('continuity', CC), ('lost', LOST), ('corrupt', CORRUPT),
+          ('late', LATE))
+LETTER = {DOWN: 'D', NODATA: 'N', CC: 'C', LOST: 'L', CORRUPT: 'X', LATE: 'T'}
 WINDOWS = (('1h', 3600), ('24h', 86400), ('7d', 7 * 86400), ('all', None))
 EDGE_S = 5          # seconds at the live edge not yet scored
 STALL_S = 10        # a lane silent this long is down (or without data) up to the edge
 PROVISIONAL_S = 900  # stall marks this recent are cleared when the second's rows arrive; older ones are final
 ROW_GAP_S = 3       # a longer gap between report rows is down time, as is any gap after an exit
-STATE_VERSION = 2
+STATE_VERSION = 3
 PCR_WRAP_US = (1 << 33) * 300 / 27
 THETA_HOLD_MIN = 10     # a minute without an offset sample takes the newest of the 10 before it
 MAP_STALE_S = 120       # a PCR mapping older than this times nothing
@@ -124,10 +130,36 @@ def availability(c):
     return c
 
 
+class Frames:
+    """Counts of one lane's video frames per second (each at most 255), kept per UTC day."""
+    FIELDS = ('frames', 'lost', 'corrupt', 'unchecked')
+
+    def __init__(self):
+        self.days = {}
+
+    def add(self, sec, row):
+        day, i = divmod(sec, DAY)
+        for a, k in zip(self.days.setdefault(day, [bytearray(DAY) for _ in self.FIELDS]), self.FIELDS):
+            a[i] = min(255, a[i] + (row.get(k) or 0))
+
+    def count(self, start, end, left_out=()):
+        """{field: sum} over [start, end) without the left_out windows, or None without a frame."""
+        out = [0] * len(self.FIELDS)
+        parts = [(start, end, 1)] + [(max(a, start), min(b, end), -1) for a, b in left_out]
+        for lo, hi, sign in parts:
+            while lo < hi:
+                day, i = divmod(lo, DAY)
+                n = min(DAY - i, hi - lo)
+                for k, a in enumerate(self.days.get(day, ())):
+                    out[k] += sign * sum(a[i:i + n])
+                lo += n
+        return dict(zip(self.FIELDS, out)) if any(out) else None
+
+
 class Minutes:
     """Per-minute sums of one lane's metrics."""
     FIELDS = ('n', 'bytes', 'cc', 'lost', 'gaps', 'late', 'd99', 'd100', 'e2e_sum', 'e2e_n', 'e2e_max', 'untimed',
-              'exits')
+              'exits', 'frames_lost', 'frames_corrupt')
     MAX = ('d99', 'd100', 'e2e_max')
 
     def __init__(self):
@@ -270,6 +302,7 @@ class Rollup:
         self.views = {}       # view -> Seconds
         self.view_meta = {}   # view -> (lane, kind, D)
         self.minutes = {}     # lane -> Minutes
+        self.frames = {}      # lane -> Frames
         self.offsets = {}     # file -> offset
         self.prev = {}        # stream key -> last scored second
         self.exits = {}       # lane -> [(sec, rc)]
@@ -288,6 +321,7 @@ class Rollup:
                 self.views[v] = Seconds()
                 self.view_meta[v] = (lane['name'], lane['kind'], d)
             self.minutes[lane['name']] = Minutes()
+            self.frames[lane['name']] = Frames()
             self.exits[lane['name']] = []
             self.live[lane['name']] = Ring()
             if lane['kind'] == 'srt':
@@ -308,6 +342,7 @@ class Rollup:
         if st.get('version') != STATE_VERSION or st.get('views_keys') != sorted(self.views):
             return
         self.views, self.minutes, self.offsets = st['views'], st['minutes'], st['offsets']
+        self.frames = st['frames']
         self.prev, self.exits = st['prev'], st['exits']
         self.stalled = st.get('stalled', {})
         self.provisional = st.get('provisional', {})
@@ -320,7 +355,7 @@ class Rollup:
         tmp = self.state_path() + '.tmp'
         with open(tmp, 'wb') as f:
             pickle.dump(dict(version=STATE_VERSION, views_keys=sorted(self.views), views=self.views,
-                             minutes=self.minutes, offsets=self.offsets, prev=self.prev,
+                             minutes=self.minutes, frames=self.frames, offsets=self.offsets, prev=self.prev,
                              exits=self.exits, stalled=self.stalled, provisional=self.provisional,
                              clock=self.clock, srt_e2e=self.srt_e2e, srt_timed=self.srt_timed), f)
         os.replace(tmp, self.state_path())
@@ -481,6 +516,28 @@ class Rollup:
                     if slot is not None:
                         slot['gaps'] = slot.get('gaps', 0) + 1
 
+    def frame_rows(self, lane):
+        """frames.py's seconds: a lost or a corrupt frame errors its second at every budget."""
+        name = lane['name']
+        for path in sorted(glob.glob(os.path.join(self.root, 'lanes', name, 'frames', '*.jsonl*'))):
+            lines, self.offsets[path] = lines_from(path, self.offsets.get(path, 0))
+            for line in lines:
+                try:
+                    row = json.loads(line)
+                    sec = int(row['wall'])
+                except (ValueError, KeyError, TypeError):
+                    continue
+                lost, corrupt = row.get('lost') or 0, row.get('corrupt') or 0
+                self.frames[name].add(sec, row)
+                self.minutes[name].add(sec, frames_lost=lost, frames_corrupt=corrupt)
+                bits = (LOST if lost else 0) | (CORRUPT if corrupt else 0)
+                if bits:
+                    for v in self.lane_views(lane):
+                        self.views[v].mark(sec, bits)
+                slot = self.live[name].at(sec)
+                if slot is not None:
+                    slot.update(f_lost=slot.get('f_lost', 0) + lost, f_corrupt=slot.get('f_corrupt', 0) + corrupt)
+
     def srt_delays(self, lane, path):
         """Each released PCR's delay from the source; a second is scored once newer PCRs show it complete."""
         if not os.path.exists(path):
@@ -575,6 +632,7 @@ class Rollup:
     def gzip_old(self):
         today = time.strftime('%Y-%m-%d', time.gmtime())
         for path in (glob.glob(os.path.join(self.root, 'lanes', '*', 'data', '*.jsonl')) +
+                     glob.glob(os.path.join(self.root, 'lanes', '*', 'frames', '*.jsonl')) +
                      glob.glob(os.path.join(self.root, 'clock', '*.jsonl'))):
             if os.path.basename(path)[:10] >= today or self.offsets.get(path) != os.path.getsize(path):
                 continue
@@ -620,6 +678,7 @@ class Rollup:
                 self.analyze_rows(lane)
             if lane['kind'] in ('moqt', 'srt'):
                 self.tap_rows(lane)
+            self.frame_rows(lane)
         self.clock.prune()   # after the lanes, so a rebuild times every SRT PCR it reads
         now = time.time() if now is None else now
         if live:
@@ -655,7 +714,8 @@ class Rollup:
                        mbps=[None if x is None or x.get('bytes') is None else round(x['bytes'] * 8e-6, 3)
                              for x in slots],
                        d50=col('d50', 1), d99=col('d99', 1), e2e=col('e2e', 1), e2e_max=col('e2e_max', 1),
-                       lost=col('lost'), cc=col('cc'), gaps=col('gaps'), late={})
+                       lost=col('lost'), cc=col('cc'), gaps=col('gaps'), frames_lost=col('f_lost'),
+                       frames_corrupt=col('f_corrupt'), late={})
             for d in lane['buffers']:
                 out['late'][str(d)] = [None if x is None or 'late' not in x else x['late'].get(d) for x in slots]
             if name in self.ha_relays:
@@ -687,19 +747,26 @@ class Rollup:
                       lanes=self.lanes_meta(), views=[], sources=labels, clock=self.clock.latest(),
                       buffers=sorted({d for lane in self.spec['lanes'] for d in lane['buffers']}))
         seconds, events = {}, []
+        together = {}   # budget -> when the last of its lanes started
+        for v, s in self.views.items():
+            if s.first is not None:
+                d = self.view_meta[v][2]
+                together[d] = max(together.get(d, 0), s.first)
         for v, s in self.views.items():
             lane, kind, d = self.view_meta[v]
             wins = {}
             if s.first is not None:
-                for wname, length in WINDOWS:
-                    start = s.first if length is None else max(s.first, edge - length)
+                starts = {name: s.first if length is None else max(s.first, edge - length) for name, length in WINDOWS}
+                for wname, start in {**starts, 'together': together[d]}.items():
                     w = wins[wname] = availability(count(s, start, edge, srcs[lane]))
+                    w['frames'] = self.frames[lane].count(start, edge, union(srcs[lane]))
                     if any(a < edge and z > start for a, z in planned[lane]):
                         c = count(s, start, edge, union(srcs[lane] + planned[lane]))
                         c['planned'] = c.pop('source') - w['source']
                         w['without_planned'] = availability(c)
+                        c['frames'] = self.frames[lane].count(start, edge, union(srcs[lane] + planned[lane]))
             status['views'].append(dict(view=v, lane=lane, kind=kind, D=d, first=s.first, last=s.last,
-                                        windows=wins))
+                                        together=together.get(d), windows=wins))
             strip = [letter(x) for x in s.span(edge - 3600, edge)]
             for a, z in srcs[lane]:
                 for i in range(max(a, edge - 3600) - (edge - 3600), min(z, edge) - (edge - 3600)):
@@ -742,7 +809,8 @@ class Rollup:
                 d99=[r['d99'] for _, r in rows], d100=[r['d100'] for _, r in rows],
                 e2e=[round(r['e2e_sum'] / r['e2e_n'], 1) if r['e2e_n'] else None for _, r in rows],
                 e2e_max=[r['e2e_max'] for _, r in rows], untimed=[r['untimed'] for _, r in rows],
-                exits=[r['exits'] for _, r in rows])
+                exits=[r['exits'] for _, r in rows], frames_lost=[r['frames_lost'] for _, r in rows],
+                frames_corrupt=[r['frames_corrupt'] for _, r in rows])
         for name, data in (('status', status), ('seconds', dict(edge=edge, views=seconds)),
                            ('minutes', minutes), ('events', events)):
             tmp = os.path.join(out, f'{name}.json.tmp')

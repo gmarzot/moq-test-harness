@@ -8,7 +8,8 @@ two hosts' wall clocks are.
 send maps the source's PCR to the sender's wall clock as pub_media --timestamp-mapping does: a PCR's time is
 the PCR plus the least arrival-minus-PCR offset of the last 5 to 10 s, and the window starts over when the
 offset jumps by more than 1 s. Once a second it sends that offset; every --probe-s it sends a probe, which
-serve answers at once, and then the probe's four timestamps. serve writes DIR/<UTC date>.jsonl:
+serve answers at once, and then the probe's four timestamps. It also sends the source's frames for frames.py,
+which serve keeps in DIR/frames. serve writes DIR/<UTC date>.jsonl:
 
   {"type": "pcr", "wall": s, "pid": PID, "pcr": last PCR (27 MHz), "off_us": sender wall µs - PCR µs}
   {"type": "offset", "wall": s, "theta_ms": receiver clock - sender clock, "rtt_ms": round trip less the
@@ -26,13 +27,14 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(HERE, '..', 'contrib')]   # deployed beside tslib, or in the repo
+import frames  # noqa: E402
 import tslib  # noqa: E402
 
 TS = 188
 SO_TIMESTAMPNS = 35
 WINDOW_US = 5_000_000
 RESET_US = 1_000_000
-MAX_MSG = 512
+MAX_MSG = 1400
 
 
 def addr(spec):
@@ -90,7 +92,8 @@ def send(a):
     tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     tx.connect(addr(a.to))
     tx.setblocking(False)
-    clock = SourceClock()
+    clock, source = SourceClock(), frames.Source(int(time.time()))
+    video = tslib.Demux(on_frame=source.frame, frames=True, hashes=True)
     next_pcr = next_probe = time.monotonic()
     seq = 0
     while True:
@@ -99,6 +102,7 @@ def send(a):
             data, anc, _, _ = rx.recvmsg(65536, 64)
             t = tslib.timestamps_cmsg(anc) or time.time_ns()
             clock.feed(data, t // 1000)
+            video.feed(data, t)
         if tx in ready:
             try:
                 msg = tx.recv(MAX_MSG)
@@ -123,9 +127,10 @@ def send(a):
                 next_probe += a.probe_s
                 seq += 1
                 tx.send(json.dumps(dict(k='probe', id=seq, t1=time.time_ns())).encode())
+            for m in source.due(now):
+                tx.send(m)
         except OSError:
             pass  # the receiver is not up yet
-
 
 
 class Log:
@@ -144,7 +149,7 @@ class Log:
         self.f.write(json.dumps(row, separators=(',', ':')) + '\n')
 
 
-def handle(msg, t2, log):
+def handle(msg, t2, log, source=None):
     """The reply to send for one message, after logging what it carries; None when there is none."""
     try:
         m = json.loads(msg)
@@ -162,6 +167,8 @@ def handle(msg, t2, log):
         elif k == 'pcr':
             log.write(dict(type='pcr', wall=round(t2 / 1e9, 3), pid=int(m['pid']), pcr=int(m['pcr']),
                            off_us=int(m['off_us'])))
+        elif k == 'frames' and source is not None:
+            source.message(m, round(t2 / 1e9, 3))
     except (KeyError, TypeError, ValueError):
         pass
     return None
@@ -171,10 +178,10 @@ def serve(a):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.setsockopt(socket.SOL_SOCKET, SO_TIMESTAMPNS, 1)
     s.bind(('0.0.0.0', a.port))
-    log = Log(a.out)
+    log, source = Log(a.out), frames.SourceLog(Log(os.path.join(a.out, 'frames')))
     while True:
         msg, anc, _, peer = s.recvmsg(MAX_MSG, 64)
-        reply = handle(msg, tslib.timestamps_cmsg(anc) or time.time_ns(), log)
+        reply = handle(msg, tslib.timestamps_cmsg(anc) or time.time_ns(), log, source)
         if reply:
             s.sendto(reply, peer)
 

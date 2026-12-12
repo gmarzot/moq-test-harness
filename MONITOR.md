@@ -67,7 +67,16 @@ budget as a dashed line. A second of a view is errored when, in that second, it 
 - no data, or no report while the lane was running (down);
 - a continuity error (a lost TS packet);
 - a lost object or a missing group (relay and moqt lanes);
+- a lost video frame, or a corrupt one: not pixel exact (below);
 - a delay over L.
+
+With `clock_port` set, every video frame is compared with the one the source sent. `clock.py send` gives each
+source frame a number and a hash of its coded slices and sends them to the receiver, three times over. On every
+lane fed by the monitor's source, `frames.py` (the lane's tap) looks each frame up by its PTS. A frame is corrupt
+when it has a missing packet or another hash. It is also corrupt when it may be decoded from a lost or corrupt
+frame, which holds until the next key frame that is as sent. Equal slices decode to equal pixels, so nothing is
+decoded. A frame the list does not name within 12 s is counted as unchecked, not as errored. Only video is compared:
+audio and data are covered by the continuity check.
 
 A second with media but no delay (no source time, or no PCR mapping yet) is untimed: counted on the dashboard,
 not errored. Output gaps are counted, not errored: a gap in time is a delay, and a gap in the media is loss.
@@ -79,9 +88,11 @@ Availability is 1 − errored seconds ÷ observed seconds. Nines is −log10 of 
 errored second in n seconds, the dashboard shows the 95 % confidence bound log10(n / 3) instead (the rule of
 three): claiming five nines with no errored second takes about 300,000 s, or 3.5 days.
 
-The dashboard opens with these nines since the run began, one cell per budget: a row for lanes scored at their
-own budget, a row for lanes scored at every budget, each with its late, lost, continuity and down seconds and
-its worst latency over the last 5 minutes. A restart of the rollup keeps the count.
+The dashboard opens with these nines, one cell per budget, each counted from when the last of that budget's
+running lanes started, so its lanes compare over the same time. Adding or resuming a lane therefore starts the
+count again at its budgets; the history cards keep each lane's own count. There is a row for lanes scored at their
+own budget, a row for lanes scored at every budget, each with its late, lost, corrupt, continuity and down
+seconds, its lost and corrupt frames, and its worst latency over the last 5 minutes. A restart of the rollup keeps the count.
 
 Every delivery outage counts, short or planned. `moqbench monitor event` records why one happened:
 
@@ -100,11 +111,13 @@ The receiver needs a Python with aiomoqt (`python`) and, for SRT lanes, `srt-liv
 needs the same for its lanes, plus whatever `source` runs. `deploy` copies the scripts under `dir`, installs one
 systemd unit per process (`moqmon-<monitor>-rx-*` and `-tx-*`), restarts only the units whose scripts changed,
 and opens the lanes' UDP ports and `clock_port` where ufw is active. `cpus` pins every sender unit to those CPUs.
-On the receiver, a `moqt` lane's unit (sub_media, playout and tap) has `CPUWeight=300`, other lanes the default
-100, and the rollup and dashboard units 10, so a busy receiver starves the rollup before any lane.
+On the receiver, a `moqt` lane's unit (sub_media, playout and tap) has `CPUWeight=300`, a relay lane with a tap
+200, other lanes the default 100, and the rollup and dashboard units 10, so a busy receiver starves the rollup before any lane.
 
 Per lane, the receiver keeps `lanes/<lane>/data/<date>.jsonl` (sub_media rows, older days gzipped) and
-`lanes/<lane>/tap/<start>/` (tap and playout files per start), and `clock/<date>.jsonl` for the source clock. `rollup.py` scores them every 30 s into
+`lanes/<lane>/tap/<start>/` (tap and playout files per start), `lanes/<lane>/frames/<date>.jsonl` (each second's
+frames), and `clock/<date>.jsonl` for the source clock; `clock/frames/` lists the source's frames of the last two
+days. `rollup.py` scores them every 30 s into
 `www/data/`, keeps the last 5 minutes per lane in `www/data/live.json` (every 5 s, `--live`) for the
 dashboard's live section, and keeps its state in `state/`.
 A lane silent for 10 s is marked down (or no data) up to the edge; those marks stay provisional for 15 minutes,

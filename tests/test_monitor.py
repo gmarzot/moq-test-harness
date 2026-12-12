@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -19,6 +20,7 @@ sys.path.insert(0, str(ROOT / 'remote' / 'monitor'))
 
 from monitor import cli, deploy, spec  # noqa: E402
 import clock  # noqa: E402
+import frames  # noqa: E402
 import rollup  # noqa: E402
 
 SPEC = '''
@@ -213,9 +215,19 @@ class ScriptTest(unittest.TestCase):
                       tx['clock'])
         self.assertIn('--msfts-packets 348 --timestamp-mapping --cc-algo bbr', tx['moqt'])
         s = deploy.rx_lane_script(mon, 4, mon.lanes[4], '/home/u')
-        self.assertIn('sub_media moqt://a.example:4433 -N moqmon/t/pub --draft 18 --analyze', s)
+        self.assertIn('sub_media moqt://a.example:4433 -N moqmon/t/pub --draft 18 --ts-out udp://127.0.0.1:6040 --analyze', s)
         s = deploy.rx_lane_script(mon, 5, mon.lanes[5], '/home/u')
         self.assertIn('sub_media moqt://a.example:4433 moqt://b.example:4433 -N moqmon/t/pub --draft 18 --ha merge', s)
+        check = 'bin/frames.py --source /home/u/mon/clock/frames --log frames '
+        self.assertIn(check + '--udp out=127.0.0.1:6040', deploy.rx_lane_script(mon, 4, mon.lanes[4], '/home/u'))
+        self.assertIn(check + '--udp b500=', deploy.rx_lane_script(mon, 1, mon.lanes[1], '/home/u'))
+        self.assertIn(check + '--udp out=', deploy.rx_lane_script(mon, 3, mon.lanes[3], '/home/u'))
+        foreign = deploy.rx_lane_script(mon, 0, mon.lanes[0], '/home/u')       # not the monitor's source
+        self.assertNotIn('frames.py', foreign + deploy.rx_lane_script(self.mon, 3, self.mon.lanes[3], '/home/u'))
+        self.assertNotIn('--ts-out', foreign)
+        units = deploy.receiver_files(mon, '/home/u', 'u')[1]
+        self.assertIn('CPUWeight=200', units['moqmon-t-rx-via-a.service'])
+        self.assertNotIn('CPUWeight', units['moqmon-t-rx-relay-a.service'])
         files, units = deploy.receiver_files(mon, '/home/u', 'u')
         self.assertIn('/home/u/mon/bin/clock.py serve --port 4449 --out /home/u/mon/clock\n', files['run/rx-clock.sh'])
         self.assertIn('Nice=-5', units['moqmon-t-rx-clock.service'])
@@ -662,6 +674,34 @@ class RollupTest(RollupFixture):
         self.assertIsNone(c.source_us(100, pcr, (T0 + rollup.MAP_STALE_S + 5) * 1e6))
 
 
+    def test_a_lost_or_corrupt_frame_errors_its_second_at_every_budget(self):
+        self.rows('relay-a', [interval(T0 + i + 1.002) for i in range(30)])
+        log = clock.Log(str(self.root / 'lanes' / 'relay-a' / 'frames'))
+        for i in range(30):
+            log.write(dict(wall=T0 + i, frames=60, lost=2 if i == 5 else 0, corrupt=40 if i in (5, 6) else 0,
+                           unchecked=1 if i == 9 else 0, run=1, n=i))
+        (self.root / 'events.tsv').write_text(f'{T0 + 6}\t{T0 + 7}\trelay-a\trestart\tplanned\n')
+        out = self.run_rollup(T0 + 30 + rollup.EDGE_S)
+        for v in ('relay-a@200', 'relay-a@1000'):
+            w = self.view(out, v)
+            self.assertEqual((w['errored'], w['causes']['lost'], w['causes']['corrupt']), (2, 1, 2))
+            self.assertEqual(w['frames'], dict(frames=1800, lost=2, corrupt=80, unchecked=1))
+            self.assertEqual(w['without_planned']['frames'], dict(frames=1740, lost=2, corrupt=40, unchecked=1))
+        strip = out['seconds']['views']['relay-a@500']
+        self.assertEqual(strip[len(strip) - (out['seconds']['edge'] - T0):][4:8], '.LX.')
+        self.assertEqual(out['minutes']['lanes']['relay-a']['frames_corrupt'][0], 80)
+
+    def test_a_budgets_lanes_are_counted_from_when_the_last_one_started(self):
+        self.rows('relay-a', [interval(T0 + i + 1.002, e2e=600.0 if i in (5, 45) else 50.0) for i in range(60)])
+        self.tap('srt-500', 'out', [(T0 + i, 0) for i in range(40, 60)])
+        out = self.run_rollup(T0 + 60 + rollup.EDGE_S)
+        late = lambda view, window: (lambda w: (w['observed'], w['causes']['late']))(self.view(out, view, window))
+        self.assertEqual(late('relay-a@500', 'all'), (60, 2))
+        self.assertEqual(late('relay-a@500', 'together'), (20, 1))
+        self.assertEqual(late('relay-a@1000', 'together'), (60, 0))      # no other lane at this budget
+        self.assertEqual(self.view(out, 'srt-500@500', 'together')['observed'], 20)
+        self.assertEqual({v['together'] for v in out['status']['views'] if v['D'] == 500 and v['first']}, {T0 + 40})
+
     def test_a_paused_lane_is_listed_not_scored(self):
         spec_ = json.loads((self.root / 'monitor.json').read_text())
         spec_['paused'] = [dict(name='relay-b', kind='relay', buffers=list(spec.RELAY_BUFFERS), label='Relay B')]
@@ -807,6 +847,98 @@ class ClockTest(unittest.TestCase):
             rows = [json.loads(x) for x in Path(d, time.strftime('%Y-%m-%d', time.gmtime(T0)) + '.jsonl').read_text().splitlines()]
         self.assertEqual(rows, [dict(type='offset', wall=T0, theta_ms=7.0, rtt_ms=50.0),
                                 dict(type='pcr', wall=T0, pid=100, pcr=27, off_us=4)])
+
+
+class FramesTest(unittest.TestCase):
+    """60 frames a second, a key frame every 30, PTS 1500 apart."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.sent = [dict(pts=9000 + i * 1500, key=int(i % 30 == 0), hash=f'{i:016x}', broken=0) for i in range(240)]
+
+    def listed(self, sent=None):
+        """The list as serve writes it, every message arriving three times."""
+        shutil.rmtree(self.root / 'source', ignore_errors=True)
+        src, log = frames.Source(T0), frames.SourceLog(clock.Log(str(self.root / 'source')))
+        for r in sent or self.sent:
+            src.frame(r)
+        msgs = [m for t in (0, 1, 2, 7, 9) for m in src.due(t)]
+        for m in msgs:
+            self.assertLess(len(m), clock.MAX_MSG)
+            clock.handle(m, T0 * 10**9, None, log)
+        rows = [json.loads(x) for x in next((self.root / 'source').iterdir()).read_text().splitlines()]
+        self.assertEqual((len(msgs), [r['n'] for r in rows]), (3 * len(rows), list(range(0, len(self.sent), frames.BATCH))))
+        return frames.SourceList(str(self.root / 'source'))
+
+    def check(self, got, source=None, last=None):
+        """{second after T0: (received, lost, corrupt, unchecked)} for frames received as sent, 60 a second."""
+        c = frames.Check(source or self.listed(), clock.Log(str(self.root / 'lane')), last)
+        for r in got:
+            c.take(dict(r, t_last=T0 * 10**9 + 5_000_000 + (r['pts'] - 9000) // 1500 * 10**9 // 60))
+        c.poll((T0 + 3600) * 10**9)
+        c.close()
+        rows = [json.loads(x) for f in (self.root / 'lane').iterdir() for x in f.read_text().splitlines()]
+        return {r['wall'] - T0: (r['frames'], r['lost'], r['corrupt'], r['unchecked']) for r in rows}
+
+    def test_frames_as_sent(self):
+        self.assertEqual(self.check(self.sent), {s: (60, 0, 0, 0) for s in range(4)})
+
+    def test_a_changed_frame_is_corrupt_until_the_next_key_frame(self):
+        for bad in (dict(hash='0' * 15 + 'x'), dict(broken=1)):
+            with self.subTest(bad):
+                got = [dict(r, **bad) if i == 80 else r for i, r in enumerate(self.sent)]
+                self.assertEqual(self.check(got)[1], (60, 0, 10, 0))
+                shutil.rmtree(self.root / 'lane')
+
+    def test_lost_frames_are_spread_and_damage_the_rest_of_the_group(self):
+        out = self.check(self.sent[:50] + self.sent[130:])
+        self.assertEqual([out[s][1] for s in range(4)], [10, 60, 10, 0])
+        self.assertEqual([out[s][2] for s in (0, 2, 3)], [0, 20, 0])
+
+    def test_a_damaged_key_frame_heals_nothing(self):
+        got = [dict(r, broken=1) if i == 90 else r for i, r in enumerate(self.sent)]
+        self.assertEqual([v[2] for v in self.check(got).values()], [0, 30, 0, 0])
+
+    def test_pictures_shown_before_the_key_frame_stay_corrupt(self):
+        sent = [dict(r) for r in self.sent]
+        sent[120]['pts'], sent[121]['pts'], sent[122]['pts'] = (self.sent[i]['pts'] for i in (122, 120, 121))
+        got = [dict(r, broken=1) if i == 119 else r for i, r in enumerate(sent)]
+        self.assertEqual([v[2] for v in self.check(got, self.listed(sent)).values()], [0, 1, 2, 0])
+
+    def test_frames_sent_again_or_not_listed(self):
+        self.assertEqual(self.check(self.sent[:100] + self.sent[90:])[1], (60, 0, 0, 0))
+        shutil.rmtree(self.root / 'lane')
+        source = self.listed([dict(r, broken=int(i == 70)) for i, r in enumerate(self.sent)])
+        out = self.check([dict(r, pts=r['pts'] + 1) if i == 10 else r for i, r in enumerate(self.sent)], source)
+        self.assertEqual((out[0], out[1]), ((60, 1, 19, 1), (60, 0, 0, 1)))    # the moved PTS is lost and unlisted
+
+    def test_a_lane_starts_at_a_key_frame_and_a_restart_goes_on(self):
+        self.assertEqual(self.check(self.sent[10:90])[0][0], 30)
+        last = frames.last_row(str(self.root / 'lane'))
+        self.assertEqual(last, (T0, 89, (T0 + 2) * 10**9))
+        out = self.check(self.sent[130:], last=last)
+        self.assertEqual((out[2][1], out[2][2]), (40, 20))
+        self.assertIsNone(frames.last_row(str(self.root / 'none')))
+
+    def test_pts_wrap(self):
+        self.assertTrue(frames.before((1 << 33) - 1500, 0) and frames.before(0, 1500))
+        self.assertFalse(frames.before(0, (1 << 33) - 1500) or frames.before(5, 5))
+
+    def test_the_list_is_read_from_its_end_and_across_files(self):
+        log = clock.Log(str(self.root / 'source'))
+        row = lambda n, wall: dict(wall=wall, run=1, n=n, f=[[n, 1, 'h']])
+        for n in range(50):
+            log.write(row(n, T0))
+        with mock.patch.object(frames, 'TAIL', 300):
+            source = frames.SourceList(str(self.root / 'source'))
+        source.read()
+        self.assertTrue(0 < len(source.by_pts) < 10 and 49 in source.by_pts)
+        log.write(row(50, T0))
+        log.write(row(51, T0 + 86400))
+        source.read()
+        self.assertTrue(50 in source.by_pts and 51 in source.by_pts)
 
 
 class EventCommandTest(unittest.TestCase):
