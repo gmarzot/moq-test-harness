@@ -283,6 +283,7 @@ class Clock:
             pass
 
     def note_busy(self, wall, busy, why):
+        self.busy_seen = max(wall, getattr(self, 'busy_seen', 0))
         spans = self.__dict__.setdefault('busy', [])    # [start, last report, why, open]
         last = spans[-1] if spans else None
         if last and last[3] and wall - last[1] > BUSY_LAPSE_S:
@@ -294,6 +295,16 @@ class Clock:
             del spans[:-BUSY_KEEP]
         elif last and last[3]:
             last[1], last[3] = wall, False
+
+    def busy_now(self, now):
+        """The sender host's state for live.json: busy (with why and since) or quiet; None without recent reports."""
+        seen = getattr(self, 'busy_seen', None)
+        if seen is None or now - seen > BUSY_LAPSE_S:
+            return None
+        spans = getattr(self, 'busy', [])
+        if spans and spans[-1][3]:
+            return dict(busy=True, why=spans[-1][2], since=int(spans[-1][0]))
+        return dict(busy=False, since=int(spans[-1][1]) if spans else None)
 
     def busy_labels(self, now, lanes):
         """The busy spans as notes for the events list."""
@@ -768,7 +779,8 @@ class Rollup:
         by_name = {x['name']: x for x in self.spec['lanes']}
         by_name.update({x['name']: dict(x, paused=True) for x in self.spec.get('paused', [])})
         return [dict(name=x['name'], kind=x['kind'], label=x.get('label') or x['name'], detail=x.get('detail', ''),
-                     buffers=x['buffers'], **({'paused': True} if x.get('paused') else {}))
+                     buffers=x['buffers'], **({'paused': True} if x.get('paused') else {}),
+                     **({'baseline': x['baseline']} if x.get('baseline') else {}))
                 for x in (by_name[n] for n in self.spec.get('order') or by_name)]
 
     def live_data(self, now):
@@ -802,7 +814,7 @@ class Rollup:
                     ('t', 'rtt', 'mbps', 'lost', 'retrans', 'dropped', 'belated', 'ms_buf'))}
             lanes.append(out)
         return dict(generated=round(now, 1), monitor=self.spec.get('name'), run=self.spec.get('run') or {}, t=ts,
-                    lanes=lanes, meta=self.lanes_meta(), clock=self.clock.latest(),
+                    lanes=lanes, meta=self.lanes_meta(), clock=self.clock.latest(), sender=self.clock.busy_now(now),
                     buffers=sorted({d for lane in self.spec['lanes'] for d in lane['buffers']}))
 
     def write_live(self, now):

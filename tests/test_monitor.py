@@ -357,6 +357,9 @@ class ScriptTest(unittest.TestCase):
         self.assertIn('\nmkdir -p arrival\n', ha)
         units = deploy.sender_files(mon, '/srv', 'gm')[1]
         self.assertIn('CPUAffinity=6-7', units['moqmon-t-tx-busy.service'])
+        based = load(SPEC.replace('port = 4440\n', 'port = 4440\nbaseline = "moqt-repair"\n'))
+        self.assertEqual([x.get('baseline') for x in json.loads(deploy.monitor_json(based))['lanes']],
+                         [None, 'moqt-repair', None, None])
         bad = {
             'subgroups on a relay lane': PUB.replace('ha = "merge"\n', 'ha = "merge"\nsubgroup_ms = 100\n'),
             'a deadline on an srt lane': PUB.replace('rtt_ms = 60', 'rtt_ms = 60\ndeadline_ms = 500'),
@@ -364,6 +367,8 @@ class ScriptTest(unittest.TestCase):
             'a negative deadline': PUB.replace('ha = "merge"\n', 'ha = "merge"\ndeadline_ms = -1\n'),
             'busy without a clock link': SPEC.replace('cpus = "6-7"\n', 'cpus = "6-7"\nbusy = "true"\n'),
             'a lane named busy': SPEC.replace('name = "moqt"\n', 'name = "busy"\n'),
+            'a baseline of itself': SPEC.replace('port = 4440\n', 'port = 4440\nbaseline = "moqt"\n'),
+            'a baseline of no lane': SPEC.replace('port = 4440\n', 'port = 4440\nbaseline = "nope"\n'),
         }
         for why, text in bad.items():
             with self.subTest(why), self.assertRaises(spec.SpecError):
@@ -1123,6 +1128,24 @@ class LiveTest(RollupFixture):
     def live(self, r, now):
         r.step(now, full=False)
         return json.loads((self.root / 'www' / 'data' / 'live.json').read_text())
+
+    def test_the_sender_hosts_state_and_a_baseline_lane(self):
+        spec_ = json.loads((self.root / 'monitor.json').read_text())
+        spec_['lanes'][1]['baseline'] = 'srt-500'
+        (self.root / 'monitor.json').write_text(json.dumps(spec_))
+        self.tap('srt-500', 'out', [(T0 + i, 0) for i in range(400)])
+        d = self.root / 'clock'
+        d.mkdir(exist_ok=True)
+        r = rollup.Rollup(str(self.root))
+        self.assertIsNone(self.live(r, T0 + 10)['sender'])                                  # no report yet
+        (d / '2027-01-15.jsonl').write_text(json.dumps(dict(type='busy', wall=T0 + 60, busy=False, why='')) + '\n')
+        self.assertEqual(self.live(r, T0 + 70)['sender'], dict(busy=False, since=None))
+        with open(d / '2027-01-15.jsonl', 'a') as f:
+            f.write(json.dumps(dict(type='busy', wall=T0 + 120, busy=True, why='a bench')) + '\n')
+        out = self.live(r, T0 + 130)
+        self.assertEqual(out['sender'], dict(busy=True, why='a bench', since=T0 + 120))
+        self.assertIsNone(self.live(r, T0 + 120 + rollup.BUSY_LAPSE_S + 1)['sender'])       # reports stopped
+        self.assertEqual([m.get('baseline') for m in out['meta']], [None, 'srt-500', None])
 
     def test_live_json(self):
         ha = dict(mode='failover', relays=[dict(url='moqt://a:1', up=True, role='standby'),
