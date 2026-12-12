@@ -12,7 +12,7 @@
   --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink2: #666666; --grid: #e7e7e7; --axis: #c2c2c2;
   --border: rgba(11, 11, 11, .10); --wash: rgba(11, 11, 11, .04);
   --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600; --s5: #ee7fac; --s6: #008a17; --s7: #6a4ce2; --s8: #ec4647;
-  --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d; --hl: #2d2f8f; --hl-ink: #ffe45c;
+  --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d; --n9-bg: #ececec;
   --r1: #666666; --r2: #c2c2c2; --r3: #9c9c9c;
   --ok: #cfe8d6; --source: #d5d9de;
   --down: #5d6670; --nodata: #8e5bd1; --cc: #d1343a; --lost: #e8743b; --untimed: #d9a400; --late: #2a78d6; --corrupt: #c2358f;
@@ -23,7 +23,7 @@
   --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink2: #9c9c9c; --grid: #303030; --axis: #474747;
   --border: rgba(255, 255, 255, .10); --wash: rgba(255, 255, 255, .05);
   --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263;
-  --r1: #9c9c9c; --r2: #474747; --r3: #6e6e6e;
+  --r1: #9c9c9c; --r2: #474747; --r3: #6e6e6e; --n9-bg: #2e2e2e;
   --ok: #24452f; --source: #3a4048; --down: #8b949e; --nodata: #a97ff0; --cc: #f0545a; --lost: #f08f5a; --untimed: #e6bb2e; --late: #5a9cf0; --corrupt: #f06bc0;
 } }
 :root[data-theme="dark"] {
@@ -31,7 +31,7 @@
   --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink2: #9c9c9c; --grid: #303030; --axis: #474747;
   --border: rgba(255, 255, 255, .10); --wash: rgba(255, 255, 255, .05);
   --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263;
-  --r1: #9c9c9c; --r2: #474747; --r3: #6e6e6e;
+  --r1: #9c9c9c; --r2: #474747; --r3: #6e6e6e; --n9-bg: #2e2e2e;
   --ok: #24452f; --source: #3a4048; --down: #8b949e; --nodata: #a97ff0; --cc: #f0545a; --lost: #f08f5a; --untimed: #e6bb2e; --late: #5a9cf0; --corrupt: #f06bc0;
 }
 * { box-sizing: border-box; }
@@ -48,6 +48,13 @@ h1 .mon { color: var(--ink2); font-weight: 500; }
 select, button { background: var(--surface); color: var(--ink); border: 1px solid var(--border); border-radius: 7px; padding: 5px 9px; font: 13px var(--sans); cursor: pointer; }
 button:hover, select:hover { background: color-mix(in srgb, var(--surface) 90%, var(--ink)); }
 main { margin: 0 auto; padding: 16px 24px 40px; display: grid; gap: 28px; }
+.tabs { position: sticky; top: var(--hdr, 58px); z-index: 4; display: flex; gap: 2px; margin: 0 0 -14px;
+  background: color-mix(in srgb, var(--page) 88%, transparent); backdrop-filter: blur(8px); border-bottom: 1px solid var(--border); }
+.tabs a { padding: 8px 14px 7px; color: var(--ink2); text-decoration: none; font-size: 13px; font-weight: 600;
+  border-bottom: 2px solid transparent; margin-bottom: -1px; border-radius: 6px 6px 0 0; }
+.tabs a:hover { color: var(--ink); background: var(--wash); }
+.tabs a[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--ink); }
+.tab[hidden] { display: none; }
 section > h2 { font-size: 15px; font-weight: 650; margin: 0 0 2px; display: flex; align-items: center; gap: 8px; }
 section > .lede { color: var(--ink2); font-size: 12px; margin: 0 0 12px; }
 h3 { font-size: 13px; font-weight: 600; margin: 0; }
@@ -136,8 +143,8 @@ td.hot { font-weight: 650; }
 .bcell .bud small { font-size: 12px; font-weight: 400; color: var(--ink2); font-variant-numeric: tabular-nums; }
 .bline { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 10px; align-items: baseline;
   border-top: 1px solid var(--grid); padding-top: 6px; }
-.bline .n9 { font-size: 24px; font-weight: 650; letter-spacing: -.01em; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.bline .n9 mark { background: var(--hl); color: var(--hl-ink); border-radius: 6px; padding: 0 6px; }
+.bline .n9 { font-size: 26px; font-weight: 650; letter-spacing: -.01em; white-space: nowrap; }
+.bline .n9 mark { background: var(--n9-bg); color: var(--ink); border-radius: 6px; padding: 1px 8px; }
 .bline .n9 small { font-size: 12px; font-weight: 500; color: var(--ink2); margin-left: 3px; }
 .bline .facts { grid-column: 1 / -1; font-size: 12px; color: var(--ink2); display: flex; flex-wrap: wrap; gap: 0 10px;
   font-variant-numeric: tabular-nums; }
@@ -188,7 +195,14 @@ td.hot { font-weight: 650; }
     <p class="lede" id="board-sub">every second scored from the source to playout, since the run began</p>
     <div class="board" id="board-grid"></div>
   </section>
-  <section id="live">
+  <div id="tabs-at"></div>
+  <nav class="tabs" id="tabs" role="tablist" aria-label="Views">
+    <a href="#live" role="tab" data-tab="live">Live</a>
+    <a href="#transport" role="tab" data-tab="transport">Transport</a>
+    <a href="#history" role="tab" data-tab="history">History</a>
+    <a href="#events" role="tab" data-tab="events">Events</a>
+  </nav>
+  <section class="tab" id="tab-live" role="tabpanel">
     <h2><span class="pulse" id="pulse"></span>Live</h2>
     <p class="lede" id="live-sub">last 5 minutes, one point a second, refreshed every 5 s</p>
     <div class="stack">
@@ -203,6 +217,13 @@ td.hot { font-weight: 650; }
           <figure class="chart" data-chart="l-err"><figcaption><span class="t">Errors</span><span class="unit">per second: late at the budget, lost, corrupt, continuity</span></figcaption><div class="plot" id="l-err"></div></figure>
         </div>
       </div>
+    </div>
+  </section>
+
+  <section class="tab" id="tab-transport" role="tabpanel" hidden>
+    <h2>Transport</h2>
+    <p class="lede">last 5 minutes: SRT's receiver statistics, MoQT objects and relay failover, refreshed every 5 s</p>
+    <div class="stack">
       <div class="panel">
         <div class="phead"><h3>SRT transport</h3><span class="note">receiver statistics from srt-live-transmit</span></div>
         <div class="legend group-legend" id="srt-legend"></div>
@@ -231,7 +252,7 @@ td.hot { font-weight: 650; }
     </div>
   </section>
 
-  <section id="history">
+  <section class="tab" id="tab-history" role="tabpanel" hidden>
     <h2>History</h2>
     <p class="lede">availability at the selected budget, the time from the source to playout, scored second by second, refreshed every 30 s</p>
     <div class="stack">
@@ -245,7 +266,14 @@ td.hot { font-weight: 650; }
         <figure class="chart" data-chart="c-e2e"><figcaption><span class="t">End-to-end latency p50</span><span class="unit">ms, minute mean</span></figcaption><div class="plot" id="c-e2e"></div></figure>
         <figure class="chart" data-chart="c-e2emax"><figcaption><span class="t">End-to-end latency, worst</span><span class="unit">ms, minute max; dashed: the budget</span></figcaption><div class="plot" id="c-e2emax"></div></figure>
       </div>
-      <details class="panel"><summary class="phead"><h3 id="events-title">Errored stretches</h3><span class="note">outside source events</span></summary><div class="scroll" id="events"></div></details>
+    </div>
+  </section>
+
+  <section class="tab" id="tab-events" role="tabpanel" hidden>
+    <h2>Events</h2>
+    <p class="lede">errored stretches in the selected history range, and source, planned and noted events</p>
+    <div class="stack">
+      <details class="panel" open><summary class="phead"><h3 id="events-title">Errored stretches</h3><span class="note">outside source events</span></summary><div class="scroll" id="events"></div></details>
       <div class="panel"><div class="phead"><h3 id="sources-title">Source events</h3><span class="note" id="sources-note"></span></div><div class="scroll" id="sources"></div></div>
     </div>
   </section>
@@ -381,6 +409,7 @@ function options(holder, width, height, k = 1, hooks = {}, exp = false) {
 
 function plot(id, spec) {
   const el = $(id), fig = el.closest('figure');
+  if (!el.offsetParent) return;   // in a hidden tab: drawn when the tab opens
   let c = charts[id];
   const has = spec.xs.length && spec.series.some(s => s.data.some(v => v != null));
   if (!has) {
@@ -883,8 +912,27 @@ matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
 $('buf').addEventListener('change', () => { store.set('buf', $('buf').value); rerender(); });
 $('range').addEventListener('change', () => { store.set('range', $('range').value); renderHistory(); });
 $('range').value = store.get('range', '24h');
+const TABS = ['live', 'transport', 'history', 'events'];
+function headerHeight() {
+  const h = document.querySelector('header').offsetHeight;
+  document.documentElement.style.setProperty('--hdr', `${h}px`);
+  return h;
+}
+function showTab(name, scroll) {
+  const tab = TABS.includes(name) ? name : 'live';
+  for (const n of TABS) {
+    $(`tab-${n}`).hidden = n !== tab;
+    document.querySelector(`.tabs [data-tab="${n}"]`).setAttribute('aria-selected', String(n === tab));
+  }
+  // past the tab bar: start the new tab at its top, under the header
+  const top = $('tabs-at').offsetTop - headerHeight();
+  if (scroll && scrollY > top) scrollTo({top});
+  rerender();
+}
+addEventListener('hashchange', () => showTab(location.hash.slice(1), true));
+showTab(location.hash.slice(1), false);
 let resizing;
-window.addEventListener('resize', () => { clearTimeout(resizing); resizing = setTimeout(rerender, 150); });
+window.addEventListener('resize', () => { clearTimeout(resizing); resizing = setTimeout(() => { headerHeight(); rerender(); }, 150); });
 loadLive(); loadFull();
 setInterval(loadLive, 5000);
 setInterval(loadFull, 30000);

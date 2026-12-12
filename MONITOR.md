@@ -98,6 +98,10 @@ running lanes started, so its lanes compare over the same time. Adding or resumi
 count again at its budgets; the history cards keep each lane's own count. There is a row for lanes scored at their
 own budget, a row for lanes scored at every budget, each with its late, lost, corrupt, continuity and down
 seconds, its lost and corrupt frames, and its worst latency over the last 5 minutes. A restart of the rollup keeps the count.
+Below the nines are four tabs: Live (the last 5 minutes per lane), Transport (SRT statistics, MoQT delivery and
+relay failover), History (availability per lane, the last hour by the second, per-minute charts) and Events
+(errored stretches; source, planned and noted events). The open tab is part of the link: `#live`, `#transport`,
+`#history`, `#events`.
 
 Every delivery outage counts, short or planned. `moqbench monitor event` records why one happened:
 
