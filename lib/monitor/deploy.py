@@ -12,7 +12,7 @@ from contrib.lanes import REPAIR_HISTORY_S, srt_buffers
 
 ROOT = Path(__file__).resolve().parents[2]
 RX_HELPERS = ('remote/monitor/stamp.py', 'remote/monitor/rollup.py', 'remote/monitor/clock.py',
-              'remote/monitor/frames.py', 'remote/contrib/tslib.py', 'remote/contrib/tstap.py', 'remote/contrib/playout.py')
+              'remote/monitor/frames.py', 'remote/contrib/tslib.py', 'remote/contrib/tstap.py')
 TX_HELPERS = ('remote/monitor/udpfan.py', 'remote/monitor/clock.py', 'remote/monitor/frames.py',
               'remote/contrib/tslib.py')
 TAP_PORT0 = 6000      # receiver: lane i uses 127.0.0.1 ports TAP_PORT0 + 10 i ...
@@ -20,13 +20,12 @@ GAP_MS = 200          # an output gap this long is errored
 SUB_LOG = '--log-level warning'
 WATCHDOG_S = 30      # a relay listener this long without media in time resubscribes
 RETRY_S = 10         # a relay listener that ends sooner than WATCHDOG_S (no track yet) retries after this
-# Taps read kernel receive timestamps, so a late read costs nothing until the socket overflows. The moqt tap
-# wakes per datagram (playout paces one at a time) and a relay lane's subscriber writes in bursts, so those two
-# run at lane priority.
+# Taps read kernel receive timestamps, so a late read costs nothing until the socket overflows. A MoQT
+# subscriber writes in bursts, so the taps of moqt and relay lanes run at lane priority.
 LANE_NICE, TAP_NICE, BACKGROUND_NICE = -5, 15, 10
-# cgroup CPU weights (systemd default 100): a moqt lane's unit runs three processes, so it gets three shares, and
-# a relay lane with a tap two; rollup and web yield to every lane.
-MOQT_WEIGHT, RELAY_TAP_WEIGHT, BACKGROUND_WEIGHT = 300, 200, 10
+# cgroup CPU weights (systemd default 100): a lane with a subscriber and a tap gets two shares; rollup and
+# web yield to every lane.
+TAP_WEIGHT, BACKGROUND_WEIGHT = 200, 10
 
 
 def path(home, p):
@@ -94,9 +93,7 @@ def rx_lane_script(mon, i, lane, home):
         return head + run + (f'{tap} --udp out=127.0.0.1:{p0} {opts} &\n'
                              f'( {loop} ) &\nwait -n\nexit 1\n')
     if lane.kind == 'moqt':
-        p0, outs = tap_ports(i, lane)
-        taps = ' '.join(f'--udp b{b}=127.0.0.1:{p}' for b, p in outs.items())
-        play = ' '.join(f'--out {b}:127.0.0.1:{p}' for b, p in outs.items())
+        p0, _ = tap_ports(i, lane)
         repair = f' --repair {lane.repair_ms}' if lane.repair_ms else ''
         sub = (f'{py} -m aiomoqt.tools.sub_media -Q -p {lane.port} --cert tls/cert.pem --key tls/key.pem '
                f'-N {namespace(mon, lane)} --draft {lane.draft} --ts-out udp://127.0.0.1:{p0}{repair} '
@@ -104,8 +101,7 @@ def rx_lane_script(mon, i, lane, home):
         return head + (
             '[ -s tls/cert.pem ] || { mkdir -p tls && openssl req -x509 -newkey rsa:2048 -nodes -days 3650 '
             '-subj /CN=moqmon -keyout tls/key.pem -out tls/cert.pem 2>/dev/null; }\n' + run +
-            f'{tap} {taps} {opts} &\n'
-            f'{py} {d}/bin/playout.py --udp 127.0.0.1:{p0} {play} --log tap/$run/playout.jsonl &\n'
+            f'{tap} --udp out=127.0.0.1:{p0} {opts} &\n'
             f'( {again(sub)} | {py} {d}/bin/stamp.py data ) &\n'
             'wait -n\nexit 1\n')
     p0, _ = tap_ports(i, lane)
@@ -190,7 +186,7 @@ def monitor_json(mon, builds=None):
     def lane(x):
         d = dict(name=x.name, kind=x.kind, buffers=[x.budget_ms] if x.budget_ms else list(mon.budgets))
         if x.kind != 'relay':
-            d['tap'] = f'b{x.buffers[0]}' if x.kind == 'moqt' else 'out'
+            d['tap'] = 'out'
         d.update({k: v for k, v in (('label', x.label), ('detail', x.detail)) if v})
         return d
     return json.dumps(dict(name=mon.name, gap_ms=GAP_MS, budgets=list(mon.budgets), clock=mon.clock(),
@@ -221,7 +217,7 @@ def receiver_files(mon, home, user, builds=None):
     files = {f'bin/{Path(h).name}': (ROOT / h).read_text() for h in RX_HELPERS}
     files['www/index.html'] = (ROOT / 'remote/monitor/www/index.html').read_text()
     files['monitor.json'] = monitor_json(mon, builds)
-    uses = {'relay': ('stamp.py',), 'moqt': ('stamp.py', 'tstap.py', 'playout.py', 'tslib.py'),
+    uses = {'relay': ('stamp.py',), 'moqt': ('stamp.py', 'tstap.py', 'tslib.py'),
             'srt': ('tstap.py', 'tslib.py')}
     check = ('frames.py', 'clock.py', 'tstap.py', 'tslib.py')
     units = {}
@@ -230,7 +226,7 @@ def receiver_files(mon, home, user, builds=None):
         files[f'lanes/{lane.name}/.keep'] = ''
         helpers = sorted({*uses[lane.kind], *(check if checks_frames(mon, lane) else ())})
         deps = script + ''.join(files[f'bin/{h}'] for h in helpers)
-        weights = {'moqt': MOQT_WEIGHT, 'relay': RELAY_TAP_WEIGHT if checks_frames(mon, lane) else 0}
+        weights = {'moqt': TAP_WEIGHT, 'relay': TAP_WEIGHT if checks_frames(mon, lane) else 0}
         units[unit_name(mon, 'rx', lane.name)] = unit(f'moqbench monitor {mon.name}: {lane.name}', user,
                                                       f'{d}/lanes/{lane.name}', f'{d}/run/rx-{lane.name}.sh',
                                                       deps=deps, nice=LANE_NICE,

@@ -233,6 +233,15 @@ def lines_from(path, offset):
     return data[:end].decode(errors='replace').splitlines(), offset + end
 
 
+
+def run_tap(run, tap):
+    """The tap a run's files are named for: `tap`, else the run's only one (an older layout)."""
+    if os.path.exists(os.path.join(run, f'{tap}-sec.csv')):
+        return tap
+    found = glob.glob(os.path.join(run, '*-sec.csv'))
+    return os.path.basename(found[0])[:-len('-sec.csv')] if len(found) == 1 else tap
+
+
 class Clock:
     """The sender's source clock as the receiver sees it: the lowest-round-trip offset sample per minute, and
     the sender's PCR-to-wall mapping (clock.py)."""
@@ -470,10 +479,11 @@ class Rollup:
                 self.mark_row(('analyze', name), views, sec, {v: common | timed[v] for v in views})
 
     def tap_rows(self, lane):
-        name, kind, tap = lane['name'], lane['kind'], lane.get('tap') or 'out'
+        name, kind = lane['name'], lane['kind']
         views = self.lane_views(lane)
         mins, ring = self.minutes[name], self.live[name]
         for run in sorted(glob.glob(os.path.join(self.root, 'lanes', name, 'tap', '*'))):
+            tap = run_tap(run, lane.get('tap') or 'out')
             if kind == 'srt':
                 self.srt_rows(name, os.path.join(run, 'srt-rcv.json'))
                 self.srt_delays(lane, os.path.join(run, f'{tap}-pcr.csv'))
