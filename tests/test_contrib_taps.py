@@ -129,6 +129,27 @@ class Demux(unittest.TestCase):
         self.assertEqual(d.cc_errors, {})
         self.assertEqual(d.nulls, 50)
 
+    def test_daily_tap_goes_on_in_a_new_folder_each_utc_day(self):
+        data, meta = stream(50)
+        midnight = 1_800_057_600 * 10**9                       # a UTC day boundary
+        with tempfile.TemporaryDirectory() as d:
+            first = Path(d, '20270115T235959Z')
+            sink = tstap.Sink('out', str(first), True, False, 50, daily=True)
+            for i in range(0, len(data), 1316):
+                sink.take(data[i:i + 1316], midnight - 10**9 + (i // 1316) * 30_000_000)
+            sink.close()
+            second = Path(d, '20270116T000000Z')
+            self.assertEqual(sorted(p.name for p in Path(d).iterdir()), [first.name, second.name])
+            rows = {p: (p / 'out-pcr.csv').read_text().splitlines()[1:] for p in (first, second)}
+            self.assertTrue(rows[first] and rows[second])
+            times = [int(r.split(',')[2]) for p in (first, second) for r in rows[p]]
+            self.assertEqual(times, sorted(times))
+            self.assertTrue(all(int(r.split(',')[2]) < midnight for r in rows[first]))
+            self.assertEqual(len(times), len(meta))
+            secs = [int(r.split(',')[0]) for p in (first, second) for r in (p / 'out-sec.csv').read_text().splitlines()[1:]]
+            self.assertEqual(secs, [midnight // 10**9 - 1] + list(range(midnight // 10**9, secs[-1] + 1)))
+            self.assertTrue((first / 'out-summary.json').exists() and (second / 'out-summary.json').exists())
+
     def test_continuity_error_breaks_the_frame(self):
         data, _ = stream(10, drop=12)
         frames = []

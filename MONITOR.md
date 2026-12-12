@@ -30,7 +30,11 @@ copies each datagram to every `moqt` and `srt` lane's sender and to each `[[publ
 `publisher = "<name>"` subscribes to it through one or more of those relays. With the same objects on every
 relay, `ha = "merge"` keeps the first copy of each object from either path.
 
-A `moqt` lane with `repair_ms` runs `sub_media --repair` against a publisher that keeps 30 s of history.
+A `moqt` lane with `repair_ms` runs `sub_media --repair` against a publisher that keeps 30 s of history; a
+`[[publisher]]` always keeps it. `moqt` and `relay` lanes also take `deadline_ms` and `delivery_timeout_ms`
+(`sub_media --deadline`, `--delivery-timeout`), `log_level`, and `arrival_log = true` (`sub_media --arrival-log`,
+a file per start under `lanes/<lane>/arrival/`). A `moqt` lane or a `[[publisher]]` takes `subgroup_ms`
+(`pub_media --msfts-subgroup-ms`) and `log_level`.
 
 Any lane can carry a `label` (the dashboard's name for it; default: its `name`) and a one-line `detail`, such as
 what runs and which hop is the long one. The dashboard's run line shows the source, the monitor's optional
@@ -106,6 +110,10 @@ Every delivery outage counts, short or planned. `moqbench monitor event` records
 
 Seconds in both a source and a planned event are source.
 
+With `busy` set, the sender runs that command every minute (`clock.py busy`) and reports over the clock link;
+while it exits non-zero, the events list shows a note, labelled with its first output line, that the sender host
+was busy with other work. A note's seconds stay in.
+
 ## Hosts
 
 The receiver needs a Python with aiomoqt (`python`) and, for SRT lanes, `srt-live-transmit` (`srt`). The sender
@@ -114,9 +122,13 @@ systemd unit per process (`moqmon-<monitor>-rx-*` and `-tx-*`), restarts only th
 and opens the lanes' UDP ports and `clock_port` where ufw is active. `cpus` pins every sender unit to those CPUs.
 On the receiver, the unit of a `moqt` lane or of a relay lane with a tap (subscriber and tap) has `CPUWeight=200`,
 other lanes the default 100, and the rollup and dashboard units 10, so a busy receiver starves the rollup before any lane.
+Each lane's receiver (sub_media or srt-live-transmit) runs at nice -10 and its tap at +10, as do the rollup and
+dashboard: a tap stamps datagrams with their kernel receive time, so a late read costs nothing until its 8 MB
+socket buffer fills.
 
 Per lane, the receiver keeps `lanes/<lane>/data/<date>.jsonl` (sub_media rows, older days gzipped) and
-`lanes/<lane>/tap/<start>/` (tap files per start), `lanes/<lane>/frames/<date>.jsonl` (each second's
+`lanes/<lane>/tap/<start>/` (tap files per start, and per UTC day after the first: `<date>T000000Z`; the rollup
+gzips a folder's tap files once a newer one exists), `lanes/<lane>/frames/<date>.jsonl` (each second's
 frames), and `clock/<date>.jsonl` for the source clock; `clock/frames/` lists the source's frames of the last two
 days. `rollup.py` scores them every 30 s into
 `www/data/`, keeps the last 5 minutes per lane in `www/data/live.json` (every 5 s, `--live`) for the

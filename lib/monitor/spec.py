@@ -22,8 +22,12 @@ monitors/<name>.local.toml (or any path):
   source_stop = "docker rm -f src"       # optional: run after the source unit stops (a container outlives it)
   source_port = 5000
   mux_bps = 20000000
+  busy = "~/busy.sh"                     # optional: run every minute; while it exits non-zero, the dashboard notes
+                                         # the sender host as busy with other work, with its first output line
   [[publisher]]                          # the sender's source through relays: one pub_media, the same objects to each
   name = "pub"; url = ["moqt://a:4433", "moqt://b:4433"]; draft = 18; msfts_packets = 348; cc = "bbr"
+  subgroup_ms = 100                      # optional: pub_media --msfts-subgroup-ms (default: one subgroup per group)
+  log_level = "warning"                  # optional, publishers and moqt and relay lanes: --log-level
   [[lane]]                               # kind = relay: sub_media through a relay
   name = "relay-a"; kind = "relay"; url = "moqt://relay:4433"; namespace = "a/b"; draft = 18
   [[lane]]                               # a relay lane of a [[publisher]]: its namespace, through one of its relays
@@ -32,6 +36,10 @@ monitors/<name>.local.toml (or any path):
   name = "ha"; kind = "relay"; url = ["moqt://a:4433", "moqt://b:4433"]; ha = "failover"; namespace = "a/b"
   [[lane]]                               # kind = moqt: pub_media dials sub_media on the receiver
   name = "moqt"; kind = "moqt"; port = 4440; repair_ms = 0; msfts_packets = 348; cc = "bbr"
+  subgroup_ms = 100                      # moqt lanes, optional: as [[publisher]]; repair_ms also keeps FETCH history
+  deadline_ms = 500                      # moqt and relay lanes, optional: sub_media --deadline
+  delivery_timeout_ms = 500              # moqt and relay lanes, optional: sub_media --delivery-timeout
+  arrival_log = true                     # moqt and relay lanes, optional: sub_media --arrival-log under arrival/
   [[lane]]                               # kind = srt: an SRT caller to a listener on the receiver
   name = "srt-500"; kind = "srt"; port = 4442; latency_ms = 450; rtt_ms = 60
   budget_ms = 500                        # any lane, optional: scored at this budget only (default: every budget);
@@ -47,9 +55,10 @@ import tomllib
 
 KINDS = ('relay', 'moqt', 'srt')
 HA_MODES = ('merge', 'failover')
+LOG_LEVELS = ('trace', 'debug', 'info', 'warning', 'error')
 RELAY_BUFFERS = (100, 200, 300, 500, 1000)   # sub_media --analyze's playout buffers
 BUDGETS = (150, 200, 300, 500)
-RESERVED = ('source', 'fan', 'clock', 'rollup', 'web')   # unit names
+RESERVED = ('source', 'fan', 'clock', 'busy', 'rollup', 'web')   # unit names
 NAME = re.compile(r'^[a-z0-9][a-z0-9-]*$')
 TEXT_MAX = {'label': 48, 'detail': 120, 'path': 120}
 
@@ -72,6 +81,7 @@ class Host:
     source_port: int = 5000
     mux_bps: int = 20_000_000
     clock_port: int = 0
+    busy: str = ''
 
 
 @dataclass
@@ -81,6 +91,8 @@ class Publisher:
     draft: int = 18
     msfts_packets: int = 348
     cc: str = 'bbr'
+    subgroup_ms: int = 0
+    log_level: str = 'warning'
 
 
 @dataclass
@@ -103,6 +115,11 @@ class Lane:
     detail: str = ''
     publisher: str = ''
     paused: bool = False
+    subgroup_ms: int = 0
+    deadline_ms: int = 0
+    delivery_timeout_ms: int = 0
+    log_level: str = 'warning'
+    arrival_log: bool = False
 
 
 @dataclass
@@ -140,6 +157,16 @@ def host(d, role):
     if not h.address:
         h.address = h.ssh.rpartition('@')[2]
     return h
+
+
+def ms(where, key, v):
+    if not isinstance(v, int) or v < 0:
+        raise SpecError(f'{where}: {key} is ms, 0 or more')
+
+
+def log_level(where, v):
+    if v not in LOG_LEVELS:
+        raise SpecError(f'{where}: log_level is one of {", ".join(LOG_LEVELS)}')
 
 
 def text(where, key, v):
@@ -182,6 +209,15 @@ def lane(d):
         raise SpecError(f'lane {name}: budget_ms is positive ms')
     if not isinstance(ln.paused, bool):
         raise SpecError(f'lane {name}: paused is true or false')
+    for key in ('subgroup_ms', 'deadline_ms', 'delivery_timeout_ms', 'repair_ms'):
+        ms(f'lane {name}', key, getattr(ln, key))
+    log_level(f'lane {name}', ln.log_level)
+    if kind == 'srt' and (ln.deadline_ms or ln.delivery_timeout_ms or ln.repair_ms or ln.arrival_log
+                          or ln.log_level != 'warning'):
+        raise SpecError(f'lane {name}: deadline_ms, delivery_timeout_ms, repair_ms, arrival_log and log_level '
+                        'are sub_media options, for moqt and relay lanes')
+    if ln.subgroup_ms and kind != 'moqt':
+        raise SpecError(f'lane {name}: subgroup_ms is a sender option: on a moqt lane or a [[publisher]]')
     return ln
 
 
@@ -199,6 +235,8 @@ def publisher(d):
     pub = Publisher(**d)
     if not pub.url:
         raise SpecError(f'publisher {name}: needs url')
+    ms(f'publisher {name}', 'subgroup_ms', pub.subgroup_ms)
+    log_level(f'publisher {name}', pub.log_level)
     pub.url = urls(pub.url)
     return pub
 
@@ -245,6 +283,8 @@ def load(path):
     rx = host(d['receiver'], 'receiver')
     if rx.clock_port and (rx.clock_port in ports or not 0 < rx.clock_port < 65536):
         raise SpecError(f'{path}: clock_port is a UDP port no lane uses')
+    if sender is not None and sender.busy and not rx.clock_port:
+        raise SpecError(f'{path}: [sender] busy reports over the clock link: it needs [receiver] clock_port')
     scored = budgets(d.get('budgets', list(BUDGETS)))
     for x in lanes:
         if x.budget_ms and x.budget_ms not in scored:

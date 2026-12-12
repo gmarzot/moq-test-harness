@@ -6,12 +6,14 @@
 DIR/monitor.json (written by `moqbench monitor deploy`) lists the lanes, the budgets each is scored at,
 their display labels and the run (source, path, builds). Inputs:
   relay, moqt: lanes/<lane>/data/*.jsonl[.gz]  sub_media --analyze rows (-i 1), stamped with 'wall'
-  tap:         lanes/<lane>/tap/<run>/<tap>-sec.csv, -gaps.csv, -pcr.csv, for every lane monitor.json gives a
+  tap:         lanes/<lane>/tap/<run>/<tap>-sec.csv, -gaps.csv, -pcr.csv[.gz], for every lane monitor.json gives a
                tap (srt, moqt, a relay lane fed by the monitor's publisher); srt also srt-rcv.json
-               (srt-live-transmit -pf:json stats)
+               (srt-live-transmit -pf:json stats). A tap starts a new <run> each UTC day; once a newer one
+               exists, the older run's tap files are gzipped after they are read.
   all:         lanes/<lane>/frames/*.jsonl[.gz]  frames.py: each second's received, lost and corrupt video frames
   DIR/clock/*.jsonl[.gz]  clock.py serve: the receiver-minus-sender clock offset and the sender's
-               PCR-to-wall mapping of the source
+               PCR-to-wall mapping of the source; the sender host's busy spans, listed as notes with the
+               source events (their seconds stay in)
 DIR/events.tsv holds events, one a line, tab-separated: START END LANES LABEL [planned] (epoch seconds or
 ISO 8601 UTC, END - while open; LANES is * or a comma list). A source event's seconds are left out of
 availability and counted as source. A planned event's stay in; a window that holds one also gets
@@ -44,6 +46,7 @@ import math
 import os
 import pickle
 import re
+import shutil
 import sys
 import time
 
@@ -61,6 +64,9 @@ STATE_VERSION = 3
 PCR_WRAP_US = (1 << 33) * 300 / 27
 THETA_HOLD_MIN = 10     # a minute without an offset sample takes the newest of the 10 before it
 MAP_STALE_S = 120       # a PCR mapping older than this times nothing
+BUSY_LAPSE_S = 180      # a busy span with no report this long ended at its last one
+BUSY_KEEP = 200         # busy spans kept
+TAP_FILES = ('-sec.csv', '-gaps.csv', '-pcr.csv', '-frames.csv')
 PCR_SETTLE_S = 2        # a second's PCR delays are scored once PCRs this much newer have arrived
 LIVE_S = 300        # seconds kept per lane for live.json
 LIVE_EDGE_S = 2     # newest seconds left out of live.json while their rows arrive
@@ -236,9 +242,14 @@ def lines_from(path, offset):
 
 
 
+def tap_file(path):
+    """path, or its gzipped copy, or None."""
+    return next((p for p in (path, path + '.gz') if os.path.exists(p)), None)
+
+
 def run_tap(run, tap):
     """The tap a run's files are named for: `tap`, else the run's only one (an older layout)."""
-    if os.path.exists(os.path.join(run, f'{tap}-sec.csv')):
+    if tap_file(os.path.join(run, f'{tap}-sec.csv')):
         return tap
     found = glob.glob(os.path.join(run, '*-sec.csv'))
     return os.path.basename(found[0])[:-len('-sec.csv')] if len(found) == 1 else tap
@@ -266,8 +277,32 @@ class Clock:
                     return
                 self.walls.append(wall)
                 self.maps.append((int(row['pid']), int(row['pcr']), int(row['off_us'])))
+            elif row.get('type') == 'busy':
+                self.note_busy(wall, bool(row['busy']), str(row.get('why') or ''))
         except (KeyError, TypeError, ValueError):
             pass
+
+    def note_busy(self, wall, busy, why):
+        spans = self.__dict__.setdefault('busy', [])    # [start, last report, why, open]
+        last = spans[-1] if spans else None
+        if last and last[3] and wall - last[1] > BUSY_LAPSE_S:
+            last[3] = False
+        if busy and last and last[3]:
+            last[1] = wall
+        elif busy:
+            spans.append([wall, wall, why, True])
+            del spans[:-BUSY_KEEP]
+        elif last and last[3]:
+            last[1], last[3] = wall, False
+
+    def busy_labels(self, now, lanes):
+        """The busy spans as notes for the events list."""
+        out = []
+        for start, last, why, is_open in getattr(self, 'busy', []):
+            end = now if is_open and now - last <= BUSY_LAPSE_S else last
+            out.append(dict(start=int(start), end=int(math.ceil(end)), lanes=lanes,
+                            label=f'sender host busy: {why}' if why else 'sender host busy', note=True))
+        return out
 
     def prune(self):
         if self.walls and self.walls[0] < self.walls[-1] - self.KEEP_S:
@@ -506,10 +541,10 @@ class Rollup:
             if kind == 'srt':
                 self.srt_rows(name, os.path.join(run, 'srt-rcv.json'))
             if name in self.pcr_timed:
-                self.pcr_delays(lane, os.path.join(run, f'{tap}-pcr.csv'))
+                self.pcr_delays(lane, tap_file(os.path.join(run, f'{tap}-pcr.csv')))
             key = ('tap', name)
-            path = os.path.join(run, f'{tap}-sec.csv')
-            if os.path.exists(path):
+            path = tap_file(os.path.join(run, f'{tap}-sec.csv'))
+            if path:
                 lines, self.offsets[path] = lines_from(path, self.offsets.get(path, 0))
                 for r in csv.reader(lines):
                     if not r or not r[0].isdigit():
@@ -534,8 +569,8 @@ class Rollup:
                     if slot is not None:
                         slot.update(bytes=nbytes, cc=cc)
                         slot.setdefault('gaps', 0)
-            path = os.path.join(run, f'{tap}-gaps.csv')
-            if os.path.exists(path):
+            path = tap_file(os.path.join(run, f'{tap}-gaps.csv'))
+            if path:
                 lines, self.offsets[path] = lines_from(path, self.offsets.get(path, 0))
                 for r in csv.reader(lines):
                     if not r or not r[0].isdigit():
@@ -570,7 +605,7 @@ class Rollup:
 
     def pcr_delays(self, lane, path):
         """Each PCR's delay from the source to the tap; a second is scored once newer PCRs show it complete."""
-        if not os.path.exists(path):
+        if not path:
             return
         name = lane['name']
         pending = self.pcr_e2e[name]
@@ -666,11 +701,21 @@ class Rollup:
                      glob.glob(os.path.join(self.root, 'clock', '*.jsonl'))):
             if os.path.basename(path)[:10] >= today or self.offsets.get(path) != os.path.getsize(path):
                 continue
-            with open(path, 'rb') as src, gzip.open(path + '.gz', 'wb') as dst:
-                dst.write(src.read())
-            os.remove(path)
-            self.offsets.pop(path, None)
-            self.offsets[path + '.gz'] = 1
+            self.gzip(path)
+        for lane in self.spec['lanes']:
+            runs = sorted(glob.glob(os.path.join(self.root, 'lanes', lane['name'], 'tap', '*')))
+            for run in runs[:-1]:   # the tap has moved on to a newer run
+                for path in glob.glob(os.path.join(run, '*.csv')):
+                    # a partly read file waits; a .gz is read whole
+                    if path.endswith(TAP_FILES) and self.offsets.get(path) in (None, os.path.getsize(path)):
+                        self.gzip(path)
+
+    def gzip(self, path):
+        with open(path, 'rb') as src, gzip.open(path + '.gz', 'wb') as dst:
+            shutil.copyfileobj(src, dst, 1 << 20)
+        os.remove(path)
+        self.offsets.pop(path, None)
+        self.offsets[path + '.gz'] = 1
 
     def read_events(self, now):
         """(source, planned, labels) from events.tsv, the first two {lane: [(start, end)]}; an open event (END -)
@@ -773,6 +818,8 @@ class Rollup:
         os.makedirs(out, exist_ok=True)
         edge = int(now) - EDGE_S
         srcs, planned, labels = self.read_events(now)
+        labels = sorted(labels + self.clock.busy_labels(now, [x['name'] for x in self.spec['lanes']]),
+                        key=lambda e: e['start'])
         status = dict(generated=round(now, 1), monitor=self.spec.get('name'), run=self.spec.get('run') or {},
                       lanes=self.lanes_meta(), views=[], sources=labels, clock=self.clock.latest(),
                       buffers=sorted({d for lane in self.spec['lanes'] for d in lane['buffers']}))

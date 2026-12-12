@@ -17,12 +17,11 @@ TX_HELPERS = ('remote/monitor/udpfan.py', 'remote/monitor/clock.py', 'remote/mon
               'remote/contrib/tslib.py')
 TAP_PORT0 = 6000      # receiver: lane i uses 127.0.0.1 ports TAP_PORT0 + 10 i ...
 GAP_MS = 200          # an output gap this long is errored
-SUB_LOG = '--log-level warning'
 WATCHDOG_S = 30      # a relay listener this long without media in time resubscribes
 RETRY_S = 10         # a relay listener that ends sooner than WATCHDOG_S (no track yet) retries after this
-# Taps read kernel receive timestamps, so a late read costs nothing until the socket overflows. A MoQT
-# subscriber writes in bursts, so the taps of moqt and relay lanes run at lane priority.
-LANE_NICE, TAP_NICE, BACKGROUND_NICE = -5, 15, 10
+# Receivers run ahead of everything else. Taps read kernel receive timestamps into 8 MB socket buffers, so
+# a late read costs nothing until a buffer overflows.
+LANE_NICE, TAP_NICE, BACKGROUND_NICE = -10, 10, 10
 # cgroup CPU weights (systemd default 100): a lane with a subscriber and a tap gets two shares; rollup and
 # web yield to every lane.
 TAP_WEIGHT, BACKGROUND_WEIGHT = 200, 10
@@ -69,23 +68,33 @@ def checks_frames(mon, lane):
     return mon.clock() and (lane.kind != 'relay' or bool(lane.publisher))
 
 
+def sub_options(lane):
+    """sub_media's repair, playout and logging options for a moqt or relay lane."""
+    out = ''.join(f' --{flag} {v}' for flag, v in (('repair', lane.repair_ms), ('deadline', lane.deadline_ms),
+                                                    ('delivery-timeout', lane.delivery_timeout_ms)) if v)
+    if lane.arrival_log:
+        out += ' --arrival-log arrival/$(date -u +%Y%m%dT%H%M%SZ).jsonl'
+    return out + f' --log-level {lane.log_level}'
+
+
 def rx_lane_script(mon, i, lane, home):
     rx = mon.receiver
     d, py = path(home, rx.dir), path(home, rx.python)
     tap = (f'{py} {d}/bin/frames.py --source {d}/clock/frames --log frames' if checks_frames(mon, lane)
            else f'{py} {d}/bin/tstap.py')
-    opts = f'--clock real --gap-ms {GAP_MS} --out tap/$run'
+    tap = f'nice -n {TAP_NICE - LANE_NICE} {tap}'
+    opts = f'--clock real --daily --gap-ms {GAP_MS} --out tap/$run'
     run = 'run=$(date -u +%Y%m%dT%H%M%SZ); mkdir -p tap/$run\n'
     head = f'#!/bin/bash\nset -u\ncd {d}/lanes/{lane.name}\n'
+    if lane.arrival_log:
+        head += 'mkdir -p arrival\n'
     if lane.kind == 'relay':
         urls = ' '.join(lane.url) if isinstance(lane.url, list) else lane.url
         ha = f' --ha {lane.ha}' if lane.ha else ''
-        repair = f' --repair {lane.repair_ms}' if lane.repair_ms else ''
         p0, _ = tap_ports(i, lane)
         ts = f' --ts-out udp://127.0.0.1:{p0}' if checks_frames(mon, lane) else ''
         sub = (f'{py} -m aiomoqt.tools.sub_media {urls} -N {shlex.quote(relay_namespace(mon, lane))} '
-               f'--draft {lane.draft}{ha}'
-               f'{repair}{ts} --analyze -i 1 --report - -t 0 {SUB_LOG}')
+               f'--draft {lane.draft}{ha}{ts} --analyze -i 1 --report - -t 0{sub_options(lane)}')
         loop = (f'while :; do s=$SECONDS; {py} {d}/bin/stamp.py data --watchdog {WATCHDOG_S} -- {sub}; '
                 f'[ $((SECONDS - s)) -ge {WATCHDOG_S} ] && sleep 1 || sleep {RETRY_S}; done')
         if not ts:
@@ -94,10 +103,9 @@ def rx_lane_script(mon, i, lane, home):
                              f'( {loop} ) &\nwait -n\nexit 1\n')
     if lane.kind == 'moqt':
         p0, _ = tap_ports(i, lane)
-        repair = f' --repair {lane.repair_ms}' if lane.repair_ms else ''
         sub = (f'{py} -m aiomoqt.tools.sub_media -Q -p {lane.port} --cert tls/cert.pem --key tls/key.pem '
-               f'-N {namespace(mon, lane)} --draft {lane.draft} --ts-out udp://127.0.0.1:{p0}{repair} '
-               f'--analyze -i 1 --report - -t 0 {SUB_LOG}')
+               f'-N {namespace(mon, lane)} --draft {lane.draft} --ts-out udp://127.0.0.1:{p0} '
+               f'--analyze -i 1 --report - -t 0{sub_options(lane)}')
         return head + (
             '[ -s tls/cert.pem ] || { mkdir -p tls && openssl req -x509 -newkey rsa:2048 -nodes -days 3650 '
             '-subj /CN=moqmon -keyout tls/key.pem -out tls/cert.pem 2>/dev/null; }\n' + run +
@@ -112,7 +120,7 @@ def rx_lane_script(mon, i, lane, home):
               f'"srt://:{lane.port}?mode=listener&latency={lane.latency_ms}&lossmaxttl=32&fc={fc}&rcvbuf={buf}" '
               f'"udp://127.0.0.1:{p0}"')
     return head + run + (
-        f'nice -n {TAP_NICE} {tap} --udp out=127.0.0.1:{p0} {opts} &\n'
+        f'{tap} --udp out=127.0.0.1:{p0} {opts} &\n'
         f'( while :; do {listen}; sleep 1; done ) &\n'
         'wait -n\nexit 1\n')
 
@@ -127,22 +135,26 @@ def tx_scripts(mon, home):
            'fan': head + f'exec {py} {d}/bin/udpfan.py 127.0.0.1:{tx.source_port} ' +
                   ' '.join(f'127.0.0.1:{tx.source_port + 1 + k}' for k in range(len(feeds))) + '\n'}
     history = f'--fetch-history {REPAIR_HISTORY_S * tx.mux_bps // 8}'
+    if tx.busy:
+        out['busy'] = head + (f'exec {py} {d}/bin/clock.py busy --cmd {shlex.quote(tx.busy)} '
+                              f'--to {rx.address}:{rx.clock_port}\n')
     for k, (name, kind, lane) in enumerate(feeds):
         src = tx.source_port + 1 + k
+        sub = f' --msfts-subgroup-ms {lane.subgroup_ms}' if kind in ('publisher', 'moqt') and lane.subgroup_ms else ''
         if kind == 'clock':
             cmd = (f'exec {py} {d}/bin/clock.py send --udp 127.0.0.1:{src} '
                    f'--to {rx.address}:{rx.clock_port}')
         elif kind == 'publisher':
             cmd = (f'exec {py} -m aiomoqt.tools.pub_media {" ".join(lane.url)} --pub-both --draft {lane.draft} '
                    f'-N {namespace(mon, lane)} --ts udp://@127.0.0.1:{src} --msfts --msfts-packets '
-                   f'{lane.msfts_packets} --timestamp-mapping {history} --cc-algo {lane.cc} --keepalive 10 '
-                   f'--reconnect -t 0 {SUB_LOG}')
+                   f'{lane.msfts_packets}{sub} --timestamp-mapping {history} --cc-algo {lane.cc} --keepalive 10 '
+                   f'--reconnect -t 0 --log-level {lane.log_level}')
         elif kind == 'moqt':
             hist = f' {history}' if lane.repair_ms else ''
             cmd = (f'exec {py} -m aiomoqt.tools.pub_media moqt://{rx.address}:{lane.port} -k --pub-ns '
                    f'--draft {lane.draft} -N {namespace(mon, lane)} --ts udp://@127.0.0.1:{src} --msfts '
-                   f'--msfts-packets {lane.msfts_packets} --timestamp-mapping{hist} --cc-algo {lane.cc} '
-                   f'--keepalive 10 --reconnect -t 0 {SUB_LOG}')
+                   f'--msfts-packets {lane.msfts_packets}{sub} --timestamp-mapping{hist} --cc-algo {lane.cc} '
+                   f'--keepalive 10 --reconnect -t 0 --log-level {lane.log_level}')
         else:
             fc, buf = srt_buffers(lane.latency_ms, lane.rtt_ms, tx.mux_bps)
             pps = int(tx.mux_bps / 8 / 1316)
@@ -259,8 +271,8 @@ def sender_files(mon, home, user):
     units = {}
     for name, text in tx_scripts(mon, home).items():
         files[f'run/tx-{name}.sh'] = text
-        deps = text + {'fan': files['bin/udpfan.py'],
-                       'clock': files['bin/clock.py'] + files['bin/frames.py'] + files['bin/tslib.py']}.get(name, '')
+        clock = files['bin/clock.py'] + files['bin/frames.py'] + files['bin/tslib.py']
+        deps = text + {'fan': files['bin/udpfan.py'], 'clock': clock, 'busy': clock}.get(name, '')
         units[unit_name(mon, 'tx', name)] = unit(f'moqbench monitor {mon.name}: send {name}', user, d,
                                                  f'{d}/run/tx-{name}.sh', tx.cpus, deps=deps,
                                                  stop=tx.source_stop if name == 'source' else '')

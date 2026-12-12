@@ -790,11 +790,12 @@ function renderEvents() {
   $('events').innerHTML = ev.length ? `<table><thead><tr><th>Start (UTC)</th><th>Lane</th><th class="n">Seconds</th><th>Causes</th></tr></thead><tbody>${
     ev.map(e => { const l = e.view.split('@')[0]; return `<tr><td>${utc(e.start)}</td><td><span class="swatch" style="background:${laneColor(l)}"></span> ${esc(lab(l))}</td><td class="n">${e.seconds}</td><td>${e.causes.join(', ')}</td></tr>`; }).join('')}</tbody></table>`
     : '<div class="empty">No errored second in this range.</div>';
-  const src = data.status.sources || [], anyPlanned = src.some(s => s.planned);
+  const src = data.status.sources || [], anyPlanned = src.some(s => s.planned), anyNote = src.some(s => s.note);
   $('sources-title').textContent = anyPlanned ? 'Source and planned events' : 'Source events';
-  $('sources-note').textContent = anyPlanned ? 'planned ones stay in availability; the others are left out' : '';
+  $('sources-note').textContent = anyPlanned || anyNote
+    ? `${anyPlanned && anyNote ? 'planned ones and notes' : anyPlanned ? 'planned ones' : 'notes'} stay in availability; the others are left out` : '';
   $('sources').innerHTML = src.length ? `<table><thead><tr><th>Start (UTC)</th><th>End</th><th>Lanes</th><th>Label</th></tr></thead><tbody>${
-    src.slice().reverse().map(s => `<tr><td>${utc(s.start)}</td><td>${utc(s.end)}</td><td>${esc(s.lanes.map(lab).join(', '))}</td><td>${s.planned ? '<span class="chip">planned</span> ' : ''}${esc(s.label)}</td></tr>`).join('')}</tbody></table>`
+    src.slice().reverse().map(s => `<tr><td>${utc(s.start)}</td><td>${utc(s.end)}</td><td>${esc(s.lanes.map(lab).join(', '))}</td><td>${s.planned ? '<span class="chip">planned</span> ' : s.note ? '<span class="chip">note</span> ' : ''}${esc(s.label)}</td></tr>`).join('')}</tbody></table>`
     : '<div class="empty">None recorded. Their seconds are left out of availability.</div>';
 }
 
