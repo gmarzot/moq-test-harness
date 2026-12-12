@@ -182,10 +182,11 @@ def run_info(mon, builds=None):
 
 def monitor_json(mon, builds=None):
     """The rollup's spec: a lane is scored at its budget_ms, else at every budget; `tap` names the receiver
-    tap of a moqt or srt lane. Paused lanes are listed apart and `order` keeps the spec's order of all lanes."""
+    tap of a moqt or srt lane, or of a relay lane fed by the monitor's publisher. Paused lanes are listed apart
+    and `order` keeps the spec's order of all lanes."""
     def lane(x):
         d = dict(name=x.name, kind=x.kind, buffers=[x.budget_ms] if x.budget_ms else list(mon.budgets))
-        if x.kind != 'relay':
+        if x.kind != 'relay' or checks_frames(mon, x):
             d['tap'] = 'out'
         d.update({k: v for k, v in (('label', x.label), ('detail', x.detail)) if v})
         return d
