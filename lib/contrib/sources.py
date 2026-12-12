@@ -2,7 +2,8 @@
 
 The primary tier is 1080p25 MPEG-2 at 17 Mb/s with MPEG-1 Layer II audio in a 20 Mb/s null-padded
 multiplex: 1 s closed GOP, PAT/PMT every 100 ms, PCR every 20 ms. The H.264 tier has the same
-structure for lanes that repackage H.264 (LOC).
+structure for lanes that repackage H.264 (LOC). The 30 fps H.264 tiers have a 2 s GOP at the bitrates
+of 720p and 1080p distribution video.
 
 A file source is a recorded TS a suite declares by name, file and sha256. It is never encoded: it
 must already be in the sources folder with that digest. It plays once from a scheduled anchor on
@@ -31,17 +32,19 @@ class Tier:
     video_k: int
     mux_bps: int
     audio: str = 'mp2'
+    fps: int = 25
+    gop: int = 25
 
     def ffmpeg_args(self, seconds):
         """FFmpeg arguments that write the tier for `seconds` to stdout as MPEG-TS."""
         v = (['-c:v', 'mpeg2video'] if self.codec == 'mpeg2v'
              else ['-c:v', 'libx264', '-preset', 'veryfast', '-x264-params', 'nal-hrd=cbr:force-cfr=1',
-                   '-keyint_min', '25', '-sc_threshold', '0'])
+                   '-keyint_min', str(self.gop), '-sc_threshold', '0'])
         a = ['-c:a', 'mp2', '-b:a', '192k'] if self.audio == 'mp2' else ['-c:a', 'aac', '-b:a', '192k']
-        return ['-hide_banner', '-nostdin', '-f', 'lavfi', '-i', f'testsrc2=size={self.size}:rate=25',
+        return ['-hide_banner', '-nostdin', '-f', 'lavfi', '-i', f'testsrc2=size={self.size}:rate={self.fps}',
                 '-f', 'lavfi', '-i', 'sine=f=1000:sample_rate=48000', '-t', str(int(seconds)), *v,
                 '-b:v', f'{self.video_k}k', '-maxrate', f'{self.video_k}k', '-minrate', f'{self.video_k}k',
-                '-bufsize', '6000k', '-g', '25', '-bf', '0', *a, '-muxrate', str(self.mux_bps),
+                '-bufsize', '6000k', '-g', str(self.gop), '-bf', '0', *a, '-muxrate', str(self.mux_bps),
                 '-mpegts_service_id', '1', '-pat_period', '0.1', '-pcr_period', '20', '-f', 'mpegts']
 
     @property
@@ -58,6 +61,8 @@ TIERS = {t.name: t for t in (
     Tier('mpeg2-8m', 'mpeg2v', '1280x720', 6500, 8_000_000),
     Tier('mpeg2-40m', 'mpeg2v', '1920x1080', 36000, 40_000_000),
     Tier('h264-20m', 'h264', '1920x1080', 17000, 20_000_000, audio='aac'),
+    Tier('h264-720p30', 'h264', '1280x720', 1800, 2_200_000, audio='aac', fps=30, gop=60),
+    Tier('h264-1080p30', 'h264', '1920x1080', 3700, 4_300_000, audio='aac', fps=30, gop=60),
 )}
 
 
