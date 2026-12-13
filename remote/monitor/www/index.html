@@ -12,7 +12,7 @@
   --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink2: #666666; --grid: #e7e7e7; --axis: #c2c2c2;
   --border: rgba(11, 11, 11, .10); --wash: rgba(11, 11, 11, .04);
   --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600; --s5: #ee7fac; --s6: #008a17; --s7: #6a4ce2; --s8: #ec4647;
-  --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d; --hl: #2d2f8f; --hl-ink: #ffe45c;
+  --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d; --n9-bg: #ececec;
   --r1: #666666; --r2: #c2c2c2; --r3: #9c9c9c;
   --ok: #cfe8d6; --source: #d5d9de;
   --down: #5d6670; --nodata: #8e5bd1; --cc: #d1343a; --lost: #e8743b; --untimed: #d9a400; --late: #2a78d6; --corrupt: #c2358f;
@@ -23,7 +23,7 @@
   --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink2: #9c9c9c; --grid: #303030; --axis: #474747;
   --border: rgba(255, 255, 255, .10); --wash: rgba(255, 255, 255, .05);
   --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263;
-  --r1: #9c9c9c; --r2: #474747; --r3: #6e6e6e;
+  --r1: #9c9c9c; --r2: #474747; --r3: #6e6e6e; --n9-bg: #2e2e2e;
   --ok: #24452f; --source: #3a4048; --down: #8b949e; --nodata: #a97ff0; --cc: #f0545a; --lost: #f08f5a; --untimed: #e6bb2e; --late: #5a9cf0; --corrupt: #f06bc0;
 } }
 :root[data-theme="dark"] {
@@ -31,7 +31,7 @@
   --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink2: #9c9c9c; --grid: #303030; --axis: #474747;
   --border: rgba(255, 255, 255, .10); --wash: rgba(255, 255, 255, .05);
   --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05; --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263;
-  --r1: #9c9c9c; --r2: #474747; --r3: #6e6e6e;
+  --r1: #9c9c9c; --r2: #474747; --r3: #6e6e6e; --n9-bg: #2e2e2e;
   --ok: #24452f; --source: #3a4048; --down: #8b949e; --nodata: #a97ff0; --cc: #f0545a; --lost: #f08f5a; --untimed: #e6bb2e; --late: #5a9cf0; --corrupt: #f06bc0;
 }
 * { box-sizing: border-box; }
@@ -48,6 +48,13 @@ h1 .mon { color: var(--ink2); font-weight: 500; }
 select, button { background: var(--surface); color: var(--ink); border: 1px solid var(--border); border-radius: 7px; padding: 5px 9px; font: 13px var(--sans); cursor: pointer; }
 button:hover, select:hover { background: color-mix(in srgb, var(--surface) 90%, var(--ink)); }
 main { margin: 0 auto; padding: 16px 24px 40px; display: grid; gap: 28px; }
+.tabs { position: sticky; top: var(--hdr, 58px); z-index: 4; display: flex; gap: 2px; margin: 0 0 -14px;
+  background: color-mix(in srgb, var(--page) 88%, transparent); backdrop-filter: blur(8px); border-bottom: 1px solid var(--border); }
+.tabs a { padding: 8px 14px 7px; color: var(--ink2); text-decoration: none; font-size: 13px; font-weight: 600;
+  border-bottom: 2px solid transparent; margin-bottom: -1px; border-radius: 6px 6px 0 0; }
+.tabs a:hover { color: var(--ink); background: var(--wash); }
+.tabs a[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--ink); }
+.tab[hidden] { display: none; }
 section > h2 { font-size: 15px; font-weight: 650; margin: 0 0 2px; display: flex; align-items: center; gap: 8px; }
 section > .lede { color: var(--ink2); font-size: 12px; margin: 0 0 12px; }
 h3 { font-size: 13px; font-weight: 600; margin: 0; }
@@ -72,6 +79,11 @@ details.panel[open] > summary h3::before { content: '▾ '; }
 .tile { padding: 12px 14px 10px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; align-content: start; }
 .tile .desc, .card .desc { margin-top: -4px; }
 .tile .top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.tiles > .row-start { grid-column-start: 1; }
+.tile .base { font-size: 12px; color: var(--ink2); border-top: 1px solid var(--grid); padding-top: 6px; display: flex; flex-wrap: wrap; gap: 0 6px; align-items: center; }
+.tile .base b { color: var(--ink); font-weight: 650; }
+.linkish { background: none; border: 0; padding: 0; color: var(--ink); text-decoration: underline; font: inherit; cursor: pointer; }
+#baseline-panel { scroll-margin-top: calc(var(--hdr, 58px) + 48px); }
 .name { font-weight: 650; display: flex; align-items: center; gap: 7px; min-width: 0; }
 .name span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .desc { font-size: 12px; color: var(--ink2); line-height: 1.35; overflow-wrap: break-word; }
@@ -136,8 +148,8 @@ td.hot { font-weight: 650; }
 .bcell .bud small { font-size: 12px; font-weight: 400; color: var(--ink2); font-variant-numeric: tabular-nums; }
 .bline { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 10px; align-items: baseline;
   border-top: 1px solid var(--grid); padding-top: 6px; }
-.bline .n9 { font-size: 24px; font-weight: 650; letter-spacing: -.01em; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.bline .n9 mark { background: var(--hl); color: var(--hl-ink); border-radius: 6px; padding: 0 6px; }
+.bline .n9 { font-size: 26px; font-weight: 650; letter-spacing: -.01em; white-space: nowrap; }
+.bline .n9 mark { background: var(--n9-bg); color: var(--ink); border-radius: 6px; padding: 1px 8px; }
 .bline .n9 small { font-size: 12px; font-weight: 500; color: var(--ink2); margin-left: 3px; }
 .bline .facts { grid-column: 1 / -1; font-size: 12px; color: var(--ink2); display: flex; flex-wrap: wrap; gap: 0 10px;
   font-variant-numeric: tabular-nums; }
@@ -188,7 +200,14 @@ td.hot { font-weight: 650; }
     <p class="lede" id="board-sub">every second scored from the source to playout, since the run began</p>
     <div class="board" id="board-grid"></div>
   </section>
-  <section id="live">
+  <div id="tabs-at"></div>
+  <nav class="tabs" id="tabs" role="tablist" aria-label="Views">
+    <a href="#live" role="tab" data-tab="live">Live</a>
+    <a href="#transport" role="tab" data-tab="transport">Transport</a>
+    <a href="#history" role="tab" data-tab="history">History</a>
+    <a href="#events" role="tab" data-tab="events">Events</a>
+  </nav>
+  <section class="tab" id="tab-live" role="tabpanel">
     <h2><span class="pulse" id="pulse"></span>Live</h2>
     <p class="lede" id="live-sub">last 5 minutes, one point a second, refreshed every 5 s</p>
     <div class="stack">
@@ -203,6 +222,15 @@ td.hot { font-weight: 650; }
           <figure class="chart" data-chart="l-err"><figcaption><span class="t">Errors</span><span class="unit">per second: late at the budget, lost, corrupt, continuity</span></figcaption><div class="plot" id="l-err"></div></figure>
         </div>
       </div>
+      <details class="panel" id="baseline-panel" hidden><summary class="phead"><h3>Reference lanes</h3><span class="note">kept as a baseline, apart from the main comparison</span></summary>
+        <div class="tiles" id="baseline-tiles" style="margin-top:10px"></div></details>
+    </div>
+  </section>
+
+  <section class="tab" id="tab-transport" role="tabpanel" hidden>
+    <h2>Transport</h2>
+    <p class="lede">last 5 minutes: SRT's receiver statistics, MoQT objects and relay failover, refreshed every 5 s</p>
+    <div class="stack">
       <div class="panel">
         <div class="phead"><h3>SRT transport</h3><span class="note">receiver statistics from srt-live-transmit</span></div>
         <div class="legend group-legend" id="srt-legend"></div>
@@ -231,7 +259,7 @@ td.hot { font-weight: 650; }
     </div>
   </section>
 
-  <section id="history">
+  <section class="tab" id="tab-history" role="tabpanel" hidden>
     <h2>History</h2>
     <p class="lede">availability at the selected budget, the time from the source to playout, scored second by second, refreshed every 30 s</p>
     <div class="stack">
@@ -245,7 +273,14 @@ td.hot { font-weight: 650; }
         <figure class="chart" data-chart="c-e2e"><figcaption><span class="t">End-to-end latency p50</span><span class="unit">ms, minute mean</span></figcaption><div class="plot" id="c-e2e"></div></figure>
         <figure class="chart" data-chart="c-e2emax"><figcaption><span class="t">End-to-end latency, worst</span><span class="unit">ms, minute max; dashed: the budget</span></figcaption><div class="plot" id="c-e2emax"></div></figure>
       </div>
-      <details class="panel"><summary class="phead"><h3 id="events-title">Errored stretches</h3><span class="note">outside source events</span></summary><div class="scroll" id="events"></div></details>
+    </div>
+  </section>
+
+  <section class="tab" id="tab-events" role="tabpanel" hidden>
+    <h2>Events</h2>
+    <p class="lede">errored stretches in the selected history range, and source, planned and noted events</p>
+    <div class="stack">
+      <details class="panel" open><summary class="phead"><h3 id="events-title">Errored stretches</h3><span class="note">outside source events</span></summary><div class="scroll" id="events"></div></details>
       <div class="panel"><div class="phead"><h3 id="sources-title">Source events</h3><span class="note" id="sources-note"></span></div><div class="scroll" id="sources"></div></div>
     </div>
   </section>
@@ -381,6 +416,7 @@ function options(holder, width, height, k = 1, hooks = {}, exp = false) {
 
 function plot(id, spec) {
   const el = $(id), fig = el.closest('figure');
+  if (!el.offsetParent) return;   // in a hidden tab: drawn when the tab opens
   let c = charts[id];
   const has = spec.xs.length && spec.series.some(s => s.data.some(v => v != null));
   if (!has) {
@@ -525,32 +561,69 @@ function pausedTile(m) {
       <div class="state"><span class="dot" style="background:${css('--axis')}"></span>paused · not deployed or scored</div></div>`;
 }
 
+// A lane's tile; a lane that names it as its baseline adds a line comparing the two.
+function laneTile(l, now, running) {
+  const color = laneColor(l.name), d = laneD(l), err = errors(l, d);
+  const age = l.last == null ? null : now - l.last, ok = age != null && age <= STALL_S;
+  const state = ok ? 'live' : age == null ? 'no data' : `stalled ${fmtDur(Math.round(age))}`;
+  const second = l.kind === 'srt' && l.srt
+    ? {lab: 'Round-trip time', v: lastVal(l.srt.rtt), u: 'ms', s: l.srt.rtt, zero: false}
+    : {lab: 'Jitter p99 − p50', v: lastVal(jitter(l)), u: 'ms', s: jitter(l), zero: true};
+  const parts = [['late', l.late[String(d)]], ['lost', l.lost], ['frames lost', l.frames_lost], ['corrupt', l.frames_corrupt],
+                 ['cc', l.cc], ['gaps', l.gaps]]
+    .filter(([, a]) => a).map(([n, a]) => `${n} ${num(sumLast(a, 60) ?? 0, 0)}`).join(' · ');
+  const ha = l.ha ? ` · HA` : '';
+  const base = lanesMeta.filter(m => m.baseline === l.name).map(m => running.get(m.name)).filter(Boolean).map(b =>
+    `<div class="base"><span class="swatch" style="background:${laneColor(b.name)}"></span><span>vs ${esc(lab(b.name))}:</span>
+      <span>errors in 60 s <b>${num(sumLast(errors(b, d), 60) ?? 0, 0)}</b></span><span>· jitter <b>${num(lastVal(jitter(b)), 1)}</b> ms</span>
+      <button type="button" class="linkish" data-open-baseline>details</button></div>`).join('');
+  return `<div class="tile">
+    <div class="top"><span class="name" title="${esc(lab(l.name))}"><span class="swatch" style="background:${color}"></span><span>${esc(lab(l.name))}</span></span>
+      <span class="chip">${KIND[l.kind] || l.kind}${ha}</span></div>${desc(l.name)}
+    <div class="state"><span class="dot" style="background:${css(ok ? '--good' : '--critical')}"></span>${state}${l.last ? ` · ${hms(l.last)} UTC` : ''}</div>
+    <div class="metric"><div><div class="lab">Received</div><div class="val">${num(lastVal(l.mbps, 5), 2)}<small>Mb/s</small></div></div>${spark(l.mbps, color, true)}</div>
+    <div class="metric"><div><div class="lab">${second.lab}</div><div class="val">${num(second.v, 1)}<small>${second.u}</small></div></div>${spark(second.s, color, second.zero)}</div>
+    <div class="metric"><div><div class="lab">Errors in 60 s</div><div class="val">${num(sumLast(err, 60) ?? 0, 0)}<small>at ${d} ms</small></div><div class="det">${parts}</div></div>${spark(err, color, true)}</div>${base}
+  </div>`;
+}
+
+// What every lane shares: the sender's source clock and whether its host is busy with other work.
+function sourceTile() {
+  const s = live.sender, c = live.clock;
+  const [dot, state] = !s ? ['--axis', 'no report from the sender host'] : s.busy
+    ? ['--warning', `sender host busy · since ${hms(s.since)} UTC`] : ['--good', `sender host quiet${s.since ? ` since ${hms(s.since)} UTC` : ''}`];
+  return `<div class="tile">
+    <div class="top"><span class="name"><span>Source</span></span><span class="chip">every lane</span></div>
+    <div class="desc">the sender's MPEG-TS source and its clock, as the receiver sees them</div>
+    <div class="state"><span class="dot" style="background:${css(dot)}"></span>${esc(state)}</div>
+    <div class="metric"><div><div class="lab">Clock, receiver − sender</div><div class="val">${c ? num(c.theta_ms, 1) : '–'}<small>ms ± ${c ? num(c.rtt_ms / 2, 1) : '–'}</small></div>
+      <div class="det">${c ? `sampled ${hms(c.at)} UTC` : 'no clock sample yet'}</div></div></div>
+    <div class="metric"><div><div class="lab">Sender host</div><div class="val">${!s ? '–' : s.busy ? 'busy' : 'quiet'}</div>
+      <div class="det">${s?.busy ? esc(s.why || 'other work') : 'checked every minute'}</div></div></div>
+  </div>`;
+}
+
+// Tiles by row as on the board, a lane's baseline apart; the source card takes the first row's spare slot.
 function renderTiles() {
   const now = live.generated, running = new Map(live.lanes.map(l => [l.name, l]));
-  const order = lanesMeta.length ? boardRows().rows.flatMap(([r]) => r) : live.lanes;
-  $('tiles').style.setProperty('--cols', boardCols());
-  $('tiles').innerHTML = order.map(m => running.get(m.name) || (m.paused ? m : null)).filter(Boolean).map(l => {
-    if (l.paused) return pausedTile(l);
-    const color = laneColor(l.name), d = laneD(l), err = errors(l, d);
-    const age = l.last == null ? null : now - l.last, ok = age != null && age <= STALL_S;
-    const state = ok ? 'live' : age == null ? 'no data' : `stalled ${fmtDur(Math.round(age))}`;
-    const second = l.kind === 'srt' && l.srt
-      ? {lab: 'Round-trip time', v: lastVal(l.srt.rtt), u: 'ms', s: l.srt.rtt, zero: false}
-      : {lab: 'Jitter p99 − p50', v: lastVal(jitter(l)), u: 'ms', s: jitter(l), zero: true};
-    const parts = [['late', l.late[String(d)]], ['lost', l.lost], ['frames lost', l.frames_lost], ['corrupt', l.frames_corrupt],
-                   ['cc', l.cc], ['gaps', l.gaps]]
-      .filter(([, a]) => a).map(([n, a]) => `${n} ${num(sumLast(a, 60) ?? 0, 0)}`).join(' · ');
-    const ha = l.ha ? ` · HA` : '';
-    return `<div class="tile">
-      <div class="top"><span class="name" title="${esc(lab(l.name))}"><span class="swatch" style="background:${color}"></span><span>${esc(lab(l.name))}</span></span>
-        <span class="chip">${KIND[l.kind] || l.kind}${ha}</span></div>${desc(l.name)}
-      <div class="state"><span class="dot" style="background:${css(ok ? '--good' : '--critical')}"></span>${state}${l.last ? ` · ${hms(l.last)} UTC` : ''}</div>
-      <div class="metric"><div><div class="lab">Received</div><div class="val">${num(lastVal(l.mbps, 5), 2)}<small>Mb/s</small></div></div>${spark(l.mbps, color, true)}</div>
-      <div class="metric"><div><div class="lab">${second.lab}</div><div class="val">${num(second.v, 1)}<small>${second.u}</small></div></div>${spark(second.s, color, second.zero)}</div>
-      <div class="metric"><div><div class="lab">Errors in 60 s</div><div class="val">${num(sumLast(err, 60) ?? 0, 0)}<small>at ${d} ms</small></div><div class="det">${parts}</div></div>${spark(err, color, true)}</div>
-    </div>`;
-  }).join('') || '<div class="empty">No lanes.</div>';
+  const isBase = n => lanesMeta.some(m => m.name === n && m.baseline);
+  const rows = lanesMeta.length ? boardRows().rows.map(([r]) => r) : [live.lanes];
+  const cell = m => { const l = running.get(m.name) || (m.paused ? m : null); return !l ? '' : l.paused ? pausedTile(l) : laneTile(l, now, running); };
+  const groups = rows.map(r => r.filter(m => !isBase(m.name)).map(cell).filter(Boolean)).filter(g => g.length);
+  if (groups.length && (live.clock || live.sender)) groups[0].push(sourceTile());
+  $('tiles').style.setProperty('--cols', Math.min(4, Math.max(1, ...groups.map(g => g.length))));
+  $('tiles').innerHTML = groups.map(g => g.map((h, i) => i ? h : h.replace('class="tile', 'class="tile row-start')).join('')).join('')
+    || '<div class="empty">No lanes.</div>';
+  const base = lanesMeta.filter(m => m.baseline).map(cell).filter(Boolean);
+  $('baseline-panel').hidden = !base.length;
+  $('baseline-tiles').style.setProperty('--cols', Math.min(4, Math.max(1, base.length)));
+  $('baseline-tiles').innerHTML = base.join('');
 }
+$('tiles').addEventListener('click', e => {
+  if (!e.target.closest('[data-open-baseline]')) return;
+  $('baseline-panel').open = true;
+  $('baseline-panel').scrollIntoView({block: 'start'});
+});
 
 function liveSpec(series, extra = {}) {
   return {xs: live.t, series, span: 300, sync: 'live', xRange: [live.t[0], live.t[live.t.length - 1]], height: 190, ...extra};
@@ -643,7 +716,7 @@ function renderHa(lanes) {
 function boardRows() {
   const budgets = [...(data.status?.buffers || live?.buffers || [])].sort((a, b) => a - b);
   const own = lanesMeta.filter(l => l.buffers.length === 1 && budgets.length > 1);
-  const every = lanesMeta.filter(l => !own.includes(l));
+  const every = lanesMeta.filter(l => !own.includes(l)).sort((a, b) => !!a.baseline - !!b.baseline);   // baselines last
   return {budgets, rows: [[own, 'scored at its own budget'], [every, 'scored at every budget']].filter(([r]) => r.length)};
 }
 function boardCols() {
@@ -883,8 +956,27 @@ matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
 $('buf').addEventListener('change', () => { store.set('buf', $('buf').value); rerender(); });
 $('range').addEventListener('change', () => { store.set('range', $('range').value); renderHistory(); });
 $('range').value = store.get('range', '24h');
+const TABS = ['live', 'transport', 'history', 'events'];
+function headerHeight() {
+  const h = document.querySelector('header').offsetHeight;
+  document.documentElement.style.setProperty('--hdr', `${h}px`);
+  return h;
+}
+function showTab(name, scroll) {
+  const tab = TABS.includes(name) ? name : 'live';
+  for (const n of TABS) {
+    $(`tab-${n}`).hidden = n !== tab;
+    document.querySelector(`.tabs [data-tab="${n}"]`).setAttribute('aria-selected', String(n === tab));
+  }
+  // past the tab bar: start the new tab at its top, under the header
+  const top = $('tabs-at').offsetTop - headerHeight();
+  if (scroll && scrollY > top) scrollTo({top});
+  rerender();
+}
+addEventListener('hashchange', () => showTab(location.hash.slice(1), true));
+showTab(location.hash.slice(1), false);
 let resizing;
-window.addEventListener('resize', () => { clearTimeout(resizing); resizing = setTimeout(rerender, 150); });
+window.addEventListener('resize', () => { clearTimeout(resizing); resizing = setTimeout(() => { headerHeight(); rerender(); }, 150); });
 loadLive(); loadFull();
 setInterval(loadLive, 5000);
 setInterval(loadFull, 30000);

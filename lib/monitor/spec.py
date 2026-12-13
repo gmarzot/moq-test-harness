@@ -47,6 +47,8 @@ monitors/<name>.local.toml (or any path):
   label = "SRT, direct"                  # any lane, optional: the dashboard's name for it (default: name)
   detail = "latency 450 ms"              # any lane, optional: a one-line subtitle
   paused = true                          # any lane, optional: not deployed or scored; the dashboard shows its place
+  baseline = "moqt-tuned"                # any lane, optional: a reference for that lane; the dashboard shows it
+                                         # there and apart, not in the main rows
 """
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -115,6 +117,7 @@ class Lane:
     detail: str = ''
     publisher: str = ''
     paused: bool = False
+    baseline: str = ''
     subgroup_ms: int = 0
     deadline_ms: int = 0
     delivery_timeout_ms: int = 0
@@ -267,6 +270,8 @@ def load(path):
         raise SpecError(f'{path}: publisher names repeat')
     by_name = {x.name: x for x in pubs}
     for x in lanes:
+        if x.baseline and (x.baseline == x.name or x.baseline not in names):
+            raise SpecError(f'lane {x.name}: baseline names another lane')
         if x.publisher and (x.publisher not in by_name or not set(urls(x.url)) <= set(by_name[x.publisher].url)):
             raise SpecError(f'lane {x.name}: publisher {x.publisher!r} is not a [[publisher]] with its url')
     sender = host(d['sender'], 'sender') if 'sender' in d else None

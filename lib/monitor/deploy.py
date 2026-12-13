@@ -200,7 +200,7 @@ def monitor_json(mon, builds=None):
         d = dict(name=x.name, kind=x.kind, buffers=[x.budget_ms] if x.budget_ms else list(mon.budgets))
         if x.kind != 'relay' or checks_frames(mon, x):
             d['tap'] = 'out'
-        d.update({k: v for k, v in (('label', x.label), ('detail', x.detail)) if v})
+        d.update({k: v for k, v in (('label', x.label), ('detail', x.detail), ('baseline', x.baseline)) if v})
         return d
     return json.dumps(dict(name=mon.name, gap_ms=GAP_MS, budgets=list(mon.budgets), clock=mon.clock(),
                            run=run_info(mon, builds), lanes=[lane(x) for x in mon.lanes],
