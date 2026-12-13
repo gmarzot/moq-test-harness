@@ -4,6 +4,7 @@ two hosts' wall clocks are.
 
   clock.py send --udp HOST:PORT --to HOST:PORT [--probe-s 2]   on the sender, reading a copy of the source
   clock.py serve --port PORT --out DIR                         on the receiver
+  clock.py busy --cmd CMD --to HOST:PORT [--every-s 60]        on the sender: is its host busy with other work
 
 send maps the source's PCR to the sender's wall clock as pub_media --timestamp-mapping does: a PCR's time is
 the PCR plus the least arrival-minus-PCR offset of the last 5 to 10 s, and the window starts over when the
@@ -14,6 +15,7 @@ which serve keeps in DIR/frames. serve writes DIR/<UTC date>.jsonl:
   {"type": "pcr", "wall": s, "pid": PID, "pcr": last PCR (27 MHz), "off_us": sender wall µs - PCR µs}
   {"type": "offset", "wall": s, "theta_ms": receiver clock - sender clock, "rtt_ms": round trip less the
    receiver's turnaround}
+  {"type": "busy", "wall": s, "busy": true while busy's CMD exits non-zero, "why": its first output line}
 
 theta assumes a symmetric path; its error is at most half the round trip.
 """
@@ -22,6 +24,7 @@ import json
 import os
 import select
 import socket
+import subprocess
 import sys
 import time
 
@@ -133,6 +136,26 @@ def send(a):
             pass  # the receiver is not up yet
 
 
+def busy(a):
+    """Run --cmd every --every-s seconds and send the result to --to, three times."""
+    tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    while True:
+        try:
+            r = subprocess.run(a.cmd, shell=True, capture_output=True, text=True, timeout=a.every_s)
+        except subprocess.TimeoutExpired:
+            time.sleep(a.every_s)
+            continue
+        why = (r.stdout.strip().splitlines() or [''])[0][:120]
+        msg = json.dumps(dict(k='busy', busy=r.returncode != 0, why=why)).encode()
+        for _ in range(3):
+            try:
+                tx.sendto(msg, addr(a.to))
+            except OSError:
+                pass
+            time.sleep(0.2)
+        time.sleep(a.every_s)
+
+
 class Log:
     """JSON lines in DIR/<UTC date>.jsonl, a new file each day."""
 
@@ -169,6 +192,8 @@ def handle(msg, t2, log, source=None):
                            off_us=int(m['off_us'])))
         elif k == 'frames' and source is not None:
             source.message(m, round(t2 / 1e9, 3))
+        elif k == 'busy':
+            log.write(dict(type='busy', wall=round(t2 / 1e9, 3), busy=bool(m['busy']), why=str(m.get('why', ''))[:120]))
     except (KeyError, TypeError, ValueError):
         pass
     return None
@@ -196,8 +221,12 @@ def main(argv=None):
     v = sub.add_parser('serve')
     v.add_argument('--port', type=int, required=True)
     v.add_argument('--out', required=True)
+    b = sub.add_parser('busy')
+    b.add_argument('--cmd', required=True)
+    b.add_argument('--to', required=True, metavar='HOST:PORT')
+    b.add_argument('--every-s', type=float, default=60.0)
     a = p.parse_args(argv)
-    return send(a) if a.verb == 'send' else serve(a)
+    return {'send': send, 'serve': serve, 'busy': busy}[a.verb](a)
 
 
 if __name__ == '__main__':

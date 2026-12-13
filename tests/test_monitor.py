@@ -228,7 +228,7 @@ class ScriptTest(unittest.TestCase):
         self.assertNotIn('CPUWeight', units['moqmon-t-rx-relay-a.service'])
         files, units = deploy.receiver_files(mon, '/home/u', 'u')
         self.assertIn('/home/u/mon/bin/clock.py serve --port 4449 --out /home/u/mon/clock\n', files['run/rx-clock.sh'])
-        self.assertIn('Nice=-5', units['moqmon-t-rx-clock.service'])
+        self.assertIn(f'Nice={deploy.LANE_NICE}', units['moqmon-t-rx-clock.service'])
         self.assertTrue(json.loads(files['monitor.json'])['clock'])
         files, units = deploy.sender_files(mon, '/srv', 'gm')
         self.assertIn('moqmon-t-tx-clock.service', units)
@@ -322,8 +322,11 @@ class ScriptTest(unittest.TestCase):
 
     def test_tap_priority_and_cpu_weights(self):
         files, units = deploy.receiver_files(self.mon, '/home/u', 'u')
-        self.assertIn('\n/home/u/venv/bin/python /home/u/mon/bin/tstap.py ', files['run/rx-moqt.sh'])
-        self.assertNotIn('nice', files['run/rx-moqt.sh'])
+        tap = f'\nnice -n {deploy.TAP_NICE - deploy.LANE_NICE} /home/u/venv/bin/python /home/u/mon/bin/tstap.py '
+        for name in ('moqt', 'srt-500'):
+            self.assertIn(tap, files[f'run/rx-{name}.sh'])
+            self.assertIn('--clock real --daily ', files[f'run/rx-{name}.sh'])
+            self.assertIn(f'Nice={deploy.LANE_NICE}', units[f'moqmon-t-rx-{name}.service'])
         weight = {n: next((x for x in u.splitlines() if x.startswith('CPUWeight=')), None) for n, u in units.items()}
         self.assertEqual(weight['moqmon-t-rx-moqt.service'], f'CPUWeight={deploy.TAP_WEIGHT}')
         self.assertEqual(weight['moqmon-t-rx-moqt-repair.service'], f'CPUWeight={deploy.TAP_WEIGHT}')
@@ -332,6 +335,39 @@ class ScriptTest(unittest.TestCase):
         self.assertIsNone(weight['moqmon-t-rx-relay-a.service'])
         self.assertIsNone(weight['moqmon-t-rx-srt-500.service'])
         self.assertTrue(all('CPUWeight' not in u for u in deploy.sender_files(self.mon, '/srv', 'gm')[1].values()))
+
+    def test_tuned_lanes(self):
+        mon = load(PUB.replace('repair_ms = 250\n', 'repair_ms = 500\nsubgroup_ms = 100\ndeadline_ms = 500\n'
+                               'delivery_timeout_ms = 500\n')
+                   .replace('ha = "merge"\n', 'ha = "failover"\nrepair_ms = 500\narrival_log = true\nlog_level = "info"\n')
+                   .replace('url = ["moqt://a.example:4433", "moqt://b.example:4433"]\n[[lane]]',
+                            'url = ["moqt://a.example:4433", "moqt://b.example:4433"]\nsubgroup_ms = 100\n[[lane]]')
+                   .replace('cpus = "6-7"\n', 'cpus = "6-7"\nbusy = "~/busy.sh --why"\n'))
+        tx = deploy.tx_scripts(mon, '/home/s')
+        self.assertIn('--msfts-packets 348 --msfts-subgroup-ms 100 --timestamp-mapping --fetch-history ', tx['moqt-repair'])
+        self.assertIn('--msfts-packets 348 --timestamp-mapping --cc-algo bbr', tx['moqt'])
+        self.assertIn('--msfts-packets 348 --msfts-subgroup-ms 100 --timestamp-mapping --fetch-history ', tx['pub'])
+        self.assertIn('/srv/p2p/bin/clock.py busy --cmd \'~/busy.sh --why\' --to 192.0.2.10:4449\n', tx['busy'])
+        rx = deploy.rx_lane_script(mon, 2, mon.lanes[2], '/home/u')
+        self.assertIn('--repair 500 --deadline 500 --delivery-timeout 500 --log-level warning', rx)
+        self.assertNotIn('arrival', rx)
+        ha = deploy.rx_lane_script(mon, 5, mon.lanes[5], '/home/u')
+        self.assertIn('--ha failover --ts-out udp://127.0.0.1:6050 --analyze -i 1 --report - -t 0 --repair 500 '
+                      '--arrival-log arrival/$(date -u +%Y%m%dT%H%M%SZ).jsonl --log-level info', ha)
+        self.assertIn('\nmkdir -p arrival\n', ha)
+        units = deploy.sender_files(mon, '/srv', 'gm')[1]
+        self.assertIn('CPUAffinity=6-7', units['moqmon-t-tx-busy.service'])
+        bad = {
+            'subgroups on a relay lane': PUB.replace('ha = "merge"\n', 'ha = "merge"\nsubgroup_ms = 100\n'),
+            'a deadline on an srt lane': PUB.replace('rtt_ms = 60', 'rtt_ms = 60\ndeadline_ms = 500'),
+            'an unknown log level': PUB.replace('ha = "merge"\n', 'ha = "merge"\nlog_level = "loud"\n'),
+            'a negative deadline': PUB.replace('ha = "merge"\n', 'ha = "merge"\ndeadline_ms = -1\n'),
+            'busy without a clock link': SPEC.replace('cpus = "6-7"\n', 'cpus = "6-7"\nbusy = "true"\n'),
+            'a lane named busy': SPEC.replace('name = "moqt"\n', 'name = "busy"\n'),
+        }
+        for why, text in bad.items():
+            with self.subTest(why), self.assertRaises(spec.SpecError):
+                load(text)
 
     def test_hash_follows_what_a_unit_runs(self):
         a = deploy.unit('d', 'u', '/w', '/w/run.sh', deps='x')
@@ -607,6 +643,37 @@ class RollupTest(RollupFixture):
         with open(d / '2027-01-15.jsonl', 'a') as f:
             for r in rows:
                 f.write(json.dumps(r) + '\n')
+
+    def test_the_sender_hosts_busy_spans_are_notes(self):
+        self.tap('srt-500', 'out', [(T0 + i, 0) for i in range(600)])
+        busy = lambda t, b, why='busy: moqx process running': dict(type='busy', wall=T0 + t, busy=b, why=why)
+        self.clock_rows([busy(0, False), busy(60, True), busy(120, True), busy(180, False),
+                         busy(240, True), busy(300, True),                              # then no report: lapsed
+                         busy(540, True, '')])                                           # still open
+        out = self.run_rollup(T0 + 600)
+        notes = [x for x in out['status']['sources'] if x.get('note')]
+        lanes = ['relay-a', 'moqt', 'srt-500']
+        self.assertEqual(notes, [dict(start=T0 + 60, end=T0 + 180, lanes=lanes, label='sender host busy: busy: moqx process running', note=True),
+                                 dict(start=T0 + 240, end=T0 + 300, lanes=lanes, label='sender host busy: busy: moqx process running', note=True),
+                                 dict(start=T0 + 540, end=T0 + 600, lanes=lanes, label='sender host busy', note=True)])
+        w = self.view(out, 'srt-500@500')
+        self.assertEqual((w['errored'], w.get('source', 0)), (0, 0))                   # their seconds stay in
+        self.assertNotIn('S', out['seconds']['views']['srt-500@500'])
+
+    def test_a_tap_run_closed_by_a_newer_one_is_gzipped_once_read(self):
+        self.tap('srt-500', 'out', [(T0 + i, 0) for i in range(30)])
+        newer = self.root / 'lanes' / 'srt-500' / 'tap' / 'run2'
+        shutil.copytree(self.root / 'lanes' / 'srt-500' / 'tap' / 'run1', newer)
+        (newer / 'out-sec.csv').write_text('t_s,datagrams,bytes,packets,nulls,cc_errors\n' + ''.join(
+            f'{T0 + i},1900,2500400,13300,0,{1 if i == 40 else 0}\n' for i in range(30, 60)))
+        r = rollup.Rollup(str(self.root))
+        r.step(T0 + 60 + rollup.EDGE_S)
+        r.gzip_old()
+        old = self.root / 'lanes' / 'srt-500' / 'tap' / 'run1'
+        self.assertEqual(sorted(p.name for p in old.iterdir()), ['out-gaps.csv.gz', 'out-sec.csv.gz'])
+        self.assertTrue((newer / 'out-sec.csv').exists())
+        w = self.view(self.run_rollup(T0 + 60 + rollup.EDGE_S), 'srt-500@500')    # a rebuild reads the .gz
+        self.assertEqual((w['observed'], w['errored']), (60, 1))
 
     def test_late_at_a_budget_by_the_corrected_delay(self):
         rows = [interval(T0 + i + 1.002, e2e=505.0 if i == 5 else 50.0) for i in range(30)]
@@ -907,6 +974,16 @@ class ClockTest(unittest.TestCase):
             rows = [json.loads(x) for x in Path(d, time.strftime('%Y-%m-%d', time.gmtime(T0)) + '.jsonl').read_text().splitlines()]
         self.assertEqual(rows, [dict(type='offset', wall=T0, theta_ms=7.0, rtt_ms=50.0),
                                 dict(type='pcr', wall=T0, pid=100, pcr=27, off_us=4)])
+
+    def test_serve_logs_the_sender_hosts_busy_state(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = clock.Log(d)
+            self.assertIsNone(clock.handle(json.dumps(dict(k='busy', busy=True, why='busy: a bench')).encode(),
+                                           T0 * 10**9, log))
+            clock.handle(json.dumps(dict(k='busy')).encode(), T0 * 10**9, log)          # no state: dropped
+            log.f.close()
+            rows = [json.loads(x) for x in Path(d, time.strftime('%Y-%m-%d', time.gmtime(T0)) + '.jsonl').read_text().splitlines()]
+        self.assertEqual(rows, [dict(type='busy', wall=T0, busy=True, why='busy: a bench')])
 
 
 class FramesTest(unittest.TestCase):
