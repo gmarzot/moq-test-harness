@@ -141,3 +141,51 @@ A lane silent for 10 s is marked down (or no data) up to the edge; those marks s
 and rows that arrive within them (the rollup was behind, not the lane) clear them.
 
 The dashboard listens on 127.0.0.1 only. `moqbench monitor tunnel <spec>` prints the ssh command that forwards it.
+
+## Rebuilding the SRT and MoQT bake-off
+
+[`monitors/bakeoff.example.toml`](monitors/bakeoff.example.toml) is a complete spec for a long-running comparison
+scored at 120 and 500 ms: SRT at each budget; MoQT direct, stock and tuned (100 ms subgroups, FETCH history,
+repair, deadline and delivery timeout); MoQT through one relay with repair; and through two relays with
+`sub_media --ha`, failing over and merging. Copy it to `monitors/<name>.local.toml` and fill in the hosts, the
+relays, the remote paths and the source file.
+
+**Placement.**
+
+- Sender and receiver at different sites, with the path you mean to measure between them. Between two regions
+  of one cloud, traffic usually stays on the provider's own network, far cleaner than the public Internet, and
+  every lane may score alike. Check the path with `mtr` from each end before the count starts and keep the
+  output with the run.
+- Relay A near the receiver, so the long hop is sender to relay; relay B off the direct route, so a failover
+  changes the path.
+- Set the SRT lanes' `rtt_ms` to the measured RTT and `path` to name the two sites.
+
+**Hosts.**
+
+- Sender: x86, with CPUs it keeps to itself (`cpus`). It sends one copy of the source per `moqt` and `srt` lane
+  and one per relay, each about `mux_bps` plus overhead, around the clock: work out the egress first.
+- Receiver: about a core per two lanes. Every lane runs a receiver and a tap; a receiver short of CPU starves
+  the rollup, then the taps, and its late seconds are the host's, not the path's.
+- Both: chrony in sync. The clock probe corrects the offset each minute; a clock that steps within the minute
+  still shows as delay.
+- Builds: the same aiomoqt (with `[media]`) and aiopquic, and `srt-live-transmit`, on both; on the sender, the
+  source's tools (ffmpeg, and TSDuck's `tsp` to pace the TS by its PCRs).
+
+**Ports.** The receiver takes UDP on each `moqt` and `srt` lane's `port` and on `clock_port` from the sender's
+address. `deploy` opens them in ufw; a cloud firewall needs the same rules. The relays take MoQT (UDP 4433 in
+the example) from the sender and the receiver.
+
+**Starting.**
+
+1. `moqbench monitor deploy <spec> --sender`, then `--receiver`, so a publisher restart does not hit subscribers
+   that have just started.
+2. Watch the Live tab until every lane delivers, then record the seconds before that as a source event:
+   `moqbench monitor event <spec> START END '*' 'start-up'`.
+3. A change to a lane or a host starts a fresh count: stop the receiver's units, move `clock events.tsv lanes
+   monitor.json state www` under `archive/<date>/` in its `dir`, and deploy again.
+
+**Comparing.** Compare availability without planned restarts, and record every restart you make with
+`--planned`. Change budgets or lanes only between counts.
+
+**Not covered.** FEC: `sub_media --fec` does not run with `-Q` (the `moqt` lanes) or `--ha`, and the monitor does
+not pass `pub_media --fec-repair`.
