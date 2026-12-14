@@ -1,0 +1,108 @@
+# SRT against MoQT at 120 and 500 ms budgets: SRT at each budget; MoQT direct, stock and tuned; MoQT through
+# one relay with repair, and through two relays with sub_media --ha. Copy to monitors/<name>.local.toml and
+# fill in the hosts, relays, paths and source file; MONITOR.md, "Rebuilding the SRT and MoQT bake-off".
+name = "bakeoff"
+path = "sender site → receiver site"
+budgets = [120, 500]
+
+[receiver]
+ssh = "user@receiver.example"
+dir = "moqmon/bakeoff"
+python = "moqmon/venv/bin/python"
+srt = "moqmon/srt/bin/srt-live-transmit"
+web_port = 8088
+clock_port = 4441
+
+[sender]
+ssh = "user@sender.example"
+dir = "moqmon/bakeoff"
+python = "moqmon/venv/bin/python"
+srt = "moqmon/srt/bin/srt-live-transmit"
+cpus = "0-3"
+source_port = 5000
+mux_bps = 20000000
+# A looped file at a constant mux rate: video copied (it must fit under the mux rate), audio to AAC, paced
+# by its PCRs with TSDuck's tsp.
+source = '''ffmpeg -hide_banner -nostdin -loglevel warning -stream_loop -1 -i /path/to/loop.mp4 -map 0:v:0 -c:v copy -map 0:a:0 -c:a aac -b:a 256k -f mpegts -muxrate 20000000 -pcr_period 20 pipe:1 | tsp --buffer-size-mb 1 -I file - -P regulate --pcr-synchronous --wait-min 10 -O ip 127.0.0.1:{port}'''
+
+# One pub_media sends the same objects to both relays.
+[[publisher]]
+name = "pub"
+url = ["moqt://relay-a.example:4433", "moqt://relay-b.example:4433"]
+draft = 18
+subgroup_ms = 100
+
+# SRT latency = budget - 50 ms, leaving room for the one-way path; rtt_ms is the measured RTT.
+[[lane]]
+name = "srt-120"
+label = "SRT, 120 ms budget"
+detail = "srt-live-transmit · latency 70 ms · direct"
+kind = "srt"
+port = 4444
+latency_ms = 70
+budget_ms = 120
+rtt_ms = 50
+
+[[lane]]
+name = "srt-500"
+label = "SRT, 500 ms budget"
+detail = "srt-live-transmit · latency 450 ms · direct"
+kind = "srt"
+port = 4442
+latency_ms = 450
+budget_ms = 500
+rtt_ms = 50
+
+[[lane]]
+name = "moqt"
+label = "MoQT, direct, stock"
+detail = "pub_media → sub_media defaults · one subgroup per group · no repair"
+kind = "moqt"
+port = 4440
+
+# Repair, deadline and delivery timeout set for the 500 ms budget; a lane for 120 ms would use 120.
+[[lane]]
+name = "moqt-tuned"
+label = "MoQT, direct, tuned"
+detail = "100 ms subgroups, FETCH history · repair, deadline, delivery timeout 500 ms"
+kind = "moqt"
+port = 4445
+subgroup_ms = 100
+repair_ms = 500
+deadline_ms = 500
+delivery_timeout_ms = 500
+
+[[lane]]
+name = "relay-repair"
+label = "MoQT via relay A, repair"
+detail = "relay A near the receiver · FETCH repair from the relay · 500 ms"
+kind = "relay"
+url = "moqt://relay-a.example:4433"
+publisher = "pub"
+repair_ms = 500
+deadline_ms = 500
+delivery_timeout_ms = 500
+
+[[lane]]
+name = "ha-failover"
+label = "MoQT, HA failover"
+detail = "relay A active, relay B standby · sub_media --ha failover · repair 500 ms"
+kind = "relay"
+url = ["moqt://relay-a.example:4433", "moqt://relay-b.example:4433"]
+ha = "failover"
+publisher = "pub"
+repair_ms = 500
+deadline_ms = 500
+delivery_timeout_ms = 500
+
+[[lane]]
+name = "ha-merge"
+label = "MoQT, HA merge"
+detail = "both relays at once, first copy of each object · sub_media --ha merge · repair 500 ms"
+kind = "relay"
+url = ["moqt://relay-a.example:4433", "moqt://relay-b.example:4433"]
+ha = "merge"
+publisher = "pub"
+repair_ms = 500
+deadline_ms = 500
+delivery_timeout_ms = 500
