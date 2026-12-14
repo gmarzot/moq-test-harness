@@ -145,10 +145,12 @@ The dashboard listens on 127.0.0.1 only. `moqbench monitor tunnel <spec>` prints
 ## Rebuilding the SRT and MoQT bake-off
 
 [`monitors/bakeoff.example.toml`](monitors/bakeoff.example.toml) is a complete spec for a long-running comparison
-scored at 120 and 500 ms: SRT at each budget; MoQT direct, stock and tuned (100 ms subgroups, FETCH history,
-repair, deadline and delivery timeout); MoQT through one relay with repair; and through two relays with
-`sub_media --ha`, failing over and merging. Copy it to `monitors/<name>.local.toml` and fill in the hosts, the
-relays, the remote paths and the source file.
+scored at 120 and 500 ms: SRT at each budget; MoQT direct, stock; and at each budget, MoQT direct and tuned
+(100 ms subgroups, FETCH history, repair, deadline and delivery timeout) and through two relays with
+`sub_media --ha`, failing over and merging; MoQT through one relay with repair at 500 ms. The delivery timeout,
+deadline and repair follow the budget, so each tuned lane has a twin per budget and is scored at its own budget
+only, as SRT is. Copy it to `monitors/<name>.local.toml` and fill in the hosts, the relays, the remote paths and
+the source file.
 
 **Placement.**
 
@@ -164,7 +166,7 @@ relays, the remote paths and the source file.
 
 - Sender: x86, with CPUs it keeps to itself (`cpus`). It sends one copy of the source per `moqt` and `srt` lane
   and one per relay, each about `mux_bps` plus overhead, around the clock: work out the egress first.
-- Receiver: about a core per two lanes. Every lane runs a receiver and a tap; a receiver short of CPU starves
+- Receiver: about a core per two lanes, five for the example. Every lane runs a receiver and a tap; a receiver short of CPU starves
   the rollup, then the taps, and its late seconds are the host's, not the path's.
 - Both: chrony in sync. The clock probe corrects the offset each minute; a clock that steps within the minute
   still shows as delay.

@@ -1,6 +1,7 @@
-# SRT against MoQT at 120 and 500 ms budgets: SRT at each budget; MoQT direct, stock and tuned; MoQT through
-# one relay with repair, and through two relays with sub_media --ha. Copy to monitors/<name>.local.toml and
-# fill in the hosts, relays, paths and source file; MONITOR.md, "Rebuilding the SRT and MoQT bake-off".
+# SRT against MoQT at 120 and 500 ms budgets: SRT and tuned MoQT (direct, and through two relays with
+# sub_media --ha) at each budget, MoQT stock, and MoQT through one relay with repair at 500 ms. Copy to
+# monitors/<name>.local.toml and fill in the hosts, relays, paths and source file; MONITOR.md, "Rebuilding the
+# SRT and MoQT bake-off".
 name = "bakeoff"
 path = "sender site → receiver site"
 budgets = [120, 500]
@@ -60,13 +61,27 @@ detail = "pub_media → sub_media defaults · one subgroup per group · no repai
 kind = "moqt"
 port = 4440
 
-# Repair, deadline and delivery timeout set for the 500 ms budget; a lane for 120 ms would use 120.
+# Delivery timeout, deadline and repair follow the budget: each tuned lane has a twin per budget and is scored at
+# its own budget only, as SRT is.
 [[lane]]
-name = "moqt-tuned"
-label = "MoQT, direct, tuned"
+name = "moqt-tuned-120"
+label = "MoQT, direct, tuned for 120 ms"
+detail = "100 ms subgroups, FETCH history · repair, deadline, delivery timeout 120 ms"
+kind = "moqt"
+port = 4443
+budget_ms = 120
+subgroup_ms = 100
+repair_ms = 120
+deadline_ms = 120
+delivery_timeout_ms = 120
+
+[[lane]]
+name = "moqt-tuned-500"
+label = "MoQT, direct, tuned for 500 ms"
 detail = "100 ms subgroups, FETCH history · repair, deadline, delivery timeout 500 ms"
 kind = "moqt"
 port = 4445
+budget_ms = 500
 subgroup_ms = 100
 repair_ms = 500
 deadline_ms = 500
@@ -74,35 +89,64 @@ delivery_timeout_ms = 500
 
 [[lane]]
 name = "relay-repair"
-label = "MoQT via relay A, repair"
+label = "MoQT via relay A, repair, 500 ms"
 detail = "relay A near the receiver · FETCH repair from the relay · 500 ms"
 kind = "relay"
 url = "moqt://relay-a.example:4433"
 publisher = "pub"
+budget_ms = 500
 repair_ms = 500
 deadline_ms = 500
 delivery_timeout_ms = 500
 
 [[lane]]
-name = "ha-failover"
-label = "MoQT, HA failover"
-detail = "relay A active, relay B standby · sub_media --ha failover · repair 500 ms"
+name = "ha-failover-120"
+label = "MoQT, HA failover, 120 ms"
+detail = "relay A active, relay B standby · sub_media --ha failover · repair, deadline, delivery timeout 120 ms"
 kind = "relay"
 url = ["moqt://relay-a.example:4433", "moqt://relay-b.example:4433"]
 ha = "failover"
 publisher = "pub"
+budget_ms = 120
+repair_ms = 120
+deadline_ms = 120
+delivery_timeout_ms = 120
+
+[[lane]]
+name = "ha-failover-500"
+label = "MoQT, HA failover, 500 ms"
+detail = "relay A active, relay B standby · sub_media --ha failover · repair, deadline, delivery timeout 500 ms"
+kind = "relay"
+url = ["moqt://relay-a.example:4433", "moqt://relay-b.example:4433"]
+ha = "failover"
+publisher = "pub"
+budget_ms = 500
 repair_ms = 500
 deadline_ms = 500
 delivery_timeout_ms = 500
 
 [[lane]]
-name = "ha-merge"
-label = "MoQT, HA merge"
-detail = "both relays at once, first copy of each object · sub_media --ha merge · repair 500 ms"
+name = "ha-merge-120"
+label = "MoQT, HA merge, 120 ms"
+detail = "both relays at once, first copy of each object · sub_media --ha merge · repair, deadline, delivery timeout 120 ms"
 kind = "relay"
 url = ["moqt://relay-a.example:4433", "moqt://relay-b.example:4433"]
 ha = "merge"
 publisher = "pub"
+budget_ms = 120
+repair_ms = 120
+deadline_ms = 120
+delivery_timeout_ms = 120
+
+[[lane]]
+name = "ha-merge-500"
+label = "MoQT, HA merge, 500 ms"
+detail = "both relays at once, first copy of each object · sub_media --ha merge · repair, deadline, delivery timeout 500 ms"
+kind = "relay"
+url = ["moqt://relay-a.example:4433", "moqt://relay-b.example:4433"]
+ha = "merge"
+publisher = "pub"
+budget_ms = 500
 repair_ms = 500
 deadline_ms = 500
 delivery_timeout_ms = 500
