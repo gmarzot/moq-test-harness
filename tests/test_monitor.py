@@ -156,14 +156,20 @@ class SpecTest(unittest.TestCase):
         self.assertEqual((mon.name, mon.budgets, mon.clock()), ('bakeoff', [120, 500], True))
         self.assertEqual([(x.name, x.kind, x.ha, x.budget_ms) for x in mon.lanes],
                          [('srt-120', 'srt', '', 120), ('srt-500', 'srt', '', 500), ('moqt', 'moqt', '', 0),
-                          ('moqt-tuned', 'moqt', '', 0), ('relay-repair', 'relay', '', 0),
-                          ('ha-failover', 'relay', 'failover', 0), ('ha-merge', 'relay', 'merge', 0)])
+                          ('moqt-tuned-120', 'moqt', '', 120), ('moqt-tuned-500', 'moqt', '', 500),
+                          ('relay-repair', 'relay', '', 500),
+                          ('ha-failover-120', 'relay', 'failover', 120), ('ha-failover-500', 'relay', 'failover', 500),
+                          ('ha-merge-120', 'relay', 'merge', 120), ('ha-merge-500', 'relay', 'merge', 500)])
+        for x in mon.lanes:
+            if x.budget_ms and x.kind != 'srt':
+                self.assertEqual((x.repair_ms, x.deadline_ms, x.delivery_timeout_ms), (x.budget_ms,) * 3, x.name)
         tx = deploy.tx_scripts(mon, '/home/s')
         self.assertIn('ip 127.0.0.1:5000', tx['source'])
-        self.assertIn('--fetch-history', tx['moqt-tuned'])
+        self.assertIn('--fetch-history', tx['moqt-tuned-120'])
         self.assertNotIn('--fetch-history', tx['moqt'])
+        self.assertIn('--deadline 120 --delivery-timeout 120', deploy.rx_lane_script(mon, 3, mon.lanes[3], '/home/u'))
         files, units = deploy.receiver_files(mon, '/home/u', 'u')
-        self.assertIn('moqmon-bakeoff-rx-ha-merge.service', units)
+        self.assertIn('moqmon-bakeoff-rx-ha-merge-500.service', units)
         self.assertEqual(json.loads(files['monitor.json'])['budgets'], [120, 500])
 
 
