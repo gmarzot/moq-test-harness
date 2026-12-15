@@ -6,6 +6,7 @@ dialed by its earlier node, at the listener's address on their link network.
 
 The fabric's moqx_api picks the moqx generation: 'peering' sets peering.method
 and uses /peering routes; 'fabric' takes the fabric block alone and uses /fabric.
+Its scope_id, when set, is the moq-fabric scope of moqx's service.
 """
 import json
 
@@ -61,6 +62,7 @@ class MoqxPeering(Adapter):
                           {'authority': {'any': True}, 'path': {'prefix': '/'}}],
                 'cache': {'enabled': True, 'max_tracks': 1000, 'max_groups_per_track': 100},
                 'max_subscription_buffer_kb': 51200,
+                **({} if fab.scope_id is None else {'scope_id': fab.scope_id}),
             }},
             'admin': {'address': '127.0.0.1', 'port': 8000, 'plaintext': True, 'track_metrics_enabled': True},
             **({'peering': {'method': 'fabric'}} if fab.moqx_api == 'peering' else {}),
