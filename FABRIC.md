@@ -34,6 +34,7 @@ how the relays peer:
 | `adapter` | `moqx-peering` | the relay and its interconnect, for relay nodes that name none (`moqx-peering`, `laps`, `aiomoqt-relay`) |
 | `image` | `moqx-peering:latest` for moqx, `peer_image` for aiomoqt-relay | relay image, for relay nodes of that adapter that name none |
 | `moqx_api` | `peering` | moqx's peering config and admin routes: `peering` (`peering.method` and `/peering`) or `fabric` (the `fabric` block alone and `/fabric`) |
+| `scope_id` | unset | the moq-fabric scope of moqx's service, with `moqx_api = "fabric"`. From 0.4.0-rc2, moqx peers only services that have one; older builds ignore it. aiomoqt-relay and LAPS clients are in scope 0 |
 | `topology` | `line` | `line`, `star`, `ring`, `full` or `custom` (with `links`) |
 | `order` | relay nodes in file order | the first node is the ingest relay, the last the egress relay |
 | `hub` | first in order | the centre of a star |

@@ -126,7 +126,7 @@ class Fabric:
     KEYS = {'adapter', 'image', 'topology', 'order', 'hub', 'links', 'wire', 'subnet', 'threads',
             'check_interval_ms', 'draft', 'aiomoqt', 'aiopquic', 'lab_image', 'stack_dir', 'client_python',
             'dial', 'metrics', 'peer_pip', 'peer_command', 'peer_image', 'link_delay_ms', 'link_delays', 'clip',
-            'player', 'viewer_address', 'moqx_api'}
+            'player', 'viewer_address', 'moqx_api', 'scope_id'}
     ADAPTERS = {'moqx-peering', 'laps', 'aiomoqt-relay'}
     DEFAULT_IMAGES = {'moqx-peering': 'moqx-peering:latest'}
     # moqx's peering config and admin routes: peering.method and /peering, or the fabric block alone and /fabric.
@@ -156,6 +156,12 @@ class Fabric:
         self.moqx_api = data.get('moqx_api', 'peering')
         if self.moqx_api not in self.MOQX_APIS:
             raise ConfigError(f'{where}: fabric moqx_api must be one of {", ".join(self.MOQX_APIS)}')
+        self.scope_id = data.get('scope_id')
+        if self.scope_id is not None:
+            if type(self.scope_id) is not int or not 0 <= self.scope_id < 2**63:
+                raise ConfigError(f'{where}: fabric scope_id must be a whole number, not {self.scope_id!r}')
+            if self.moqx_api != 'fabric':
+                raise ConfigError(f'{where}: fabric scope_id needs moqx_api = "fabric"')
         self.order = list(data.get('order') or relays)
         if sorted(self.order) != sorted(relays):
             raise ConfigError(f'{where}: fabric order must name every relay node once: {", ".join(relays)}')

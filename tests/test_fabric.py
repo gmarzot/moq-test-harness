@@ -139,6 +139,21 @@ class MoqxConfig(unittest.TestCase):
         with self.assertRaisesRegex(config.ConfigError, 'moqx_api must be one of peering, fabric'):
             deployment(fabric={'order': ['r1', 'r2', 'r3'], 'moqx_api': 'cluster'})
 
+    def test_scope_id(self):
+        order = ['r1', 'r2', 'r3']
+
+        def service(**keys):
+            fab = DockerFabric(deployment(fabric={'order': order, 'moqx_api': 'fabric', **keys}))
+            return json.loads(MoqxPeering().render('r1', fab.ctx())['config.yaml'])['services']['default']
+        self.assertNotIn('scope_id', service())
+        self.assertEqual(service(scope_id=0)['scope_id'], 0)
+        self.assertEqual(service(scope_id=7)['scope_id'], 7)
+        for bad in (-1, 2**63, '0', True, 1.5):
+            with self.assertRaisesRegex(config.ConfigError, 'scope_id must be a whole number'):
+                service(scope_id=bad)
+        with self.assertRaisesRegex(config.ConfigError, 'scope_id needs moqx_api = "fabric"'):
+            deployment(fabric={'order': order, 'scope_id': 0})
+
     def test_compose(self):
         c = self.fab.compose(1001, 1002)
         self.assertEqual(set(c['networks']), {'access', 'l-r1-r2', 'l-r1-r3', 'l-r2-r3'})
