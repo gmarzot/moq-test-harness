@@ -1,7 +1,7 @@
-# SRT against MoQT at 120 and 500 ms budgets: SRT and tuned MoQT (direct, and through two relays with
-# sub_media --ha) at each budget, MoQT stock, and MoQT through one relay with repair at 500 ms. Copy to
-# monitors/<name>.local.toml and fill in the hosts, relays, paths and source file; MONITOR.md, "Rebuilding the
-# SRT and MoQT bake-off".
+# SRT against MoQT at 120 and 500 ms budgets: SRT and tuned MoQT (direct, and through two relays merged by
+# sub_media --ha merge) at each budget, MoQT stock, and at 500 ms MoQT through one relay with repair and through
+# two relays with sub_media --ha failover. Copy to monitors/<name>.local.toml and fill in the hosts, relays,
+# paths and source file; MONITOR.md, "Rebuilding the SRT and MoQT bake-off".
 name = "bakeoff"
 path = "sender site → receiver site"
 budgets = [120, 500]
@@ -61,8 +61,8 @@ detail = "pub_media → sub_media defaults · one subgroup per group · no repai
 kind = "moqt"
 port = 4440
 
-# Delivery timeout, deadline and repair follow the budget: each tuned lane has a twin per budget and is scored at
-# its own budget only, as SRT is.
+# Delivery timeout, deadline and repair follow the budget: each tuned lane is scored at its own budget only, as
+# SRT is, and a lane tested at both budgets has a twin per budget.
 [[lane]]
 name = "moqt-tuned-120"
 label = "MoQT, direct, tuned for 120 ms"
@@ -100,20 +100,7 @@ deadline_ms = 500
 delivery_timeout_ms = 500
 
 [[lane]]
-name = "ha-failover-120"
-label = "MoQT, HA failover, 120 ms"
-detail = "relay A active, relay B standby · sub_media --ha failover · repair, deadline, delivery timeout 120 ms"
-kind = "relay"
-url = ["moqt://relay-a.example:4433", "moqt://relay-b.example:4433"]
-ha = "failover"
-publisher = "pub"
-budget_ms = 120
-repair_ms = 120
-deadline_ms = 120
-delivery_timeout_ms = 120
-
-[[lane]]
-name = "ha-failover-500"
+name = "ha-failover"
 label = "MoQT, HA failover, 500 ms"
 detail = "relay A active, relay B standby · sub_media --ha failover · repair, deadline, delivery timeout 500 ms"
 kind = "relay"

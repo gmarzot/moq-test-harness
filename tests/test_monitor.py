@@ -158,7 +158,7 @@ class SpecTest(unittest.TestCase):
                          [('srt-120', 'srt', '', 120), ('srt-500', 'srt', '', 500), ('moqt', 'moqt', '', 0),
                           ('moqt-tuned-120', 'moqt', '', 120), ('moqt-tuned-500', 'moqt', '', 500),
                           ('relay-repair', 'relay', '', 500),
-                          ('ha-failover-120', 'relay', 'failover', 120), ('ha-failover-500', 'relay', 'failover', 500),
+                          ('ha-failover', 'relay', 'failover', 500),
                           ('ha-merge-120', 'relay', 'merge', 120), ('ha-merge-500', 'relay', 'merge', 500)])
         for x in mon.lanes:
             if x.budget_ms and x.kind != 'srt':
