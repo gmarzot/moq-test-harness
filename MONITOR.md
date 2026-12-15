@@ -145,12 +145,12 @@ The dashboard listens on 127.0.0.1 only. `moqbench monitor tunnel <spec>` prints
 ## Rebuilding the SRT and MoQT bake-off
 
 [`monitors/bakeoff.example.toml`](monitors/bakeoff.example.toml) is a complete spec for a long-running comparison
-scored at 120 and 500 ms: SRT at each budget; MoQT direct, stock; and at each budget, MoQT direct and tuned
-(100 ms subgroups, FETCH history, repair, deadline and delivery timeout) and through two relays with
-`sub_media --ha`, failing over and merging; MoQT through one relay with repair at 500 ms. The delivery timeout,
-deadline and repair follow the budget, so each tuned lane has a twin per budget and is scored at its own budget
-only, as SRT is. Copy it to `monitors/<name>.local.toml` and fill in the hosts, the relays, the remote paths and
-the source file.
+scored at 120 and 500 ms: SRT at each budget; MoQT direct, stock; at each budget, MoQT direct and tuned
+(100 ms subgroups, FETCH history, repair, deadline and delivery timeout) and through two relays merged by
+`sub_media --ha merge`; at 500 ms, MoQT through one relay with repair and through two relays with
+`sub_media --ha failover`. The delivery timeout, deadline and repair follow the budget, so every tuned lane is
+scored at its own budget only, as SRT is, and a lane tested at both budgets has a twin per budget. Copy it to
+`monitors/<name>.local.toml` and fill in the hosts, the relays, the remote paths and the source file.
 
 **Placement.**
 
