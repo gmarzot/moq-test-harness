@@ -108,8 +108,11 @@ class Meta(unittest.TestCase):
         for name in ('docker-mesh-example', 'docker-mesh-moqx-example'):
             spec = config.load_deployment(name).fabric
             self.assertEqual(spec.order, [f'm{i}' for i in range(1, 7)])
-        for name in ('example-mesh-core', 'example-mesh-chaos'):
-            self.assertTrue(config.load_suite(name).fabric_tests)
+        for dep in ('docker-mesh-example', 'docker-mesh-moqx-example'):
+            for suite in ('example-mesh-core', 'example-mesh-chaos'):
+                with tempfile.TemporaryDirectory() as tmp:
+                    for i, test in enumerate(config.load_suite(suite).fabric_tests):
+                        self.assertTrue(Run(config.load_deployment(dep), test, str(i), tmp).links)
 
 
 class GroupClock(unittest.TestCase):

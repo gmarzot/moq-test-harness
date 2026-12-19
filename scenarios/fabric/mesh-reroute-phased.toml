@@ -1,4 +1,4 @@
-description = "Planned reroutes on a ring: the ingest relay prices its direct session to the egress relay up (traffic goes the long way round) and down again, each change held for the publisher to be at one of four points in its group: the start, just after the first object, mid-group and just before the last object; twice at each. Graded on loss, duplicates and the longest gap per change."
+description = "Planned reroutes on a ring: the ingest relay prices its direct session to the egress relay up (traffic goes the long way round) and down again, each change held for the publisher to be at one of four points in its group: the start, just after the first object, mid-group and just before the last object; twice at each. A first change to the same cost measures how long a change takes to land, so the others land on their phase. Graded on loss, duplicates and the longest gap per change."
 mode           = "stream"
 publisher      = "ingest"
 subscribers    = ["all"]
@@ -6,6 +6,16 @@ sub_start_s    = 2
 peering_poll_s = 1
 netdev_s       = 0.1
 relay_events   = true
+
+[[event]]
+at_s   = 8
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 100
+phase  = 0.0
+expect = "hitless"
+label  = "aim calibration: the direct link at its own cost"
 
 [[event]]
 at_s   = 12

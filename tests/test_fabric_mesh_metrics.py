@@ -190,6 +190,17 @@ class Events(unittest.TestCase):
         self.assertAlmostEqual(held['gap_max_ms'], 1100.0, places=1)
         self.assertIsNone(cut['gap_max_ms'])
 
+    def test_restoration_of_subscribers_cut_off_before(self):
+        def lat(n, k, t):
+            return None if n == 'r3' and T + 20 <= t < T + 31 else 5.0
+        m = mesh(subs=('r2', 'r3'), seconds=60, lat=lat,
+                 events=[dict(verb='partition', side=['r3'], t0=T + 20.05),
+                         dict(verb='heal', side=['r3'], t0=T + 30.05)])
+        cut, heal = m['events']
+        self.assertEqual((cut['restored'], cut['T_restore_ms']), ([], None))
+        self.assertEqual((heal['affected'], heal['restored'], heal['not_restored']), (['sub-r2'], ['sub-r3'], []))
+        self.assertAlmostEqual(heal['T_restore_ms'], 955.0, delta=40)
+
     def test_subscribers_that_must_reconnect_are_not_counted(self):
         m = mesh(subs=('r2', 'r3'), events=[dict(verb='node.stop', on='r3', t0=T + 20.05)])
         self.assertEqual(m['events'][0]['affected'], ['sub-r2'])

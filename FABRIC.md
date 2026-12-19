@@ -241,9 +241,10 @@ answer fails either; an adapter that lacks the verb is SKIP.
 A static link delay is not counted as left over: on a delayed link, `link.impair` without its own
 `delay` keeps it, and `link.clear` and `--clear` restore it.
 
-An event with `phase` (0 to 1) waits, once its `at_s` comes, until the publisher is that far into a group, by the
-publisher's latest group start in its log; its record then carries `aimed_phase`, or `phase_unaimed` when no group
-had started.
+An event with `phase` (0 to 1) waits, once its `at_s` comes, so that its action starts when the publisher is that
+far into a group, by the publisher's latest group start in its log. It is released early by the median lag from
+release to action start of the phased events before it (`aim_lead_s`), so the first lands late by that lag. Its
+record carries `aimed_phase`, the phase at the action's start, or `phase_unaimed` when no group had started.
 
 ## Measurement
 
@@ -710,7 +711,7 @@ Every summary has a `mesh` block (`lib/fabric/mesh_metrics.py`): end-to-end late
 maximum; ms per hop fitted over the subscribers' hop counts, and net of configured link delay; path stretch; wire
 efficiency (bytes on every link against the payload times the links of the shortest-path tree, with links that carry
 the track twice); and per event the subscribers affected, service convergence (the worst subscriber's recovery),
-path convergence (until the carrying links stop changing), loss, duplicates, wire bytes and packets above the
+restoration (for subscribers an earlier event cut off and this one brings back, such as a heal), path convergence (until the carrying links stop changing), loss, duplicates, wire bytes and packets above the
 baseline, time to quiet, a storm flag, CPU-seconds above the baseline and excess latency. Control messages and
 bytes come from a relay whose adapter reports them (`Adapter.control_counters`); otherwise they are empty and
 `mesh-control-cost` stands in. The window is 10 s, or up to the next event.

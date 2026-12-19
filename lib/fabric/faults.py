@@ -375,14 +375,14 @@ def wait(until, stop):
     return True
 
 
-def aim(fab, phase, t_first, group_s):
-    """(monotonic time, host minus monotonic) of the next host time at which the publisher, which started a group
-    at t_first, is at phase of its group_s-long group."""
+def aim(fab, phase, t_first, group_s, lead=0.0):
+    """(monotonic time to release, host minus monotonic) for an action that lands lead seconds after its release at
+    the next host time the publisher, which started a group at t_first, is at phase of its group_s-long group."""
     host = fab.now()
     # fab.now() starts a command before it reads the clock, so the reading belongs to the call's end.
     offset = host - time.monotonic()
-    target = t_first + (math.ceil((host - t_first) / group_s - phase) + phase) * group_s
-    return target - offset, offset
+    land = t_first + (math.ceil((host + lead - t_first) / group_s - phase) + phase) * group_s
+    return land - lead - offset, offset
 
 
 class Timeline:
@@ -395,24 +395,33 @@ class Timeline:
 
     def run(self, fab, start, stop=lambda: False, subs=None, group_clock=None):
         """group_clock() returns (host time a publisher group started, seconds per group), or None. An event
-        with a phase waits past its at_s for that point of a group, and records the phase it was released at as
-        aimed_phase; without a group clock it runs at at_s and records phase_unaimed."""
-        done = []
+        with a phase waits past its at_s so that its action lands at that point of a group, released early by the
+        median lag from release to action start of the phased events before it. Its record carries aimed_phase,
+        the phase at the action's start, and aim_lead_s; without a group clock it runs at at_s and records
+        phase_unaimed."""
+        done, lags = [], []
         with open(self.log_path, 'a') as log:
             for ev in self.events:
                 if not wait(start + ev['at_s'], stop):
                     return done
-                aimed = None
+                clock = released = None
+                lead = sorted(lags)[len(lags) // 2] if lags else 0.0
                 if 'phase' in ev:
                     clock = group_clock() if group_clock else None
                     if clock and clock[1] > 0:
-                        when, offset = aim(fab, ev['phase'], *clock)
+                        when, offset = aim(fab, ev['phase'], *clock, lead=lead)
                         if not wait(when, stop):
                             return done
-                        aimed = round((time.monotonic() + offset - clock[0]) / clock[1] % 1, 4) % 1
+                        released = time.monotonic() + offset
+                    else:
+                        clock = None
                 rec = apply(fab, ev, subs)
-                if 'phase' in ev:
-                    rec.update({'aimed_phase': aimed} if aimed is not None else {'phase_unaimed': True})
+                if 'phase' in ev and clock and rec.get('t0'):
+                    lags.append(max(0.0, rec['t0'] - released))
+                    rec.update(aimed_phase=round((rec['t0'] - clock[0]) / clock[1] % 1, 4) % 1,
+                               aim_lead_s=round(lead, 4))
+                elif 'phase' in ev:
+                    rec['phase_unaimed'] = True
                 done.append(rec)
                 log.write(json.dumps(rec) + '\n')
                 log.flush()

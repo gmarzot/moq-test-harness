@@ -201,12 +201,13 @@ unit = "ms"
 [[metric]]
 category = "Convergence"
 scenario = "mesh-partition-heal"
-key = "mesh.events.T_svc_ms"
+key = "mesh.events.T_restore_ms"
 select = { verb = "heal" }
 per_run = "max"
 better = "lower"
 grades = { A = 1000, B = 3000, C = 10000 }
 unit = "ms"
+note = "From the heal until the last subscriber the partition cut off receives again."
 
 [[metric]]
 category = "Convergence"
@@ -223,11 +224,11 @@ unit = "ms"
 [[metric]]
 category = "Latency"
 scenario = "steady"
-key = "mesh.per_hop.b_ms"
+key = "mesh.per_hop.fwd_ms"
 better = "lower"
 grades = { A = 1, B = 2, C = 5 }
 unit = "ms per hop"
-note = "The slope includes configured link delay: these limits suit links without one."
+note = "Forwarding cost per hop: the fitted slope less the configured link delay. Real WAN links count in full."
 
 [[metric]]
 category = "Latency"

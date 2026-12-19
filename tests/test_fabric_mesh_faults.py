@@ -187,6 +187,8 @@ class Profile(unittest.TestCase):
 
 class Phase(unittest.TestCase):
     OFFSET = 5e8
+    # Seconds from an event's release to its action's start.
+    LAG = 0.2
 
     def run_timeline(self, events, group_clock, stop_at=None):
         clock, applied = Clock(), []
@@ -195,7 +197,7 @@ class Phase(unittest.TestCase):
 
         def apply(fab, ev, subs):
             applied.append(clock.t)
-            return dict(ev)
+            return dict(ev, t0=clock.t + self.OFFSET + self.LAG)
         with tempfile.TemporaryDirectory() as d, mock.patch.object(faults, 'time', clock), \
                 mock.patch.object(faults, 'apply', apply):
             done = faults.Timeline(events, f'{d}/faults.jsonl').run(fab, 1000.0, stop=stop, group_clock=group_clock)
@@ -206,10 +208,12 @@ class Phase(unittest.TestCase):
         done, applied = self.run_timeline([dict(at_s=1, verb='node.kill', on='a', phase=0.25),
                                            dict(at_s=3, verb='node.start', on='a', phase=0.0),
                                            dict(at_s=4, verb='node.kill', on='b')], lambda: (first, 1.0))
+        # The first lands LAG late; the second is released LAG early and lands on its phase.
         self.assertAlmostEqual(applied[0], 1001.55, places=6)
-        self.assertAlmostEqual(applied[1], 1003.3, places=6)
+        self.assertAlmostEqual(applied[1], 1003.1, places=6)
         self.assertAlmostEqual(applied[2], 1004.0, places=6)
-        self.assertEqual([e.get('aimed_phase') for e in done], [0.25, 0.0, None])
+        self.assertEqual([e.get('aimed_phase') for e in done], [0.45, 0.0, None])
+        self.assertEqual([e.get('aim_lead_s') for e in done], [0.0, 0.2, None])
         self.assertFalse(any('phase_unaimed' in e for e in done))
 
     def test_unaimed(self):
@@ -260,6 +264,13 @@ class Validate(unittest.TestCase):
                    dict(at_s=1, verb='node.isolate', on='z')):
             with self.subTest(ev=ev), self.assertRaises(topology.TopologyError):
                 faults.validate([ev], RING)
+
+
+class ReportLines(unittest.TestCase):
+    def test_a_partition_is_named_by_its_side(self):
+        from fabric import report
+        self.assertEqual(report.where(dict(verb='heal', side=['m1', 'm2'])), 'm1+m2 cut off')
+        self.assertEqual(report.where(dict(verb='node.isolate', on='m2')), 'm2')
 
 
 if __name__ == '__main__':

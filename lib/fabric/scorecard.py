@@ -122,9 +122,9 @@ def load_run(run):
     if meta.get('partial'):
         return None, meta, 'partial meta.json: still running or cut short'
     try:
-        if (run / 'summary.json').is_file():
-            summary = json.loads((run / 'summary.json').read_text())
-        else:
+        summary = json.loads((run / 'summary.json').read_text()) if (run / 'summary.json').is_file() else None
+        # A summary without a mesh block is analyzed again.
+        if summary is None or ('mesh' not in summary and meta):
             summary = report.analyze(run)
     except Exception as exc:
         return None, meta, f'cannot be analyzed: {type(exc).__name__}: {exc}'

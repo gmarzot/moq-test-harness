@@ -319,13 +319,14 @@ def event(i, events, rows, ctx):
     ev = events[i]
     t0 = ev.get('t0')
     out = dict(index=i, verb=ev.get('verb'), label=ev.get('label'), on=ev.get('on'), peer=ev.get('peer'), t0=t0,
-               phase=ev.get('phase'))
-    keys = ('affected', 'not_recovered', 'T_svc_ms', 'gap_max_ms', 'lost_max', 'lost_sum', 'dups_sum', 'T_path_ms',
+               phase=ev.get('aimed_phase', ev.get('phase')))
+    keys = ('affected', 'not_recovered', 'T_svc_ms', 'restored', 'not_restored', 'T_restore_ms', 'gap_max_ms',
+            'lost_max', 'lost_sum', 'dups_sum', 'T_path_ms',
             'dup_ms', 'dup_bytes', 'wire_bytes', 'wire_pkts', 'T_quiet_ms', 'rate_end_Bps', 'storm', 'ctrl_msgs',
             'ctrl_bytes', 'cpu_s', 'lat_excess_ms_s')
     out.update(dict.fromkeys(keys))
     if t0 is None:
-        out.update(affected=[], not_recovered=[])
+        out.update(affected=[], not_recovered=[], restored=[], not_restored=[])
         return out
     nxt = events[i + 1].get('t0') if i + 1 < len(events) else None
     end = min(t0 + WINDOW_S, nxt or t0 + 30)
@@ -349,7 +350,7 @@ def service(ev, rows, ctx):
     hit = {n: r for n, r in rows.items() if r.get('delivering')
            and report.recovers_skip(ev, ctx['refs'][n], ctx['ingest']) is None}
     gone = sorted(n for n, r in hit.items() if r.get('recovery_ms') is None)
-    out = dict(affected=sorted(hit), not_recovered=gone)
+    out = dict(affected=sorted(hit), not_recovered=gone, **restore(ev, rows, ctx))
     if not hit:
         return out
     gaps = [r['max_gap_ms'] for r in hit.values() if r.get('max_gap_ms') is not None]
@@ -358,6 +359,16 @@ def service(ev, rows, ctx):
                gap_max_ms=max(gaps) if gaps and not gone else None, lost_max=max(lost), lost_sum=sum(lost),
                dups_sum=sum(r.get('dups') or 0 for r in hit.values()))
     return out
+
+
+def restore(ev, rows, ctx):
+    """Subscribers that were not delivering just before the event (cut off by an earlier one): those it brings
+    back and the time until the last of them receives again, and those still without media."""
+    idle = {n: r for n, r in rows.items() if not r.get('delivering')
+            and report.recovers_skip(ev, ctx['refs'][n], ctx['ingest']) is None}
+    back = {n: r['recovery_ms'] for n, r in idle.items() if r.get('recovery_ms') is not None}
+    return dict(restored=sorted(back), not_restored=sorted(set(idle) - set(back)),
+                T_restore_ms=max(back.values()) if back else None)
 
 
 def excess(names, rows, ctx, t0, end):

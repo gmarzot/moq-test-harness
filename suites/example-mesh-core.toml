@@ -55,10 +55,10 @@ seconds  = 110
 type     = "fabric"
 scenario = "subscribe-race"
 topology = "line"
-seconds  = 45
+seconds  = 60
 
 [[test]]
 type     = "fabric"
 scenario = "announce-delivery"
 topology = "line"
-seconds  = 40
+seconds  = 30
