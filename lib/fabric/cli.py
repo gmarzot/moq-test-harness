@@ -37,7 +37,8 @@ def fabric_for(name, shape=None):
         raise config.ConfigError(f'{name}: moqbench fabric needs a docker, aws or oci deployment with a [fabric] table')
     links = None
     if shape:
-        links = topology.links(shape, dep.fabric.order, dep.fabric.hub, dep.fabric.custom)
+        links = topology.links(shape, dep.fabric.order, dep.fabric.hub, dep.fabric.custom, dep.fabric.seed,
+                               dep.fabric.degree)
     return dep, provider(dep, links)
 
 

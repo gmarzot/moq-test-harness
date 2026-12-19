@@ -35,11 +35,14 @@ how the relays peer:
 | `image` | `moqx-peering:latest` for moqx, `peer_image` for aiomoqt-relay | relay image, for relay nodes of that adapter that name none |
 | `moqx_api` | `peering` | moqx's peering config and admin routes: `peering` (`peering.method` and `/peering`) or `fabric` (the `fabric` block alone and `/fabric`) |
 | `scope_id` | unset | the moq-fabric scope of moqx's service, with `moqx_api = "fabric"`. From 0.4.0-rc2, moqx peers only services that have one; older builds ignore it. aiomoqt-relay and LAPS clients are in scope 0 |
-| `topology` | `line` | `line`, `star`, `ring`, `full` or `custom` (with `links`) |
+| `mesh` | `moq-fabric` | the relay mesh protocol: `moq-fabric` or `mosh`; every relay's adapter must speak it (see [Mesh grading](#mesh-grading)) |
+| `topology` | `line` | `line`, `star`, `ring`, `full`, `ladder` (two rows, the first half of `order` on top), `grid`, `tree` (binary, the first node the root), `random` (connected, every node of `degree`, from `seed`) or `custom` (with `links`) |
+| `seed`, `degree` | `1`, `3` | the `random` topology's seed and node degree; a test's own `seed` and `degree` win |
 | `order` | relay nodes in file order | the first node is the ingest relay, the last the egress relay |
 | `hub` | first in order | the centre of a star |
 | `wire` | `full` | `full` gives every relay pair a link network, so links can be added at runtime; `topology` only the topology's |
 | `subnet` | `10.77.0.0/16` | the access network is its first /24, then one /24 per link |
+| `link_prefix` | `24` | each link network's prefix: 24 (up to 250 links), 26 (1,000) or 28 (4,000) |
 | `threads`, `check_interval_ms`, `draft` | `2`, `5000`, `18` | relay IO threads, peer reconnect interval, client MoQT draft |
 | `dial` | none | `[dialer, listener]` pairs that override which end dials a link |
 | `metrics` | none | `[node, peer, metric]`: the session metric a dialing moqx relay starts with on that link; a dialing aiomoqt-relay gets it through peer.metric once the links are up |
@@ -208,7 +211,12 @@ An event is `at_s` seconds from the run start (the publisher's start unless
 | `peer.add`, `peer.remove`, `peer.restart` | `on`, `peer`, `host` (`peer.add`) | through the adapter, from `on` toward `peer`, or toward `host` instead of the peer's address |
 | `peer.metric` | `on`, `peer`, `metric` | the session metric `on` uses for `peer` |
 | `link.impair` | `on`, `peer`, `netem`, `direction` | `tc netem` on the link's interfaces: both ends, or only `on`'s or `peer`'s sending side |
+| `link.impair` with `profile` | `on`, `peer`, `profile`, `direction` | a named netem profile instead of `netem`: `regional-clean`, `transcontinental` or `longhaul-lossy` |
 | `link.down`, `link.clear` | `on`, `peer`, `direction` | 100% loss on the link; remove its impairment |
+| `link.flap` | `on`, `peer`, `down_s`, `up_s`, `count`, `direction` | `count` pairs of `link.down` and, `down_s` later, `link.clear`, every `down_s + up_s` |
+| `link.close`, `link.open` | `on`, `peer` | through the adapter of the end that dials the link: remove the peer (a graceful close), add it back |
+| `node.isolate`, `node.rejoin` | `on` | `link.down` or `link.clear` on every link of the node, both ways |
+| `partition`, `heal` | `side` | the same on every link with one end in `side`: nodes or roles, or `"half"` (the first half of `order`) |
 | `node.kill`, `node.stop`, `node.start` | `on`, `signal`, `grace_s` | the relay container; its namespace stays |
 | `node.freeze`, `node.thaw` | `on` | pause and resume the relay's cgroup |
 | `sub.start` | `sub` | start a named subscriber, until the run's end |
@@ -232,6 +240,10 @@ answer fails either; an adapter that lacks the verb is SKIP.
 `--clear` removes them; every run checks before it ends and clears what it finds.
 A static link delay is not counted as left over: on a delayed link, `link.impair` without its own
 `delay` keeps it, and `link.clear` and `--clear` restore it.
+
+An event with `phase` (0 to 1) waits, once its `at_s` comes, until the publisher is that far into a group, by the
+publisher's latest group start in its log; its record then carries `aimed_phase`, or `phase_unaimed` when no group
+had started.
 
 ## Measurement
 
@@ -659,6 +671,59 @@ host). It must accept peers on UDP 33434.
   also join an `outside` network that reaches beyond the host.
 
 `docker-outside-example` is the mixed video example with moqx outside.
+
+## Mesh grading
+
+Mesh grading runs the same scenarios, clients and faults against each mesh implementation and grades them side by
+side. A cell is a mesh and the relays that run it, from `[fabric] mesh` and the nodes' adapters:
+`moq-fabric/moqx-peering`, `moq-fabric/aiomoqt-relay`, `moq-fabric/mixed:laps+moqx-peering`. Each run's
+`meta.json` names its `mesh` and `cell`, and `media_off` when nothing subscribes, so its links carry only mesh
+control and keep-alives. Each adapter declares the meshes it speaks and its peer port; today all three speak
+moq-fabric on UDP 33434.
+
+```bash
+./bin/moqbench fabric run docker-mesh-example example-mesh-core      # five times or more per cell
+./bin/moqbench fabric run docker-mesh-example example-mesh-chaos
+./bin/mesh-scorecard.py results/fabric --out results/scorecard     # scorecard.json and scorecard.md
+```
+
+`deployments/docker-mesh-example.toml` is six aiomoqt-relays, `m1` to `m6`, every pair wired;
+`docker-mesh-moqx-example.toml` the same with moqx. The `mesh-*` scenarios name those relays: on a `ring` the
+ingest relay `m1` sits next to the egress relay `m6`, and a `ladder` puts `m1 m2 m3` on top and `m4 m5 m6` below.
+
+| scenario | topology | does | graded on |
+|---|---|---|---|
+| `mesh-reroute-phased` | ring | the direct link priced up and down at four group phases, twice each | loss, duplicates, longest gap |
+| `mesh-link-close` | ring | the direct link's session closed, reopened 30 s later | service convergence, loss, control cost |
+| `mesh-link-blackhole` | ring | the direct link drops everything for 60 s | detection, reconvergence, loss |
+| `mesh-node-kill`, `-stop`, `-freeze` | ladder | m2, then m5, killed, stopped or frozen for 30 s; every path crosses one | service convergence, loss |
+| `mesh-node-isolate` | ladder | every link of m2, then of m5, cut for 30 s | as above, with no session close to tell |
+| `mesh-link-flap` | ring | the direct link down 1 s and up 4 s twelve times, then fast flaps | storms, loss, CPU |
+| `mesh-partition-heal` | ladder | the rows cut apart for 20 s | the top row's continuity, the bottom row's recovery |
+| `mesh-leave-storm` | ladder | m3 stopped and started, m4 killed and started | storms, control messages, CPU, loss elsewhere |
+| `mesh-control-cost` | ladder | with no media: a link closed and reopened, a relay killed and started | bytes, packets and time to quiet per event |
+| `mesh-impaired-links` | ring | the direct link through three netem profiles | latency inflation, loss, route stability |
+
+The suites add `steady` on a line and a ring, `subscribe-race` and `announce-delivery`.
+
+Every summary has a `mesh` block (`lib/fabric/mesh_metrics.py`): end-to-end latency percentiles to p99.9 and the
+maximum; ms per hop fitted over the subscribers' hop counts, and net of configured link delay; path stretch; wire
+efficiency (bytes on every link against the payload times the links of the shortest-path tree, with links that carry
+the track twice); and per event the subscribers affected, service convergence (the worst subscriber's recovery),
+path convergence (until the carrying links stop changing), loss, duplicates, wire bytes and packets above the
+baseline, time to quiet, a storm flag, CPU-seconds above the baseline and excess latency. Control messages and
+bytes come from a relay whose adapter reports them (`Adapter.control_counters`); otherwise they are empty and
+`mesh-control-cost` stands in. The window is 10 s, or up to the next event.
+
+`bin/mesh-scorecard.py` reads every run under its paths (complete runs only: a partial `meta.json` or unfinished
+clients exclude a run, with the reason), groups them by scenario, topology and cell, and grades each metric in
+`scorecards/mesh-v1.toml`: A, B, C or F by thresholds, pass or fail for gates, I when a cell has fewer than
+`min_repeats` runs and SKIP when the cell cannot do it. A category's grade is its worst metric; there is no overall
+score. `scorecard.md` heads each cell with its builds, timers and hosts, then one table per category, then what was
+skipped or excluded and which runs fed each cell.
+
+Keep transport timers equal across cells, or read detection apart from reconvergence: a silent failure costs each
+relay's idle timeout before anything moves.
 
 ## Adapters
 

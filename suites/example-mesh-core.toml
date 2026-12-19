@@ -1,0 +1,64 @@
+description = "Mesh grading, core: steady delivery by hop count, phase-aimed planned reroutes, graceful and silent link failures, transit kills and stops, control cost without media, subscribers before the publisher and announcement delivery, on six relays named m1 to m6 (deployments/docker-mesh-example.toml). Run it at least five times per implementation, then grade with bin/mesh-scorecard.py."
+requires    = { relay = 6, subscriber = 1 }
+
+[[test]]
+type     = "fabric"
+scenario = "steady"
+topology = "line"
+seconds  = 90
+note     = "hops 0 to 5 from the ingest relay"
+
+[[test]]
+type     = "fabric"
+scenario = "steady"
+topology = "ring"
+seconds  = 60
+note     = "the egress relay one hop away the short way"
+
+[[test]]
+type     = "fabric"
+scenario = "mesh-reroute-phased"
+topology = "ring"
+seconds  = 150
+
+[[test]]
+type     = "fabric"
+scenario = "mesh-link-close"
+topology = "ring"
+seconds  = 80
+
+[[test]]
+type     = "fabric"
+scenario = "mesh-link-blackhole"
+topology = "ring"
+seconds  = 120
+
+[[test]]
+type     = "fabric"
+scenario = "mesh-node-kill"
+topology = "ladder"
+seconds  = 120
+
+[[test]]
+type     = "fabric"
+scenario = "mesh-node-stop"
+topology = "ladder"
+seconds  = 120
+
+[[test]]
+type     = "fabric"
+scenario = "mesh-control-cost"
+topology = "ladder"
+seconds  = 110
+
+[[test]]
+type     = "fabric"
+scenario = "subscribe-race"
+topology = "line"
+seconds  = 45
+
+[[test]]
+type     = "fabric"
+scenario = "announce-delivery"
+topology = "line"
+seconds  = 40

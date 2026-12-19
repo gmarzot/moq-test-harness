@@ -20,7 +20,6 @@ import config
 from fabric import certs, faults, topology
 from fabric.adapter import Unsupported
 from fabric.docker import CLIP, DockerFabric, FabricError, link_delays
-from fabric.moqx_peering import PEERING_PORT
 
 MODES = {'stream', 'setup', 'media', 'fetch', 'tuples', 'announce', 'sessions', 'config'}
 # Namespaces that concatenate alike under the run's namespace, and each publisher's extra object size.
@@ -39,6 +38,8 @@ LINK_KEYS = {'from_s', 'to_s', 'carries', 'label'}
 DEFAULTS = dict(object_size=1000, rate=30, group_size=30)
 # How often relay_events reads the relays' event logs.
 EVENTS_S = 0.5
+# A publisher trace line for the first object of a group, after its tsline host time.
+GROUP_START = re.compile(r'^(\S+) .*TRACE: MOQT send: object \d+\.0 ')
 # A video test's playout buffer, in the catalog and the player links.
 VIDEO_LATENCY_MS = 500
 # Where config-check mounts its files in the relay's image.
@@ -185,7 +186,8 @@ class Run:
             raise config.ConfigError(f'{at}: back_publisher is the publisher\'s relay')
         shape = test.get('topology', spec.topology)
         custom = [tuple(p) for p in test.get('links') or spec.custom]
-        self.links = topology.links(shape, spec.order, spec.hub, custom)
+        self.links = topology.links(shape, spec.order, spec.hub, custom, test.get('seed', spec.seed),
+                                    test.get('degree', spec.degree))
         spec.check_links(self.links, f'test {test["scenario"]}')
         self.fab = provider(deployment, self.links)
         self.draft = test.get('draft', spec.draft)
@@ -259,6 +261,11 @@ class Run:
             out.setdefault(n, set()).add(self.sub_draft)
         return out
 
+    def media_off(self):
+        """True when a stream starts no subscriber of any kind, so its links carry only mesh control."""
+        return (self.scen['mode'] == 'stream' and not subscriber_nodes(self.scen, self.fab.order)
+                and not self.subs and not self.scen['population'] and not self.back and not self.video_ns)
+
     def pub_ns(self, default):
         """The publisher's announcement: the test's pub_ns, else the scenario's, else default."""
         return self.test.get('pub_ns', self.scen.get('pub_ns', default))
@@ -286,7 +293,7 @@ class Run:
     def peer_argv(self, name, seconds):
         """A peer node's command from its template: {peers} dials each relay it names."""
         fab = self.fab
-        peers = ' '.join(f'--peer {fab.access(n)}:{PEERING_PORT}' for n in fab.spec.peer_dials(name))
+        peers = ' '.join(f'--peer {fab.access(n)}:{fab.adapter_for(n).peer_port}' for n in fab.spec.peer_dials(name))
         text = fab.spec.peer_template(name).format(peers=peers, node=name, seconds=int(seconds),
                                                    output=f'{self.dir}/peer-{name}.json',
                                                    namespace=self.ns, track=self.track)
@@ -388,9 +395,22 @@ class Run:
                     self.launch(f'back-{n}', self.sub_argv(n, sub_end - at, ns=self.back_ns, where=where), where=where)
             elif self.scen['population']:
                 self.populations(sub_end - sub_start - 2)
-        self.events = faults.Timeline(self.scen['event'], self.out / 'faults.jsonl').run(self.fab, start,
-                                                                                         subs=self.sub_action)
+        self.events = faults.Timeline(self.scen['event'], self.out / 'faults.jsonl').run(
+            self.fab, start, subs=self.sub_action, group_clock=self.group_clock)
         return self.wait(list(self.where), secs + 90)
+
+    def group_clock(self):
+        """(host time the publisher's latest group started, group length in seconds), or None before its first
+        group."""
+        where = self.where.get('pub')
+        if where is None:
+            return None
+        r = self.fab.exec(where, f"grep -E 'TRACE: MOQT send: object [0-9]+\\.0 ' {self.dir}/pub.log | tail -1",
+                          check=False)
+        m = GROUP_START.match(r.stdout.strip())
+        if not m:
+            return None
+        return float(m[1]), self.opts['group_size'] / self.opts['rate']
 
     def video_argv(self, seconds):
         """pub_media looping the deployment's clip on the publisher's relay, under its own namespace."""
@@ -643,7 +663,8 @@ class Run:
         meta = dict(label=self.label, deployment=self.dep.name, provider=fab.kind, test=self.test,
                     scenario=self.scen, links=self.links, order=fab.order, namespace=self.ns, track=self.track,
                     draft=self.draft, pub_draft=self.pub_draft, sub_draft=self.sub_draft, options=self.opts,
-                    adapter=fab.adapter.name, back_publisher=self.back,
+                    adapter=fab.adapter.name, back_publisher=self.back, mesh=fab.spec.mesh,
+                    cell=fab.spec.cell(fab.order), media_off=self.media_off(),
                     back_namespace=self.back_ns if self.back else None,
                     announce=self.announce_spec() if self.scen['mode'] == 'announce' else None,
                     adapters={n: fab.adapter_for(n).name for n in fab.order},

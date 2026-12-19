@@ -104,7 +104,7 @@ class Collection(unittest.TestCase):
 
     def test_only_the_video_scenario_asks(self):
         asks = sorted(p.stem for p in (ROOT / 'scenarios/fabric').glob('*.toml') if load_scenario(p.stem).get('relay_events'))
-        self.assertEqual(asks, ['video-demo', 'video-metric'])
+        self.assertEqual([a for a in asks if not a.startswith('mesh-')], ['video-demo', 'video-metric'])
 
 
 def track(h, fabric='subscribed', feed=None, n=0, viewers=1):

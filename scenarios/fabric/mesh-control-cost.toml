@@ -1,0 +1,35 @@
+description = "Control cost with no media: a publisher announces on m1 and nobody subscribes, so link bytes are mesh control and keep-alives. A link closed and reopened, then a relay killed and started; graded on bytes, messages and the time to quiet after each."
+mode           = "stream"
+publisher      = "ingest"
+subscribers    = []
+sub_start_s    = 2
+peering_poll_s = 1
+netdev_s       = 0.1
+relay_events   = true
+pub_ns         = true
+
+[[event]]
+at_s  = 20
+verb  = "link.close"
+on    = "m2"
+peer  = "m5"
+label = "m2-m5 closed"
+
+[[event]]
+at_s  = 40
+verb  = "link.open"
+on    = "m2"
+peer  = "m5"
+label = "m2-m5 reopened"
+
+[[event]]
+at_s  = 60
+verb  = "node.kill"
+on    = "m3"
+label = "m3 killed"
+
+[[event]]
+at_s  = 90
+verb  = "node.start"
+on    = "m3"
+label = "m3 back"

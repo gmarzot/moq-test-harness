@@ -23,6 +23,9 @@ class Adapter:
     cheap_state = False
     # The relay's process name (/proc/<pid>/comm), for CPU and memory sampling on VMs.
     process = ''
+    # Mesh protocols the relay peers with, and the UDP port its peers dial.
+    meshes = frozenset()
+    peer_port = None
 
     def render(self, node, ctx):
         """{relative path: text} for one relay node under nodes/<node>/."""
@@ -99,6 +102,11 @@ class Adapter:
     def poll_urls(self, node, fab=None):
         """{name: url} a poller beside the relay may fetch: name is peering, state or events (an event log)."""
         return {}
+
+    def control_counters(self, doc):
+        """(messages, bytes) of mesh control the relay has sent since it started, from one polled peering
+        document, or None when it does not report them."""
+        return None
 
     def sample(self, doc, namespace, track):
         """One polled peering document read for the run's track, with the keys it can tell:

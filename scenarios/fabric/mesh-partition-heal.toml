@@ -1,0 +1,21 @@
+description = "A partition on a ladder: every rung between the top row (m1 m2 m3, with the publisher) and the bottom row (m4 m5 m6) is cut for 20 s, then healed. The top keeps its media; the bottom recovers after the heal."
+mode           = "stream"
+publisher      = "ingest"
+subscribers    = ["all"]
+sub_start_s    = 2
+peering_poll_s = 1
+netdev_s       = 0.1
+relay_events   = true
+
+[[event]]
+at_s  = 20
+verb  = "partition"
+side  = "half"
+label = "rows cut apart"
+
+[[event]]
+at_s   = 40
+verb   = "heal"
+side   = "half"
+expect = "recovers"
+label  = "rows rejoined"

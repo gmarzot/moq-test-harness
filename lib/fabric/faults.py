@@ -2,12 +2,18 @@
 
 Verbs are relay-neutral: link.impair / link.down / link.clear act on the
 interfaces of one link network (both ends unless `direction` names one sender),
-node.* act on a relay's container, peer.* go through the adapter, and sub.*
-start, stop (SIGINT, so it prints its summary) or kill (SIGKILL) a subscriber
-the scenario names. Every applied event records the host-clock times
-bracketing it, so it can be laid over the clients' timelines.
+link.flap repeats link.down and link.clear, link.close / link.open end and
+redial the session through the dialing end's adapter, node.isolate / partition
+cut every run link around a node or a set of nodes (node.rejoin / heal restore
+them), node.* act on a relay's container, peer.* go through the adapter, and
+sub.* start, stop (SIGINT, so it prints its summary) or kill (SIGKILL) a
+subscriber the scenario names. Every applied event records the host-clock times
+bracketing it, so it can be laid over the clients' timelines; `phase` holds an
+event until the publisher reaches that point of its group.
 """
+from concurrent.futures import ThreadPoolExecutor
 import json
+import math
 import re
 import shlex
 import time
@@ -18,8 +24,15 @@ from fabric.adapter import Unsupported
 NETEM_LIMIT = 200000
 SAFE_SPEC = re.compile(r'^[A-Za-z0-9.% ]+$')
 SUB_VERBS = {'sub.start', 'sub.stop', 'sub.kill'}
+# Verbs that apply a link verb to every run link around a node or across a partition.
+CUT_VERBS = {'node.isolate': 'link.down', 'node.rejoin': 'link.clear', 'partition': 'link.down', 'heal': 'link.clear'}
 VERBS = {'link.impair', 'link.down', 'link.clear', 'node.kill', 'node.stop', 'node.start', 'node.freeze',
-         'node.thaw', 'peer.add', 'peer.remove', 'peer.restart', 'peer.metric', *SUB_VERBS}
+         'node.thaw', 'peer.add', 'peer.remove', 'peer.restart', 'peer.metric', 'link.close', 'link.open',
+         'link.flap', *CUT_VERBS, *SUB_VERBS}
+# Static link profiles a link.impair names instead of a netem spec.
+PROFILES = {'regional-clean': 'delay 10ms 1ms', 'transcontinental': 'delay 40ms 3ms loss 0.1%',
+            'longhaul-lossy': 'delay 80ms 8ms loss 1%'}
+FLAP_KEYS = ('down_s', 'up_s', 'count')
 # Per-event verdicts; bounded-gap needs max_gap_ms.
 EXPECTS = {'hitless', 'group-loss', 'no-gap', 'bounded-gap', 'recovers'}
 
@@ -157,6 +170,52 @@ def ends(fab, ev):
     return a, b, senders
 
 
+def side_nodes(side, order):
+    """The relays a partition's side names: "half" (the first half of order) or a list of nodes or roles."""
+    if side == 'half':
+        return order[:len(order) // 2]
+    return sorted({topology.resolve(n, order) for n in side}, key=order.index)
+
+
+def cut_links(fab, ev):
+    """The relays on the cut side and the run links with exactly one end among them."""
+    side = ([topology.resolve(ev['on'], fab.order)] if ev['verb'].startswith('node.')
+            else side_nodes(ev['side'], fab.order))
+    return side, [[a, b] for a, b in fab.links if (a in side) != (b in side)]
+
+
+def both_ways(fab, verb, link_list):
+    """verb on both directions of every link, run together so the cut lands at once; one record per end,
+    with the end's reason when the fabric cannot impair it."""
+    def end(pair):
+        s, o = pair
+        try:
+            return dict(fab.link_action(verb, s, o, None, 'send'), link=[s, o])
+        except Unsupported as exc:
+            return {'node': s, 'link': [s, o], 'rc': None, 'skipped': str(exc)}
+    jobs = [(s, o) for a, b in link_list for s, o in ((a, b), (b, a))]
+    with ThreadPoolExecutor(max_workers=min(16, len(jobs))) as pool:
+        return list(pool.map(end, jobs))
+
+
+def expand(events):
+    """The events with each link.flap replaced by count link.down / link.clear pairs: down at at_s + i × (down_s +
+    up_s), clear down_s later, each labelled with its place in the flap."""
+    out = []
+    for ev in events:
+        if ev.get('verb') != 'link.flap':
+            out.append(ev)
+            continue
+        base = {k: v for k, v in ev.items() if k not in FLAP_KEYS}
+        label, count, period = ev.get('label') or 'link.flap', ev['count'], ev['down_s'] + ev['up_s']
+        for i in range(count):
+            t = ev['at_s'] + i * period
+            for verb, at, word in (('link.down', t, 'down'), ('link.clear', t + ev['down_s'], 'up')):
+                out.append(dict(base, verb=verb, at_s=at, flap=[i + 1, count],
+                                label=f'{label} (flap {i + 1}/{count} {word})'))
+    return out
+
+
 def apply(fab, ev, subs=None):
     """Apply one event; returns the event with its resolved nodes, host times and outcome. subs(verb, name)
     performs a sub.* verb and returns {on, t0, t1, rc}."""
@@ -170,12 +229,43 @@ def apply(fab, ev, subs=None):
                 raise FaultError(f'{verb} needs a run with named subscribers')
             out.update(subs(verb, ev['sub']))
             out['ok'] = out['rc'] == 0
+        elif verb == 'link.flap':
+            raise FaultError('link.flap runs as the link.down and link.clear events faults.expand makes of it')
+        elif verb in ('link.close', 'link.open'):
+            a = topology.resolve(ev['on'], fab.order)
+            b = topology.resolve(ev['peer'], fab.order)
+            d = topology.dialer(a, b, fab.order, fab.spec.dialers)
+            far = b if d == a else a
+            ad = fab.adapter_for(d)
+            r = (ad.peer_remove(fab, d, far) if verb == 'link.close'
+                 else ad.peer_add(fab, d, far, fab.spec.metrics.get((d, far))))
+            out.update(on=a, peer=b, dialer=d, t0=r['t0'], t1=r['t1'], status=r['status'], response=r['body'][:500],
+                       ok=200 <= r['status'] < 300)
+        elif verb in CUT_VERBS:
+            side, link_list = cut_links(fab, ev)
+            if verb.startswith('node.'):
+                out['on'] = side[0]
+            else:
+                out['side'] = side
+            out.update(links=link_list, ends=[])
+            if not link_list:
+                raise Unsupported(f'no link of the run joins {", ".join(side)} to the other relays')
+            out['ends'] = both_ways(fab, CUT_VERBS[verb], link_list)
+            done = [e for e in out['ends'] if 'skipped' not in e]
+            if not done:
+                raise Unsupported(out['ends'][0]['skipped'])
+            out.update(t0=min(e['t0'] for e in done), t1=max(e['t1'] for e in done),
+                       ok=len(done) == len(out['ends']) and all(e['rc'] == 0 for e in done))
         elif verb.startswith('link.'):
             a, b, senders = ends(fab, ev)
+            if verb == 'link.impair' and 'profile' in ev:
+                if ev['profile'] not in PROFILES:
+                    raise FaultError(f'profile must be one of {", ".join(sorted(PROFILES))}, not {ev["profile"]!r}')
+                out['netem'] = PROFILES[ev['profile']]
             out.update(on=a, peer=b, ends=[])
             for s in senders:
                 other = b if s == a else a
-                out['ends'].append(fab.link_action(verb, s, other, ev.get('netem'), ev.get('side', 'send')))
+                out['ends'].append(fab.link_action(verb, s, other, out.get('netem'), ev.get('side', 'send')))
             out.update(t0=out['ends'][0]['t0'], t1=out['ends'][-1]['t1'],
                        ok=all(e['rc'] == 0 for e in out['ends']))
         elif verb.startswith('node.'):
@@ -225,6 +315,11 @@ def validate(events, order, subscribers=()):
             raise FaultError(f'{at}: accept is true or false, on a peer.* event')
         if 'host' in ev and (ev['verb'] != 'peer.add' or not isinstance(ev['host'], str) or not ev['host']):
             raise FaultError(f'{at}: host is the address a peer.add dials instead of the peer\'s')
+        if 'phase' in ev and (not number(ev['phase']) or not 0 <= ev['phase'] < 1):
+            raise FaultError(f'{at}: phase is a point in the publisher\'s group, from 0 up to but not including 1')
+        if 'profile' in ev and (ev['verb'] != 'link.impair' or not isinstance(ev['profile'], str)
+                                or ev['profile'] not in PROFILES):
+            raise FaultError(f'{at}: profile names a link.impair profile: {", ".join(sorted(PROFILES))}')
         for name in ev.get('subs', []):
             if name not in subscribers:
                 raise FaultError(f'{at}: subs names {name!r}, which is no named subscriber')
@@ -239,11 +334,27 @@ def validate(events, order, subscribers=()):
                 raise FaultError(f'{at}: subscriber {name} is not running')
             life[name] = 'running' if ev['verb'] == 'sub.start' else 'ended'
             continue
+        if ev['verb'] in ('partition', 'heal'):
+            side = ev.get('side')
+            if side != 'half' and (not isinstance(side, list) or not side or not all(isinstance(n, str) for n in side)):
+                raise FaultError(f'{at}: side is "half" or a list of the relays or roles on one side')
+            if len(side_nodes(side, order)) == len(order):
+                raise FaultError(f'{at}: side must leave at least one relay on the other side')
+            continue
         topology.resolve(ev.get('on', ''), order)
         if ev['verb'].startswith(('link.', 'peer.')):
             topology.resolve(ev.get('peer', ''), order)
-        if ev['verb'] == 'link.impair' and not SAFE_SPEC.match(ev.get('netem', '') or '-'):
-            raise FaultError(f'{at}: link.impair needs a netem spec such as "delay 20ms loss 1%"')
+        if ev['verb'] == 'link.impair' and 'profile' in ev:
+            if 'netem' in ev:
+                raise FaultError(f'{at}: link.impair takes a netem spec or a profile, not both')
+        elif ev['verb'] == 'link.impair' and not SAFE_SPEC.match(ev.get('netem', '') or '-'):
+            raise FaultError(f'{at}: link.impair needs a netem spec such as "delay 20ms loss 1%", or a profile')
+        if ev['verb'] == 'link.flap':
+            if (not all(number(ev.get(k)) and ev[k] > 0 for k in ('down_s', 'up_s'))
+                    or not isinstance(ev.get('count'), int) or isinstance(ev['count'], bool) or ev['count'] < 1):
+                raise FaultError(f'{at}: link.flap needs down_s and up_s above 0 seconds and a count of at least 1')
+            if 'phase' in ev:
+                raise FaultError(f'{at}: link.flap takes no phase: its downs and ups follow at_s, down_s and up_s')
         if ev['verb'] == 'peer.metric' and not isinstance(ev.get('metric'), int):
             raise FaultError(f'{at}: peer.metric needs an integer metric')
     idle = [n for n in subscribers if n not in life]
@@ -251,22 +362,57 @@ def validate(events, order, subscribers=()):
         raise FaultError(f'no sub.start event for {", ".join(idle)}')
 
 
+def number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def wait(until, stop):
+    """Sleep until the controller's monotonic clock reaches until; False when stop() ends the wait first."""
+    while time.monotonic() < until:
+        if stop():
+            return False
+        time.sleep(max(0.0, min(0.05, until - time.monotonic())))
+    return True
+
+
+def aim(fab, phase, t_first, group_s):
+    """(monotonic time, host minus monotonic) of the next host time at which the publisher, which started a group
+    at t_first, is at phase of its group_s-long group."""
+    host = fab.now()
+    # fab.now() starts a command before it reads the clock, so the reading belongs to the call's end.
+    offset = host - time.monotonic()
+    target = t_first + (math.ceil((host - t_first) / group_s - phase) + phase) * group_s
+    return target - offset, offset
+
+
 class Timeline:
-    """Apply events at their offsets from start (controller monotonic), logging each to a JSONL file."""
+    """Apply events at their offsets from start (controller monotonic), logging each to a JSONL file. A link.flap
+    is expanded here into its downs and ups."""
 
     def __init__(self, events, log_path):
-        self.events = sorted(events, key=lambda e: e['at_s'])
+        self.events = sorted(expand(events), key=lambda e: e['at_s'])
         self.log_path = log_path
 
-    def run(self, fab, start, stop=lambda: False, subs=None):
+    def run(self, fab, start, stop=lambda: False, subs=None, group_clock=None):
+        """group_clock() returns (host time a publisher group started, seconds per group), or None. An event
+        with a phase waits past its at_s for that point of a group, and records the phase it was released at as
+        aimed_phase; without a group clock it runs at at_s and records phase_unaimed."""
         done = []
         with open(self.log_path, 'a') as log:
             for ev in self.events:
-                while time.monotonic() < start + ev['at_s']:
-                    if stop():
-                        return done
-                    time.sleep(max(0.0, min(0.05, start + ev['at_s'] - time.monotonic())))
+                if not wait(start + ev['at_s'], stop):
+                    return done
+                aimed = None
+                if 'phase' in ev:
+                    clock = group_clock() if group_clock else None
+                    if clock and clock[1] > 0:
+                        when, offset = aim(fab, ev['phase'], *clock)
+                        if not wait(when, stop):
+                            return done
+                        aimed = round((time.monotonic() + offset - clock[0]) / clock[1] % 1, 4) % 1
                 rec = apply(fab, ev, subs)
+                if 'phase' in ev:
+                    rec.update({'aimed_phase': aimed} if aimed is not None else {'phase_unaimed': True})
                 done.append(rec)
                 log.write(json.dumps(rec) + '\n')
                 log.flush()

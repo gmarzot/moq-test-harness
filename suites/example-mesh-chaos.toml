@@ -1,0 +1,38 @@
+description = "Mesh grading, chaos: frozen and isolated transits, link flaps, a partition and its heal, relays leaving mid-broadcast and impaired links, on six relays named m1 to m6 (deployments/docker-mesh-example.toml). Run it at least five times per implementation, then grade with bin/mesh-scorecard.py."
+requires    = { relay = 6, subscriber = 1 }
+
+[[test]]
+type     = "fabric"
+scenario = "mesh-node-freeze"
+topology = "ladder"
+seconds  = 120
+
+[[test]]
+type     = "fabric"
+scenario = "mesh-node-isolate"
+topology = "ladder"
+seconds  = 140
+
+[[test]]
+type     = "fabric"
+scenario = "mesh-link-flap"
+topology = "ring"
+seconds  = 140
+
+[[test]]
+type     = "fabric"
+scenario = "mesh-partition-heal"
+topology = "ladder"
+seconds  = 70
+
+[[test]]
+type     = "fabric"
+scenario = "mesh-leave-storm"
+topology = "ladder"
+seconds  = 160
+
+[[test]]
+type     = "fabric"
+scenario = "mesh-impaired-links"
+topology = "ring"
+seconds  = 130

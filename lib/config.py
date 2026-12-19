@@ -126,8 +126,10 @@ class Fabric:
     KEYS = {'adapter', 'image', 'topology', 'order', 'hub', 'links', 'wire', 'subnet', 'threads',
             'check_interval_ms', 'draft', 'aiomoqt', 'aiopquic', 'lab_image', 'stack_dir', 'client_python',
             'dial', 'metrics', 'peer_pip', 'peer_command', 'peer_image', 'link_delay_ms', 'link_delays', 'clip',
-            'player', 'viewer_address', 'moqx_api', 'scope_id'}
+            'player', 'viewer_address', 'moqx_api', 'scope_id', 'mesh', 'seed', 'degree', 'link_prefix'}
     ADAPTERS = {'moqx-peering', 'laps', 'aiomoqt-relay'}
+    # Relay mesh protocols; each relay's adapter must speak the fabric's.
+    MESHES = ('moq-fabric', 'mosh')
     DEFAULT_IMAGES = {'moqx-peering': 'moqx-peering:latest'}
     # moqx's peering config and admin routes: peering.method and /peering, or the fabric block alone and /fabric.
     MOQX_APIS = ('peering', 'fabric')
@@ -144,7 +146,7 @@ class Fabric:
     PEER_FIELDS = {'peers', 'node', 'seconds', 'output', 'namespace', 'track'}
 
     def __init__(self, data, relays, where, nodes=None):
-        from fabric import topology
+        from fabric import adapter as fabric_adapter, topology
         only_keys(f'{where}: fabric', data, self.KEYS)
         self.nodes = nodes or {}
         # {relay: its host}: relays the harness does not run, which accept peers only.
@@ -162,6 +164,9 @@ class Fabric:
                 raise ConfigError(f'{where}: fabric scope_id must be a whole number, not {self.scope_id!r}')
             if self.moqx_api != 'fabric':
                 raise ConfigError(f'{where}: fabric scope_id needs moqx_api = "fabric"')
+        self.mesh = data.get('mesh', 'moq-fabric')
+        if self.mesh not in self.MESHES:
+            raise ConfigError(f'{where}: fabric mesh must be one of {", ".join(self.MESHES)}, not {self.mesh!r}')
         self.order = list(data.get('order') or relays)
         if sorted(self.order) != sorted(relays):
             raise ConfigError(f'{where}: fabric order must name every relay node once: {", ".join(relays)}')
@@ -174,6 +179,10 @@ class Fabric:
         if self.wire not in ('full', 'topology'):
             raise ConfigError(f'{where}: fabric wire must be full (a network for every relay pair) or topology')
         self.subnet = data.get('subnet', '10.77.0.0/16')
+        # The random topology's seed and degree, and the prefix length of each link network.
+        self.seed = data.get('seed', 1)
+        self.degree = data.get('degree', 3)
+        self.link_prefix = data.get('link_prefix', 24)
         self.threads = data.get('threads', 2)
         self.check_interval_ms = data.get('check_interval_ms', 5000)
         self.draft = data.get('draft', 18)
@@ -196,6 +205,8 @@ class Fabric:
             adapter = self.node_adapter(n)
             if adapter not in self.ADAPTERS:
                 raise ConfigError(f'{where}: node {n}: adapter must be one of {", ".join(sorted(self.ADAPTERS))}')
+            if self.mesh not in fabric_adapter.get(adapter).meshes:
+                raise ConfigError(f'{where}: node {n}: a {adapter} relay does not speak the {self.mesh} mesh')
             if n in self.outside:
                 continue
             if not self.node_image(n):
@@ -274,14 +285,20 @@ class Fabric:
         if self.check_interval_ms < 2000:
             raise ConfigError(f'{where}: fabric check_interval_ms must be at least 2000')
         try:
-            self.links = topology.links(self.topology, self.order, self.hub, self.custom)
-            topology.addressing(self.order, [], self.subnet, self.wired())
+            self.links = topology.links(self.topology, self.order, self.hub, self.custom, self.seed, self.degree)
+            topology.addressing(self.order, [], self.subnet, self.wired(), self.link_prefix)
         except (topology.TopologyError, ValueError) as exc:
             raise ConfigError(f'{where}: fabric: {exc}') from exc
         self.check_links(self.links, where)
 
     def node_adapter(self, name):
         return self.nodes.get(name, {}).get('adapter', self.adapter)
+
+    def cell(self, order=None):
+        """The mesh and the relay implementation under test: <mesh>/<adapter>, or <mesh>/mixed:<a>+<b> when the
+        relays differ."""
+        used = sorted({self.node_adapter(n) for n in (order or self.order)})
+        return f'{self.mesh}/{used[0]}' if len(used) == 1 else f'{self.mesh}/mixed:{"+".join(used)}'
 
     def node_image(self, name):
         """A relay's own image, else its adapter's: the fabric image, a default, or for aiomoqt-relay the peer image."""
@@ -652,7 +669,8 @@ class Suite:
     KEYS = {'description', 'requires', 'test'}
     TEST_KEYS = {'type', 'tool', 'video', 'max_per_box', 'seconds', 'suffix', 'subscriber_nodes', 'relay', 'threads', 'note', *SETTINGS}
     FABRIC_KEYS = {'type', 'scenario', 'topology', 'links', 'seconds', 'suffix', 'note', 'draft', 'pub_draft',
-                   'sub_draft', 'object_size', 'rate', 'group_size', 'pub_ns', 'peering_poll_s', 'slo_ms', 'subs'}
+                   'sub_draft', 'object_size', 'rate', 'group_size', 'pub_ns', 'peering_poll_s', 'slo_ms', 'subs',
+                   'seed', 'degree'}
 
     def __init__(self, name, data):
         self.name = name

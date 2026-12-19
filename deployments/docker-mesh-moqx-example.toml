@@ -1,0 +1,51 @@
+# Example: docker-mesh-example.toml with six moqx relays. moqx from 0.4.0-rc2
+# peers only services that carry a scope ID, hence scope_id.
+provider = "docker"
+host     = "local"
+tag      = "meshx"
+
+[fabric]
+adapter  = "moqx-peering"
+image    = "moqx-peering:latest"   # bin/moqx-peering-build.sh
+moqx_api = "fabric"
+scope_id = 0
+mesh     = "moq-fabric"
+topology = "ring"
+order    = ["m1", "m2", "m3", "m4", "m5", "m6"]
+draft    = 18
+check_interval_ms = 2000
+
+[[nodes]]
+name  = "m1"
+roles = ["relay"]
+cpus  = "2-3"
+
+[[nodes]]
+name  = "m2"
+roles = ["relay"]
+cpus  = "4-5"
+
+[[nodes]]
+name  = "m3"
+roles = ["relay"]
+cpus  = "6-7"
+
+[[nodes]]
+name  = "m4"
+roles = ["relay"]
+cpus  = "8-9"
+
+[[nodes]]
+name  = "m5"
+roles = ["relay"]
+cpus  = "10-11"
+
+[[nodes]]
+name  = "m6"
+roles = ["relay"]
+cpus  = "12-13"
+
+[[nodes]]
+name  = "client"
+roles = ["publisher", "subscriber", "probe"]
+cpus  = "0-1,14-15"

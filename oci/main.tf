@@ -105,6 +105,12 @@ variable "extra_udp_ports" {
 
 // Hosts of the same fabric in other regions, as /32s: they reach the relays'
 // client and peering ports over the Internet gateway, and nothing else.
+variable "fabric_peer_ports" {
+  description = "UDP ports relays peer on besides the client port: moq-fabric's 33434; a mesh that peers on the client port needs none."
+  type        = list(number)
+  default     = [33434]
+}
+
 variable "fabric_peers" {
   type    = list(string)
   default = []
@@ -221,8 +227,8 @@ locals {
   // Ports the harness uses: SSH, MoQ relay range, relay admin, node_exporter, plus the extras.
   ingress_tcp = distinct(concat([22, 4433, 4533, 4500, 9100, 5201], var.extra_tcp_ports))
   ingress_udp = distinct(concat([443, 4433, 4533, 5201], var.extra_udp_ports))
-  // MoQT clients and moq-fabric peering.
-  fabric_udp = [4433, 33434]
+  // MoQT clients and mesh peering.
+  fabric_udp = distinct(concat([4433], var.fabric_peer_ports))
   image      = var.image_ocid != "" ? var.image_ocid : data.oci_core_images.newest[0].images[0].id
 }
 

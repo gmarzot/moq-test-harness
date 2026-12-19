@@ -33,6 +33,8 @@ class Laps(Adapter):
     client_path = ''
     drafts = (18,)
     process = 'lapsRelay'
+    meshes = frozenset({'moq-fabric'})
+    peer_port = PEERING_PORT
 
     def command(self, node, ctx):
         fab = ctx['fabric']
