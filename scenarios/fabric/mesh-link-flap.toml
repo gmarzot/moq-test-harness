@@ -1,0 +1,30 @@
+description = "Link flaps on a ring: the direct link from the ingest to the egress relay goes down for 1 s and up for 4 s, twelve times; later down 0.2 s and up 0.8 s, twenty times. Graded on storms, loss per flap and CPU."
+mode           = "stream"
+publisher      = "ingest"
+subscribers    = ["all"]
+sub_start_s    = 2
+peering_poll_s = 1
+netdev_s       = 0.1
+relay_events   = true
+
+[[event]]
+at_s   = 20
+verb   = "link.flap"
+on     = "ingest"
+peer   = "egress"
+down_s = 1
+up_s   = 4
+count  = 12
+expect = "recovers"
+label  = "direct link flaps"
+
+[[event]]
+at_s   = 100
+verb   = "link.flap"
+on     = "ingest"
+peer   = "egress"
+down_s = 0.2
+up_s   = 0.8
+count  = 20
+expect = "recovers"
+label  = "direct link flaps fast"

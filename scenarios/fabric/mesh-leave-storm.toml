@@ -1,0 +1,36 @@
+description = "Relays leaving a ladder mid-broadcast: m3 stopped and started again, then m4 killed and started again. The others must settle: graded on storms, control messages, CPU and loss at the other subscribers."
+mode           = "stream"
+publisher      = "ingest"
+subscribers    = ["all"]
+sub_start_s    = 2
+peering_poll_s = 1
+netdev_s       = 0.1
+relay_events   = true
+
+[[event]]
+at_s   = 20
+verb   = "node.stop"
+on     = "m3"
+expect = "recovers"
+label  = "m3 leaves"
+
+[[event]]
+at_s   = 60
+verb   = "node.start"
+on     = "m3"
+expect = "recovers"
+label  = "m3 returns"
+
+[[event]]
+at_s   = 90
+verb   = "node.kill"
+on     = "m4"
+expect = "recovers"
+label  = "m4 killed"
+
+[[event]]
+at_s   = 130
+verb   = "node.start"
+on     = "m4"
+expect = "recovers"
+label  = "m4 returns"

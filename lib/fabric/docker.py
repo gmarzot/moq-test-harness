@@ -167,7 +167,8 @@ class DockerFabric:
         self.outside = outside_addresses(self.spec, strict=False)
         self.managed = [n for n in self.order if n not in self.outside]
         wired = [p for p in self.spec.wired(self.links) if not set(p) & set(self.outside)]
-        self.addr = topology.addressing(self.managed, self.clients + self.peers, self.spec.subnet, wired)
+        self.addr = topology.addressing(self.managed, self.clients + self.peers, self.spec.subnet, wired,
+                                        self.spec.link_prefix)
         self.addr['access']['hosts'].update({n: ip for n, ip in self.outside.items() if ip})
         self.addr['links'].update(outside_links(self.order, self.outside))
         self.project = f'mb-{deployment.name}'.lower()

@@ -108,7 +108,8 @@ class Config(unittest.TestCase):
             if path.name.endswith('.local.toml'):
                 continue
             scen = load_scenario(path.stem)
-            order = ['laps', 'via-1', 'moqx', 'via-2'] if path.stem.startswith('via-') else ['r1', 'r2', 'r3']
+            order = (['laps', 'via-1', 'moqx', 'via-2'] if path.stem.startswith('via-')
+                     else [f'm{i}' for i in range(1, 7)] if path.stem.startswith('mesh-') else ['r1', 'r2', 'r3'])
             faults.validate(scen['event'], order, [s['name'] for s in scen['subscriber']])
 
 

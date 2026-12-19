@@ -5,16 +5,19 @@ Each link is dialed from one side only: the node earlier in `order` dials.
 """
 from collections import deque
 import ipaddress
+import math
+import random
 
-SHAPES = {'line', 'star', 'ring', 'full', 'custom'}
+SHAPES = {'line', 'star', 'ring', 'full', 'custom', 'ladder', 'grid', 'tree', 'random'}
+LINK_PREFIXES = (24, 26, 28)
 
 
 class TopologyError(ValueError):
     """A topology that cannot be built, and why."""
 
 
-def links(shape, order, hub=None, custom=()):
-    """Links of a shape over the nodes in order, each as (dialer, listener)."""
+def links(shape, order, hub=None, custom=(), seed=1, degree=3):
+    """Links of a shape over the nodes in order, each as (dialer, listener); seed and degree shape random."""
     order = list(order)
     if len(order) < 2:
         raise TopologyError('a fabric needs at least two relays')
@@ -35,11 +38,55 @@ def links(shape, order, hub=None, custom=()):
         pairs = [(hub, n) for n in order if n != hub]
     elif shape == 'full':
         pairs = [(a, b) for i, a in enumerate(order) for b in order[i + 1:]]
+    elif shape == 'ladder':
+        if len(order) < 4 or len(order) % 2:
+            raise TopologyError('a ladder needs an even number of relays, at least four')
+        top, bottom = order[:len(order) // 2], order[len(order) // 2:]
+        pairs = list(zip(top, top[1:])) + list(zip(bottom, bottom[1:])) + list(zip(top, bottom))
+    elif shape == 'grid':
+        if len(order) < 4:
+            raise TopologyError('a grid needs at least four relays')
+        cols = math.ceil(math.sqrt(len(order)))
+        pairs = [(order[i], order[i + 1]) for i in range(len(order) - 1) if (i + 1) % cols]
+        pairs += [(order[i], order[i + cols]) for i in range(len(order) - cols)]
+    elif shape == 'tree':
+        pairs = [(order[(i - 1) // 2], order[i]) for i in range(1, len(order))]
+    elif shape == 'random':
+        pairs = random_regular(order, degree, seed)
     else:
         pairs = [tuple(p) for p in custom]
         if not pairs:
             raise TopologyError('a custom topology needs links')
     return normalize(pairs, order)
+
+
+def random_regular(order, degree, seed):
+    """A connected degree-regular graph over order, fixed by seed on every Python version: stubs are paired
+    with Random.random() alone, restarting when no valid pair is left."""
+    n = len(order)
+    if not isinstance(degree, int) or isinstance(degree, bool) or not 2 <= degree < n or n * degree % 2:
+        raise TopologyError(f'a random topology needs a degree from 2 to {n - 1} with relays × degree even, '
+                            f'not {degree!r} over {n} relays')
+    if not isinstance(seed, int) or isinstance(seed, bool):
+        raise TopologyError(f'a random topology\'s seed is an integer, not {seed!r}')
+    rng = random.Random(seed)
+    for _ in range(1000):
+        stubs = [m for m in order for _ in range(degree)]
+        pairs = set()
+        while stubs:
+            for _ in range(100):
+                i, j = int(rng.random() * len(stubs)), int(rng.random() * len(stubs))
+                a, b = stubs[i], stubs[j]
+                if a != b and (a, b) not in pairs and (b, a) not in pairs:
+                    break
+            else:
+                break
+            for k in sorted((i, j), reverse=True):
+                stubs.pop(k)
+            pairs.add((a, b))
+        if not stubs and connected(pairs, order):
+            return list(pairs)
+    raise TopologyError(f'no connected {degree}-regular graph over {n} relays from seed {seed}')
 
 
 def normalize(pairs, order):
@@ -124,8 +171,9 @@ def resolve(name, order):
     raise TopologyError(f'{name!r} is neither a node nor ingest, egress or transit')
 
 
-def addressing(order, clients, subnet='10.77.0.0/16', wire=None):
-    """Static addresses: one access network for clients and relays, one /24 per wired relay pair.
+def addressing(order, clients, subnet='10.77.0.0/16', wire=None, link_prefix=24):
+    """Static addresses: one access network for clients and relays, one link network (/24, /26 or /28 by
+    link_prefix) per wired relay pair.
 
     wire is the set of pairs that get a link network, by default every pair, so a
     link can be added at runtime. Returns {'access': {...}, 'links': {(a, b): {...}}}.
@@ -133,6 +181,8 @@ def addressing(order, clients, subnet='10.77.0.0/16', wire=None):
     net = ipaddress.ip_network(subnet)
     if net.prefixlen > 16:
         raise TopologyError(f'subnet {subnet} must be a /16 or larger')
+    if link_prefix not in LINK_PREFIXES or isinstance(link_prefix, bool):
+        raise TopologyError(f'link_prefix must be 24, 26 or 28, not {link_prefix!r}')
     base = int(net.network_address)
     access = {'subnet': f'{ipaddress.ip_address(base)}/24', 'hosts': {}}
     for i, c in enumerate(clients):
@@ -140,13 +190,18 @@ def addressing(order, clients, subnet='10.77.0.0/16', wire=None):
     for i, r in enumerate(order):
         access['hosts'][r] = str(ipaddress.ip_address(base + 101 + i))
     pairs = normalize(wire if wire is not None else links('full', order), order)
-    if len(pairs) > 250:
-        raise TopologyError('too many link networks for one /16')
+    size = 1 << (32 - link_prefix)
+    limit = 250 * (256 // size)
+    if len(pairs) > limit:
+        raise TopologyError(f'too many link networks for one /16: {len(pairs)}, at most {limit} '
+                            f'/{link_prefix} networks')
+    # Link networks fill x.y.1.0 to x.y.250.255; Docker holds .1 of each as its gateway.
+    ends = (11, 12) if size >= 64 else (2, 3)
     out = {}
-    for k, (a, b) in enumerate(pairs, 1):
-        third = base + k * 256
-        out[(a, b)] = {'name': f'l-{a}-{b}', 'subnet': f'{ipaddress.ip_address(third)}/24',
-                       a: str(ipaddress.ip_address(third + 11)), b: str(ipaddress.ip_address(third + 12))}
+    for k, (a, b) in enumerate(pairs):
+        first = base + 256 + k * size
+        out[(a, b)] = {'name': f'l-{a}-{b}', 'subnet': f'{ipaddress.ip_address(first)}/{link_prefix}',
+                       a: str(ipaddress.ip_address(first + ends[0])), b: str(ipaddress.ip_address(first + ends[1]))}
     return {'access': access, 'links': out}
 
 

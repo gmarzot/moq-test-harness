@@ -1,0 +1,36 @@
+description = "Transit failures on a ladder (top row m1 m2 m3, bottom row m4 m5 m6, publisher on m1): m2, then m5, frozen (its cgroup paused) for 30 s. Every path from m1 to m6 crosses m2 or m5, so at least one of the two hits the path in use; the worst event grades the cell. A subscriber on the failed relay is SKIP."
+mode           = "stream"
+publisher      = "ingest"
+subscribers    = ["all"]
+sub_start_s    = 2
+peering_poll_s = 1
+netdev_s       = 0.1
+relay_events   = true
+
+[[event]]
+at_s   = 20
+verb   = "node.freeze"
+on     = "m2"
+expect = "recovers"
+label  = "m2 frozen"
+
+[[event]]
+at_s   = 50
+verb   = "node.thaw"
+on     = "m2"
+expect = "recovers"
+label  = "m2 back"
+
+[[event]]
+at_s   = 70
+verb   = "node.freeze"
+on     = "m5"
+expect = "recovers"
+label  = "m5 frozen"
+
+[[event]]
+at_s   = 100
+verb   = "node.thaw"
+on     = "m5"
+expect = "recovers"
+label  = "m5 back"

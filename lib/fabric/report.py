@@ -12,6 +12,7 @@ import statistics
 import sys
 
 from fabric import adapter as adapters
+from fabric import mesh_metrics
 from fabric import topology
 from fabric.moqx_peering import namespaces_in
 import telemetry
@@ -220,10 +221,11 @@ def unmeasured(meta):
     return {p for p in links if p & outside}
 
 
-def nft_rates(run_dir, meta):
+def nft_rates(run_dir, meta, packets=False):
     """{(src, dst): [(t, bytes/s)]} from each relay's per-peer nft counters (VM fabrics): what it sent, and what an
-    outside relay sent it."""
+    outside relay sent it; packets/s with packets."""
     out, outside = {}, set(meta.get('outside') or {})
+    col = 1 if packets else 0
     for n in meta['order']:
         path = Path(run_dir) / f'monitor-{n}.jsonl'
         if not path.is_file():
@@ -241,18 +243,19 @@ def nft_rates(run_dir, meta):
             now.update({(peer, n): v for peer, v in (nft.get('in') or {}).items() if peer in outside})
             if prev:
                 dt = row['t_wall'] - prev[0]
-                for edge, (b, _) in now.items():
+                for edge, v in now.items():
                     if edge in prev[1] and dt > 0:
-                        out.setdefault(edge, []).append((row['t_wall'], (b - prev[1][edge][0]) / dt))
+                        out.setdefault(edge, []).append((row['t_wall'], (v[col] - prev[1][edge][col]) / dt))
             prev = (row['t_wall'], now)
     return out
 
 
-def link_rates(run_dir, meta):
+def link_rates(run_dir, meta, packets=False):
     """{(src, dst): [(t, bytes/s)]}: what each relay sent to each peer, from nft counters on VMs or
-    each link interface's counters on Docker."""
+    each link interface's counters on Docker; packets/s with packets."""
     if meta.get('provider') == 'vm':
-        return nft_rates(run_dir, meta)
+        return nft_rates(run_dir, meta, packets)
+    col = 3 if packets else 2
     out = {}
     for n in meta['order']:
         path = Path(run_dir) / f'poll-net-{n}.jsonl'
@@ -271,7 +274,7 @@ def link_rates(run_dir, meta):
                 dt = r['t'] - prev['t']
                 for dev, peer in ifaces.items():
                     if dev in r['dev'] and dev in prev['dev'] and dt > 0:
-                        rate = (r['dev'][dev][2] - prev['dev'][dev][2]) / dt
+                        rate = (r['dev'][dev][col] - prev['dev'][dev][col]) / dt
                         out.setdefault((n, peer), []).append((r['t'], rate))
             prev = r
     return out
@@ -626,6 +629,7 @@ def analyze(run_dir):
                 after = delivery(s, own_sent, min(t0 + 2, win_end), win_end)
                 row['events'].append(dict(
                     verb=ev['verb'], on=ev.get('on'), peer=ev.get('peer'), metric=ev.get('metric'), sub=ev.get('sub'),
+                    side=ev.get('side'),
                     ok=ev.get('ok'), status=ev.get('status'), expect=ev.get('expect'), label=ev.get('label'),
                     subs=ev.get('subs'), gap_bound_ms=ev.get('max_gap_ms', 2 * nominal),
                     phase=phase(own_sent, t0, (meta.get('options') or {}).get('group_size') or 30),
@@ -640,7 +644,7 @@ def analyze(run_dir):
         for ev in events:
             t0 = ev.get('t0')
             row = {k: ev.get(k) for k in ('verb', 'on', 'peer', 'sub', 'metric', 'ok', 'status', 'expect', 'skipped',
-                                          'label', 'accept', 'host')}
+                                          'label', 'accept', 'host', 'side')}
             if t0:
                 row['phase'] = phase(sent, t0, (meta.get('options') or {}).get('group_size') or 30)
             if t0:
@@ -717,6 +721,7 @@ def analyze(run_dir):
             out[key] = found
     out['clock'] = clock(run_dir)
     out['verdicts'] = verdicts(out, meta)
+    out['mesh'] = mesh_metrics.analyze(run_dir, meta, out, rates)
     return out
 
 
@@ -740,6 +745,8 @@ def where(ev):
     """An event's target for a check or a report line: a subscriber, a node, or a node pair."""
     if ev.get('sub'):
         return f'{ev["sub"]} on {ev.get("on")}'
+    if ev.get('side'):
+        return f'{"+".join(ev["side"])} cut off'
     return ev.get('on') if ev.get('peer') is None else f'{ev["on"]}-{ev["peer"]}'
 
 
@@ -1244,7 +1251,7 @@ def text(summary):
             lost = f' {ev["lost_ids"]}' if ev.get('lost_ids') else ''
             if ev.get('label'):
                 lines_.append(f'      [{ev["label"]}; at {ev.get("phase")}]')
-            lines_.append(f'      {ev["verb"]:<12}{where(ev)}: gap {ev["max_gap_ms"]} ms, lost {ev["lost"]}{lost}, '
+            lines_.append(f'      {ev["verb"]:<12} {where(ev)}: gap {ev["max_gap_ms"]} ms, lost {ev["lost"]}{lost}, '
                           f'dups {ev["dups"]}, recovery {ev["recovery_ms"]} ms, p50 {ev["lat_p50_before"]} -> '
                           f'{ev["lat_p50_after"]} ms')
     for ev in s.get('events', []):
@@ -1256,6 +1263,11 @@ def text(summary):
                       f'{ev.get("path_after")}')
     if s.get('link_kBps'):
         lines_.append(f'  link send kB/s: {s["link_kBps"]}')
+    if s.get('mesh'):
+        m, lat = s['mesh'], s['mesh']['latency']
+        lines_.append(f'  mesh {m["cell"]}: latency p50/p99/p99.9/max {lat["p50"]}/{lat["p99"]}/{lat["p999"]}/'
+                      f'{lat["max"]} ms, {m["per_hop"]["b_ms"]} ms per hop, wire efficiency {m["wire"]["efficiency"]}, '
+                      f'carried twice on {m["wire"]["dup_links"]}')
     if s.get('paths'):
         lines_.append(f'  paths carrying the track: {s["paths"]}')
     for name, p in (s.get('populations') or {}).items():

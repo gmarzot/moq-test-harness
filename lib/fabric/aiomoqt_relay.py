@@ -28,6 +28,8 @@ class AiomoqtRelay(Adapter):
     client_path = ''
     cheap_state = True
     process = 'aiomoqt-relay'
+    meshes = frozenset({'moq-fabric'})
+    peer_port = PEERING_PORT
 
     def command(self, node, ctx):
         fab = ctx['fabric']

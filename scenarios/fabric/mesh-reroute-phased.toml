@@ -1,0 +1,178 @@
+description = "Planned reroutes on a ring: the ingest relay prices its direct session to the egress relay up (traffic goes the long way round) and down again, each change held for the publisher to be at one of four points in its group: the start, just after the first object, mid-group and just before the last object; twice at each. A first change to the same cost measures how long a change takes to land, so the others land on their phase. Graded on loss, duplicates and the longest gap per change."
+mode           = "stream"
+publisher      = "ingest"
+subscribers    = ["all"]
+sub_start_s    = 2
+peering_poll_s = 1
+netdev_s       = 0.1
+relay_events   = true
+
+[[event]]
+at_s   = 8
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 100
+phase  = 0.0
+expect = "hitless"
+label  = "aim calibration: the direct link at its own cost"
+
+[[event]]
+at_s   = 12
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 1000
+phase  = 0.0
+expect = "hitless"
+label  = "off the direct link at a group's start (1)"
+
+[[event]]
+at_s   = 20
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 100
+phase  = 0.0
+expect = "hitless"
+label  = "back onto the direct link at a group's start (1)"
+
+[[event]]
+at_s   = 28
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 1000
+phase  = 0.0
+expect = "hitless"
+label  = "off the direct link at a group's start (2)"
+
+[[event]]
+at_s   = 36
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 100
+phase  = 0.0
+expect = "hitless"
+label  = "back onto the direct link at a group's start (2)"
+
+[[event]]
+at_s   = 44
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 1000
+phase  = 0.04
+expect = "hitless"
+label  = "off the direct link just after a group's first object (1)"
+
+[[event]]
+at_s   = 52
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 100
+phase  = 0.04
+expect = "hitless"
+label  = "back onto the direct link just after a group's first object (1)"
+
+[[event]]
+at_s   = 60
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 1000
+phase  = 0.04
+expect = "hitless"
+label  = "off the direct link just after a group's first object (2)"
+
+[[event]]
+at_s   = 68
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 100
+phase  = 0.04
+expect = "hitless"
+label  = "back onto the direct link just after a group's first object (2)"
+
+[[event]]
+at_s   = 76
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 1000
+phase  = 0.5
+expect = "hitless"
+label  = "off the direct link mid-group (1)"
+
+[[event]]
+at_s   = 84
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 100
+phase  = 0.5
+expect = "hitless"
+label  = "back onto the direct link mid-group (1)"
+
+[[event]]
+at_s   = 92
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 1000
+phase  = 0.5
+expect = "hitless"
+label  = "off the direct link mid-group (2)"
+
+[[event]]
+at_s   = 100
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 100
+phase  = 0.5
+expect = "hitless"
+label  = "back onto the direct link mid-group (2)"
+
+[[event]]
+at_s   = 108
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 1000
+phase  = 0.95
+expect = "hitless"
+label  = "off the direct link before a group's last object (1)"
+
+[[event]]
+at_s   = 116
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 100
+phase  = 0.95
+expect = "hitless"
+label  = "back onto the direct link before a group's last object (1)"
+
+[[event]]
+at_s   = 124
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 1000
+phase  = 0.95
+expect = "hitless"
+label  = "off the direct link before a group's last object (2)"
+
+[[event]]
+at_s   = 132
+verb   = "peer.metric"
+on     = "ingest"
+peer   = "egress"
+metric = 100
+phase  = 0.95
+expect = "hitless"
+label  = "back onto the direct link before a group's last object (2)"

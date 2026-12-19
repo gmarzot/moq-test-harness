@@ -1,0 +1,24 @@
+description = "A silent link failure on a ring: the direct link from the ingest to the egress relay drops every packet for 60 s, so only transport timers notice. Graded on detection apart from reconvergence, and loss."
+mode           = "stream"
+publisher      = "ingest"
+subscribers    = ["all"]
+sub_start_s    = 2
+peering_poll_s = 1
+netdev_s       = 0.1
+relay_events   = true
+
+[[event]]
+at_s   = 20
+verb   = "link.down"
+on     = "ingest"
+peer   = "egress"
+expect = "recovers"
+label  = "direct link blackholed"
+
+[[event]]
+at_s   = 80
+verb   = "link.clear"
+on     = "ingest"
+peer   = "egress"
+expect = "recovers"
+label  = "direct link restored"

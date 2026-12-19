@@ -1,0 +1,39 @@
+description = "Impaired links on a ring: the direct link from the ingest to the egress relay takes the regional, transcontinental and lossy long-haul profiles for 30 s each, then clears. Graded on latency inflation, loss and route stability."
+mode           = "stream"
+publisher      = "ingest"
+subscribers    = ["all"]
+sub_start_s    = 2
+peering_poll_s = 1
+netdev_s       = 0.1
+relay_events   = true
+
+[[event]]
+at_s    = 15
+verb    = "link.impair"
+on      = "ingest"
+peer    = "egress"
+profile = "regional-clean"
+label   = "regional"
+
+[[event]]
+at_s    = 45
+verb    = "link.impair"
+on      = "ingest"
+peer    = "egress"
+profile = "transcontinental"
+label   = "transcontinental"
+
+[[event]]
+at_s    = 75
+verb    = "link.impair"
+on      = "ingest"
+peer    = "egress"
+profile = "longhaul-lossy"
+label   = "lossy long haul"
+
+[[event]]
+at_s  = 105
+verb  = "link.clear"
+on    = "ingest"
+peer  = "egress"
+label = "cleared"

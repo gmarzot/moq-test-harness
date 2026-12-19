@@ -1,0 +1,36 @@
+description = "Isolated transits on a ladder: every link of m2 drops every packet for 30 s, then of m5; the relays keep running. Like a kill that no session close announces."
+mode           = "stream"
+publisher      = "ingest"
+subscribers    = ["all"]
+sub_start_s    = 2
+peering_poll_s = 1
+netdev_s       = 0.1
+relay_events   = true
+
+[[event]]
+at_s   = 20
+verb   = "node.isolate"
+on     = "m2"
+expect = "recovers"
+label  = "m2 isolated"
+
+[[event]]
+at_s   = 50
+verb   = "node.rejoin"
+on     = "m2"
+expect = "recovers"
+label  = "m2 rejoined"
+
+[[event]]
+at_s   = 80
+verb   = "node.isolate"
+on     = "m5"
+expect = "recovers"
+label  = "m5 isolated"
+
+[[event]]
+at_s   = 110
+verb   = "node.rejoin"
+on     = "m5"
+expect = "recovers"
+label  = "m5 rejoined"

@@ -1,0 +1,52 @@
+# Example: six aiomoqt-relays for the mesh scenarios (FABRIC.md, Mesh grading),
+# all on one Docker host. The mesh-* scenarios name m1 to m6: a ring puts the
+# ingest relay m1 next to the egress relay m6; a ladder has m1 m2 m3 on top and
+# m4 m5 m6 below. Every pair is wired, so each test picks its own topology.
+# For another implementation, copy this file to <name>.local.toml and set
+# adapter and image (docker-mesh-moqx-example.toml is the moqx version).
+provider = "docker"
+host     = "local"
+tag      = "mesh"
+
+[fabric]
+adapter  = "aiomoqt-relay"
+mesh     = "moq-fabric"
+topology = "ring"
+order    = ["m1", "m2", "m3", "m4", "m5", "m6"]
+draft    = 18
+check_interval_ms = 2000
+
+[[nodes]]
+name  = "m1"
+roles = ["relay"]
+cpus  = "2-3"
+
+[[nodes]]
+name  = "m2"
+roles = ["relay"]
+cpus  = "4-5"
+
+[[nodes]]
+name  = "m3"
+roles = ["relay"]
+cpus  = "6-7"
+
+[[nodes]]
+name  = "m4"
+roles = ["relay"]
+cpus  = "8-9"
+
+[[nodes]]
+name  = "m5"
+roles = ["relay"]
+cpus  = "10-11"
+
+[[nodes]]
+name  = "m6"
+roles = ["relay"]
+cpus  = "12-13"
+
+[[nodes]]
+name  = "client"
+roles = ["publisher", "subscriber", "probe"]
+cpus  = "0-1,14-15"

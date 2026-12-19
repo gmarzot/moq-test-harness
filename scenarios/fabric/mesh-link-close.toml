@@ -1,0 +1,24 @@
+description = "A graceful link failure on a ring: the session on the direct link from the ingest to the egress relay is closed by the relay that dials it, and reopened 30 s later. Traffic takes the long way round meanwhile. Graded on service convergence, loss and control cost."
+mode           = "stream"
+publisher      = "ingest"
+subscribers    = ["all"]
+sub_start_s    = 2
+peering_poll_s = 1
+netdev_s       = 0.1
+relay_events   = true
+
+[[event]]
+at_s   = 20
+verb   = "link.close"
+on     = "ingest"
+peer   = "egress"
+expect = "recovers"
+label  = "direct link closed"
+
+[[event]]
+at_s   = 50
+verb   = "link.open"
+on     = "ingest"
+peer   = "egress"
+expect = "recovers"
+label  = "direct link reopened"
