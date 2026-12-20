@@ -255,6 +255,23 @@ class Plans(unittest.TestCase):
         plan = config.Plan('p', dict(deployment='aws-example', relays=['moqx:pgo'], suites=[suite]))
         env = plan.points(suite)[0]['env']
         self.assertEqual((env['JOIN_SEARCH'], env['SEARCHER_SUBS'], env['HOLD'][0]), ((5, 'test'), (400, 'test'), 0))
+    def test_the_sustained_join_rate_settings(self):
+        test = dict(type='capacity', tool='aiomoqt', video='720p', max_per_box=800, seconds=900, join_rate=20,
+                    join_rate_s=20, join_rate_max=400, searcher_subs=400, suffix='rate')
+        suite = config.Suite('s', dict(test=[test]))
+        plan = config.Plan('p', dict(deployment='aws-example', relays=['moqx:pgo'], suites=[suite]))
+        env = plan.points(suite)[0]['env']
+        self.assertEqual((env['JOIN_RATE'], env['JOIN_RATE_S'], env['JOIN_RATE_MAX'], env['SEARCHER_SUBS'], env['JOIN_SEARCH'][0]),
+                         ((20, 'test'), (20, 'test'), (400, 'test'), (400, 'test'), ''))
+
+    def test_join_rate_needs_counts_aiomoqt_and_one_search(self):
+        base = dict(type='capacity', video='720p', max_per_box=10, seconds=10, tool='aiomoqt', searcher_subs=50)
+        for test, why in ((dict(base, join_rate=0), 'positive counts'), (dict(base, join_rate=5, searcher_subs=0), 'positive counts'),
+                          (dict(base, join_rate=5, hold_s=20), 'no hold_s'), (dict(base, join_rate=5, join_search=5), 'no join_search'),
+                          (dict(base, join_rate=5, join_rate_s=0), 'join_rate_s'), (dict(base, join_rate=5, join_rate_max=4), 'at least join_rate')):
+            with self.assertRaisesRegex(config.ConfigError, why):
+                config.Suite('s', dict(test=[test]))
+
     def test_join_search_needs_counts_and_aiomoqt(self):
         base = dict(type='capacity', video='720p', max_per_box=10, seconds=10, tool='aiomoqt')
         for test, why in ((dict(base, join_search=5), 'positive counts'), (dict(base, join_search=0, searcher_subs=50), 'positive counts'),

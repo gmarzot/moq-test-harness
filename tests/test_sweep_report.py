@@ -174,12 +174,13 @@ class SweepReport(unittest.TestCase):
                          [(5, True, 5, 80, 120), (8, True, 8, 95, 140), (12, False, 10, 1400, 1600), (10, True, 10, 300, 380)])
         self.assertEqual(ds['joins'][2]['reason'], 'joins late')
 
-    def test_join_rate_from_the_confirmed_burst(self):
+    def test_burst_rate_from_the_confirmed_burst(self):
         ds = self.join_run([self.TRIAL.format(12, 'failed (joins late)', 10, 12, 30, 1400, 1600),
                             *(self.TRIAL.format(10, 'passed', 10, 10, 15, 300, ms) for ms in (380, 500, 400)),
                             self.TRIAL.format(8, 'passed', 8, 8, 12, 95, 100),
                             'Join burst:  10 subscribers at once (confirmed 3x)'])
-        self.assertEqual(ds['runs'][0]['join_rate_per_s'], 25)
+        self.assertEqual(ds['runs'][0]['burst_rate_per_s'], 25)
+        self.assertIsNone(ds['runs'][0]['join_rate_per_s'])
 
     def test_join_burst_at_a_cap_is_a_floor_and_a_crash_is_flagged(self):
         ds = self.join_run([self.TRIAL.format(5, 'passed', 5, 5, 9, 80, 120), 'Join burst:  5 subscribers at once (confirmed 3x) (pool-limited)'],
@@ -195,7 +196,38 @@ class SweepReport(unittest.TestCase):
         ds = self.join_run(['Join burst:  not demonstrated (relay did not recover after B=5)'])
         run = ds['runs'][0]
         self.assertEqual((run['join_burst'], run['join_burst_note'], ds['joins']), (None, 'relay did not recover after B=5', []))
-        self.assertIsNone(run['join_rate_per_s'])
+        self.assertIsNone(run['burst_rate_per_s'])
+
+    RATE_TRIAL = ('Join trial:  R={}/s for 30 s {}, {}/{} joined within 1000 ms, {} of {} picked, '
+                  'SUBSCRIBE_OK p50/p99 3/9 ms, first object p50/p99 40/{} ms')
+
+    def test_sustained_join_rate_rows_and_confirmed_rate(self):
+        ds = self.join_run([self.RATE_TRIAL.format(50, 'passed', 1500, 1500, 1500, 1500, 300),
+                            self.RATE_TRIAL.format(75, 'failed (joins late or failed)', 2000, 2250, 2250, 2250, 1400),
+                            self.RATE_TRIAL.format(62, 'failed (joiners short)', 1700, 1700, 1700, 1860, 500),
+                            *(self.RATE_TRIAL.format(56, 'passed', 1680, 1680, 1680, 1680, 420) for _ in range(3)),
+                            'Join rate:   56/s sustained for 30 s over 800 viewers, 5040 new sessions, '
+                            'first object p50/p99 40/430 ms (confirmed 3x)'])
+        run = ds['runs'][0]
+        self.assertEqual({k: run[k] for k in ('join_rate_per_s', 'join_rate_window_s', 'join_rate_audience', 'join_rate_sessions',
+                                               'join_rate_first_p99_ms', 'join_rate_confirmed', 'join_rate_floor', 'join_burst')},
+                         {'join_rate_per_s': 56, 'join_rate_window_s': 30.0, 'join_rate_audience': 800, 'join_rate_sessions': 5040,
+                          'join_rate_first_p99_ms': 430, 'join_rate_confirmed': 3, 'join_rate_floor': False, 'join_burst': None})
+        self.assertEqual([(r['rate_per_s'], r['passed'], r['reason'], r['joined'], r['picked'], r['planned'], r['first_p99_ms'])
+                          for r in ds['join_rates'][:3]],
+                         [(50, True, '', 1500, 1500, 1500, 300), (75, False, 'joins late or failed', 2000, 2250, 2250, 1400),
+                          (62, False, 'joiners short', 1700, 1700, 1860, 500)])
+        self.assertEqual((len(ds['join_rates']), ds['joins']), (6, []))
+
+    def test_join_rate_at_a_cap_is_a_floor_and_not_demonstrated_keeps_why(self):
+        ds = self.join_run(['Join rate:   15/s sustained for 30 s over 40 viewers, 1350 new sessions, '
+                            'first object p50/p99 30/60 ms (confirmed 3x) (pool-limited)'])
+        run = ds['runs'][0]
+        self.assertEqual((run['join_rate_per_s'], run['join_rate_floor']), (15, True))
+        shutil.rmtree(self.tmp / 'aio-pgo60-2b-1080')
+        ds = self.join_run(['Join rate:   not demonstrated (relay did not recover after R=9/s)'])
+        run = ds['runs'][0]
+        self.assertEqual((run['join_rate_per_s'], run['join_rate_note']), (None, 'relay did not recover after R=9/s'))
 
     def test_cpu_count(self):
         self.assertEqual([sr.cpu_count(s) for s in ('4-7', '2-5,8', '0', 'default')], [4, 5, 1, None])
