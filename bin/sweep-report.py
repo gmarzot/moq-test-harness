@@ -207,6 +207,10 @@ def join_search(d, rid):
                 b, n, cap, why = m.groups()
                 burst = {'join_burst': int(b) if b else None, 'join_burst_confirmed': int(n) if n else None,
                          'join_burst_floor': bool(cap) if b else None, 'join_burst_note': why}
+    # Joins per second: the confirmed batch over the median time to its last in-bound first object.
+    ms = sorted(t['burst_ms'] for t in trials if t['passed'] and t['batch'] == burst['join_burst'])
+    mid = ms[len(ms) // 2] if ms else 0
+    burst['join_rate_per_s'] = round(burst['join_burst'] * 1000 / mid) if mid else None
     return trials, burst
 
 
@@ -399,7 +403,7 @@ def main():
         (out / f'{k}.json').write_text(json.dumps(v, separators=(',', ':')))
         print(k, len(v), (out / f'{k}.json').stat().st_size, 'bytes')
     for r in ds['runs']:
-        print({k: r.get(k) for k in ('run', 'subs_plateau', 'subs_sustained', 'sustained_held_s', 'join_burst', 'relay_crashed', 'p90_median_ms', 'mp_lat_max_median_ms', 'moqx_tx_gbps',
+        print({k: r.get(k) for k in ('run', 'subs_plateau', 'subs_sustained', 'sustained_held_s', 'join_burst', 'join_rate_per_s', 'relay_crashed', 'p90_median_ms', 'mp_lat_max_median_ms', 'moqx_tx_gbps',
                                      'moqx_tx_mpps', 'moqx_cores', 'relay_cpus', 'subs_per_core', 'mbps_per_core',
                                      'relay_rss_gb', 'relay_mb_per_sub', 'relay_busiest_cpu_pct',
                                      'loadbox_busy_max_pct', 'limit')})
