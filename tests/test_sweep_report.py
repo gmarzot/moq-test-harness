@@ -174,6 +174,13 @@ class SweepReport(unittest.TestCase):
                          [(5, True, 5, 80, 120), (8, True, 8, 95, 140), (12, False, 10, 1400, 1600), (10, True, 10, 300, 380)])
         self.assertEqual(ds['joins'][2]['reason'], 'joins late')
 
+    def test_join_rate_from_the_confirmed_burst(self):
+        ds = self.join_run([self.TRIAL.format(12, 'failed (joins late)', 10, 12, 30, 1400, 1600),
+                            *(self.TRIAL.format(10, 'passed', 10, 10, 15, 300, ms) for ms in (380, 500, 400)),
+                            self.TRIAL.format(8, 'passed', 8, 8, 12, 95, 100),
+                            'Join burst:  10 subscribers at once (confirmed 3x)'])
+        self.assertEqual(ds['runs'][0]['join_rate_per_s'], 25)
+
     def test_join_burst_at_a_cap_is_a_floor_and_a_crash_is_flagged(self):
         ds = self.join_run([self.TRIAL.format(5, 'passed', 5, 5, 9, 80, 120), 'Join burst:  5 subscribers at once (confirmed 3x) (pool-limited)'],
                            relay_log='*** Signal 11 (SIGSEGV) (0x0) received by PID 1\nSegmentation fault (core dumped)\n')
@@ -188,6 +195,7 @@ class SweepReport(unittest.TestCase):
         ds = self.join_run(['Join burst:  not demonstrated (relay did not recover after B=5)'])
         run = ds['runs'][0]
         self.assertEqual((run['join_burst'], run['join_burst_note'], ds['joins']), (None, 'relay did not recover after B=5', []))
+        self.assertIsNone(run['join_rate_per_s'])
 
     def test_cpu_count(self):
         self.assertEqual([sr.cpu_count(s) for s in ('4-7', '2-5,8', '0', 'default')], [4, 5, 1, None])
