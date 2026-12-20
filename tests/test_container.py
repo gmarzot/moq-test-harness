@@ -52,3 +52,5 @@ class Container(unittest.TestCase):
         self.assertIn('--name moqbench-relay', image)
         self.assertIn('reg/aiomoqt:1 aiomoqt-relay --dual', image)
         self.assertEqual(host.split('aiomoqt-relay', 1)[1], image.split('aiomoqt-relay', 1)[1])
+        image = sh(script, lib='/dev/null', AIOMOQT_IMAGE='reg/aiomoqt:1', AIOMOQT_RELAY_ENV='PYTHONMALLOC=mimalloc')[1]
+        self.assertIn(' -e PYTHONMALLOC=mimalloc ', image)

@@ -309,6 +309,7 @@ per-subscriber moq-bench logs and `moqbench.csv`), and `versions.txt`.
 | `SCENARIO`, `RATE` | one track, 30 | load_sim; a scenario's audiences run on every subscriber host |
 | `AIOMOQT_EXTRA` | | extra flags for both aiomoqt tools, e.g. `--max-queued-bytes` |
 | `AIOMOQT_RELAY_ARGS` | | extra flags for aiomoqt-relay, e.g. `--fanout`; a suite test sets it with `aiomoqt_relay_args` |
+| `AIOMOQT_RELAY_ENV` | | environment for aiomoqt-relay only, e.g. `PYTHONMALLOC=mimalloc`; a suite test sets it with `aiomoqt_relay_env` |
 
 ### Watching a run
 
