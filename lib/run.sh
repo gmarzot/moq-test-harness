@@ -209,8 +209,8 @@ relay_cmd() {
     # The public relay's settings (aiomoqt deploy/aiomoqt-relay/relay.toml). threads is unused.
     aiomoqt)
       local args="--dual --bind 0.0.0.0 --port 4533 --cert bench/cert.pem --key bench/key.pem --draft 22,20,18,16 --watchdog 30 --cache-bytes 268435456${AIOMOQT_WORKERS:+ --workers $AIOMOQT_WORKERS} --cc-algo bbr${AIOMOQT_RELAY_ARGS:+ $AIOMOQT_RELAY_ARGS}"
-      if [[ -n $AIOMOQT_IMAGE ]]; then image_relay_cmd "$AIOMOQT_IMAGE" aiomoqt-relay "$args"
-      else echo "aiomoqt/.venv/bin/aiomoqt-relay $args"; fi ;;
+      if [[ -n $AIOMOQT_IMAGE ]]; then echo "exec $(container_run relay "$AIOMOQT_IMAGE" ${AIOMOQT_RELAY_ENV:-}) aiomoqt-relay $args"
+      else echo "${AIOMOQT_RELAY_ENV:+$AIOMOQT_RELAY_ENV }aiomoqt/.venv/bin/aiomoqt-relay $args"; fi ;;
     cf)     echo "RUST_LOG=warn TOKIO_WORKER_THREADS=$threads MOQ_UDP_BUFFER_BYTES=33554432 moq-rs/moq-relay-ietf --bind 0.0.0.0:4533 --tls-cert bench/cert.pem --tls-key bench/key.pem --coordinator-file /tmp/c.json" ;;
     quinn)  echo "RUST_LOG=warn TOKIO_WORKER_THREADS=$threads MOQ_UDP_BUFFER_BYTES=33554432 moq-dev/moq-relay-quinn --server-bind 0.0.0.0:4533 --tls-generate localhost,$RPRIV --auth-public '' --log-level warn --server-quic-max-streams $MAX_STREAMS --server-quic-congestion-control $DEV_CC" ;;
     quiche) echo "RUST_LOG=warn TOKIO_WORKER_THREADS=$threads MOQ_QUICHE_SHARDS=$threads MOQ_UDP_BUFFER_BYTES=33554432 moq-dev/moq-relay-quiche --server-bind 0.0.0.0:4533 --tls-generate localhost,$RPRIV --auth-public '' --log-level warn --server-quic-max-streams $MAX_STREAMS --server-quic-congestion-control $DEV_CC" ;;
