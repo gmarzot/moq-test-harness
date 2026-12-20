@@ -257,6 +257,8 @@ PER=$(( (SUBS + ${#SUBHOSTS[@]} - 1) / ${#SUBHOSTS[@]} ))
 # HOLD=SEC: adaptive steps and holds (--hold SEC --confirm CONFIRM) instead of ramping
 # JOIN_SEARCH=B0: the first sub host searches the largest join batch (--join-burst) over its SEARCHER_SUBS;
 #   the others hold PER subscribers as the relay's base load
+# JOIN_RATE=R0: the same, but the searcher finds the most new sessions per second it sustains (--join-rate),
+#   each rate held JOIN_RATE_S seconds, up to JOIN_RATE_MAX; joiners also fetch the current group
 # AIOMOQT_IMAGE: the aiomoqt processes run in that image (lib/container.sh) instead of the venv
 if [[ -n $AIOMOQT_IMAGE ]]; then
   [[ $TOOL != fixed ]] || { echo "fixed patches the host's aiomoqt; unset AIOMOQT_IMAGE" >&2; exit 2; }
@@ -312,11 +314,18 @@ wait"
     BENCH="-m aiomoqt.tools.adaptive_bench"
     FIXED_FLAG=""
     SUB_EXIT="" SUB_HOLD=""
+    [[ -z ${JOIN_SEARCH:-} || -z ${JOIN_RATE:-} ]] || { echo "JOIN_SEARCH or JOIN_RATE, not both" >&2; exit 2; }
     if [[ -n ${JOIN_SEARCH:-} ]]; then
       [[ $TOOL == adaptive && $JOIN_SEARCH =~ ^[1-9][0-9]*$ && ${SEARCHER_SUBS:-} =~ ^[1-9][0-9]*$ ]] || {
         echo "JOIN_SEARCH and SEARCHER_SUBS: positive counts, for the adaptive tool" >&2; exit 2;
       }
       JOIN_FLAGS="--join-burst $JOIN_SEARCH --join-max ${JOIN_MAX:-$SEARCHER_SUBS} --join-bound ${JOIN_BOUND:-1000} --trial-gap ${TRIAL_GAP:-5} --base-s ${BASE_S:-45}"
+    elif [[ -n ${JOIN_RATE:-} ]]; then
+      [[ $TOOL == adaptive && $JOIN_RATE =~ ^[1-9][0-9]*$ && ${SEARCHER_SUBS:-} =~ ^[1-9][0-9]*$
+         && ${JOIN_RATE_S:-30} =~ ^[0-9]+([.][0-9]+)?$ && ${JOIN_RATE_MAX:-1} =~ ^[1-9][0-9]*$ ]] || {
+        echo "JOIN_RATE, SEARCHER_SUBS and JOIN_RATE_MAX: positive counts, JOIN_RATE_S seconds, for the adaptive tool" >&2; exit 2;
+      }
+      JOIN_FLAGS="--join-rate $JOIN_RATE --join-rate-s ${JOIN_RATE_S:-30}${JOIN_RATE_MAX:+ --join-max $JOIN_RATE_MAX} --join-bound ${JOIN_BOUND:-1000} --trial-gap ${TRIAL_GAP:-5} --base-s ${BASE_S:-45}"
     elif [[ ${HOLD:-0} != 0 ]]; then
       [[ $TOOL == adaptive && $HOLD =~ ^[0-9]+([.][0-9]+)?$ && ${CONFIRM:-30} =~ ^[0-9]+([.][0-9]+)?$ ]] || {
         echo "HOLD: seconds, for the adaptive tool" >&2; exit 2;
@@ -340,7 +349,7 @@ wait"
     PUB_CMD="$PY $BENCH moqt://$PUB_ADDR:$RELAY_PORT$URLPATH $COMMON --role pub -t $(( DUR + 30 ))"
     sub_cmd() {  # <first id> <count> <host index>
       local count=$2 filter=$SUB_FILTER limits=$SUB_LIMITS role=$SUB_HOLD
-      if [[ -n ${JOIN_SEARCH:-} ]]; then
+      if [[ -n ${JOIN_SEARCH:-}${JOIN_RATE:-} ]]; then
         if (( $3 == 0 )); then
           # The searcher: join latency is judged on the first object, so no wait for a group start.
           count=$SEARCHER_SUBS filter=latest-object role=$JOIN_FLAGS

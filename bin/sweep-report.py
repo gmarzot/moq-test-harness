@@ -29,6 +29,12 @@ JOIN_TRIAL = re.compile(r'\s*Join trial:\s+B=(\d+) (passed|failed)(?: \((.*?)\))
                         r'SUBSCRIBE_OK p50/p99 (\d+)/(\d+) ms, first object p50/p99 (\d+)/(\d+) ms, burst (\d+) ms')
 JOIN_BURST = re.compile(r'\s*Join burst:\s+(?:(\d+) subscribers at once \(confirmed (\d+)x\)( \((?:at --join-max|pool-limited)\))?'
                         r'|not demonstrated \((.*)\))')
+JOIN_RATE_TRIAL = re.compile(r'\s*Join trial:\s+R=(\d+)/s for ([\d.]+) s (passed|failed)(?: \((.*?)\))?, (\d+)/(\d+) joined '
+                             r'within ([\d.]+) ms, (\d+) of (\d+) picked, SUBSCRIBE_OK p50/p99 (\d+)/(\d+) ms, '
+                             r'first object p50/p99 (\d+)/(\d+) ms')
+JOIN_RATE = re.compile(r'\s*Join rate:\s+(?:(\d+)/s sustained for ([\d.]+) s over (\d+) viewers, (\d+) new sessions, '
+                       r'first object p50/p99 (\d+)/(\d+) ms \(confirmed (\d+)x\)( \((?:at --join-max|pool-limited)\))?'
+                       r'|not demonstrated \((.*)\))')
 SUSTAINED = re.compile(r'\s*Sustained:\s+(?:(\d+) subs, held (\d+) s, p90 max (\d+) ms|not demonstrated)')
 
 
@@ -189,11 +195,34 @@ def sustained(d, confirm_s):
 
 
 def join_search(d, rid):
-    """adaptive_bench --join-burst: each trial's batch and join latency, and the confirmed batch the relay absorbs."""
-    trials, burst = [], {'join_burst': None, 'join_burst_confirmed': None, 'join_burst_floor': None,
-                         'join_burst_note': None}
+    """adaptive_bench --join-burst and --join-rate: each trial's rows, and the confirmed batch the relay absorbs
+    or the rate of new sessions it sustains."""
+    trials, rates = [], []
+    burst = {'join_burst': None, 'join_burst_confirmed': None, 'join_burst_floor': None, 'join_burst_note': None}
+    rate = {'join_rate_per_s': None, 'join_rate_window_s': None, 'join_rate_audience': None, 'join_rate_sessions': None,
+            'join_rate_first_p50_ms': None, 'join_rate_first_p99_ms': None, 'join_rate_confirmed': None,
+            'join_rate_floor': None, 'join_rate_note': None}
     for f in subs(d):
         for line in f.open(errors='replace'):
+            m = JOIN_RATE_TRIAL.match(line)
+            if m:
+                g = m.groups()
+                rates.append({'run': rid, 'trial': len(rates) + 1, 'rate_per_s': int(g[0]), 'window_s': float(g[1]),
+                              'passed': g[2] == 'passed', 'reason': g[3] or '', 'joined': int(g[4]), 'picked': int(g[7]),
+                              'planned': int(g[8]), 'bound_ms': float(g[6]), 'sub_p50_ms': int(g[9]),
+                              'sub_p99_ms': int(g[10]), 'first_p50_ms': int(g[11]), 'first_p99_ms': int(g[12])})
+                continue
+            m = JOIN_RATE.match(line)
+            if m:
+                g = m.groups()
+                if g[0]:
+                    rate = {'join_rate_per_s': int(g[0]), 'join_rate_window_s': float(g[1]),
+                            'join_rate_audience': int(g[2]), 'join_rate_sessions': int(g[3]),
+                            'join_rate_first_p50_ms': int(g[4]), 'join_rate_first_p99_ms': int(g[5]),
+                            'join_rate_confirmed': int(g[6]), 'join_rate_floor': bool(g[7]), 'join_rate_note': None}
+                else:
+                    rate = dict(rate, join_rate_note=g[8])
+                continue
             m = JOIN_TRIAL.match(line)
             if m:
                 g = m.groups()
@@ -207,11 +236,11 @@ def join_search(d, rid):
                 b, n, cap, why = m.groups()
                 burst = {'join_burst': int(b) if b else None, 'join_burst_confirmed': int(n) if n else None,
                          'join_burst_floor': bool(cap) if b else None, 'join_burst_note': why}
-    # Joins per second: the confirmed batch over the median time to its last in-bound first object.
+    # The confirmed batch over the median time to its last in-bound first object.
     ms = sorted(t['burst_ms'] for t in trials if t['passed'] and t['batch'] == burst['join_burst'])
     mid = ms[len(ms) // 2] if ms else 0
-    burst['join_rate_per_s'] = round(burst['join_burst'] * 1000 / mid) if mid else None
-    return trials, burst
+    burst['burst_rate_per_s'] = round(burst['join_burst'] * 1000 / mid) if mid else None
+    return trials, rates, {**burst, **rate}
 
 
 def relay_crashed(d):
@@ -289,9 +318,10 @@ def aio_run(d, pt, ds):
         'udp_buf_errors': sum(x['udp_buf_errors'] for x in rs), 'loss_pct_max': max(x['loss_pct'] for x in latency),
         'limit': limit_of(pl, reached), 'tool': TOOLS['aio'], **relay_fields(pt)})
     run = ds['runs'][-1]
-    jrows, burst = join_search(d, rid)
+    jrows, rrows, joins = join_search(d, rid)
     ds['joins'] += jrows
-    run.update(burst, relay_crashed=relay_crashed(d))
+    ds['join_rates'] += rrows
+    run.update(joins, relay_crashed=relay_crashed(d))
     hold = float(pt.get('env', {}).get('HOLD') or 0)
     if not hold:
         run.update(efficiency(pt, pl, run['subs_plateau']))
@@ -381,7 +411,7 @@ def run_dirs(sweep):
 
 
 def report(sweep):
-    ds = {'runs': [], 'latency': [], 'sut': [], 'loadgen': [], 'joins': []}
+    ds = {'runs': [], 'latency': [], 'sut': [], 'loadgen': [], 'joins': [], 'join_rates': []}
     skipped = []
     for d in run_dirs(sweep):
         pt = point(d)
@@ -403,7 +433,7 @@ def main():
         (out / f'{k}.json').write_text(json.dumps(v, separators=(',', ':')))
         print(k, len(v), (out / f'{k}.json').stat().st_size, 'bytes')
     for r in ds['runs']:
-        print({k: r.get(k) for k in ('run', 'subs_plateau', 'subs_sustained', 'sustained_held_s', 'join_burst', 'join_rate_per_s', 'relay_crashed', 'p90_median_ms', 'mp_lat_max_median_ms', 'moqx_tx_gbps',
+        print({k: r.get(k) for k in ('run', 'subs_plateau', 'subs_sustained', 'sustained_held_s', 'join_burst', 'burst_rate_per_s', 'join_rate_per_s', 'relay_crashed', 'p90_median_ms', 'mp_lat_max_median_ms', 'moqx_tx_gbps',
                                      'moqx_tx_mpps', 'moqx_cores', 'relay_cpus', 'subs_per_core', 'mbps_per_core',
                                      'relay_rss_gb', 'relay_mb_per_sub', 'relay_busiest_cpu_pct',
                                      'loadbox_busy_max_pct', 'limit')})

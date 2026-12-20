@@ -41,6 +41,7 @@ SETTINGS = {
     'moqx_stack': ('MOQX_STACK', 'mvfst'), 'hold_s': ('HOLD', 0), 'confirm_s': ('CONFIRM', 30),
     'join_search': ('JOIN_SEARCH', ''), 'join_max': ('JOIN_MAX', ''), 'searcher_subs': ('SEARCHER_SUBS', ''),
     'join_bound_ms': ('JOIN_BOUND', 1000), 'trial_gap_s': ('TRIAL_GAP', 5), 'base_s': ('BASE_S', 45),
+    'join_rate': ('JOIN_RATE', ''), 'join_rate_s': ('JOIN_RATE_S', 30), 'join_rate_max': ('JOIN_RATE_MAX', ''),
 }
 
 
@@ -700,6 +701,18 @@ class Suite:
                         raise ConfigError(f'{at}: join_search needs join_search and searcher_subs as positive counts')
                 if test['tool'] != 'aiomoqt' or test.get('hold_s'):
                     raise ConfigError(f'{at}: join_search needs the aiomoqt tool and no hold_s')
+            if 'join_rate' in test:
+                for key in ('join_rate', 'searcher_subs'):
+                    if not isinstance(test.get(key), int) or test[key] < 1:
+                        raise ConfigError(f'{at}: join_rate needs join_rate (joins/s) and searcher_subs as positive counts')
+                if test['tool'] != 'aiomoqt' or test.get('hold_s') or 'join_search' in test:
+                    raise ConfigError(f'{at}: join_rate needs the aiomoqt tool, no hold_s and no join_search')
+                window = test.get('join_rate_s', 30)
+                if not isinstance(window, (int, float)) or window <= 0:
+                    raise ConfigError(f'{at}: join_rate_s must be seconds')
+                top = test.get('join_rate_max', test['join_rate'])
+                if not isinstance(top, int) or top < test['join_rate']:
+                    raise ConfigError(f'{at}: join_rate_max must be a rate of at least join_rate')
             if 'aiomoqt_workers' in test:
                 positive_int(at, 'aiomoqt_workers', test['aiomoqt_workers'])
             if not re.fullmatch(r'[A-Za-z0-9 ._=,:/-]*', test.get('aiomoqt_relay_args', '')):
