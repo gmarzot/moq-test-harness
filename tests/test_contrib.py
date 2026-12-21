@@ -81,6 +81,33 @@ class Profiles(unittest.TestCase):
         self.assertAlmostEqual(p.forward.cap_bps(20e6), 1.5 * 20e6 * 1358 / 1316)
         self.assertIsNone(profiles.load('random-loss').forward.cap_bps(20e6))
 
+    def test_the_queue_is_its_label_at_every_tier(self):
+        for name in profiles.names():
+            p = profiles.load(name)
+            for side in (p.forward, p.reverse):
+                for tier in sources.TIERS.values():
+                    if not side.cap_bps(tier.mux_bps) or side.cap_burst is not None:
+                        continue
+                    with self.subTest(profile=name, mux=tier.mux_bps):
+                        self.assertAlmostEqual(side.queue_ms(tier.mux_bps), side.cap_latency_ms, delta=0.01)
+                        self.assertGreaterEqual(side.tbf_bytes(tier.mux_bps)[0], 2 * profiles.MAX_FRAME)
+
+    def test_a_rate_change_keeps_the_queue_in_bytes(self):
+        import re
+        side = profiles.load('bloat-cellular').forward
+        built, dip = side.build('vb0', 20e6)[2], side.change_rate('vb0', 20e6, 0.5)
+        size = [re.search(r'burst \d+ limit \d+', c).group(0) for c in (built, dip)]
+        self.assertEqual(size[0], size[1])
+        self.assertIn(f'rate {int(side.cap_bps(20e6) * 0.5)}bit', dip)
+
+    def test_a_profiles_own_bucket_adds_to_its_queue(self):
+        side = profiles.load('provisioned').forward
+        burst, limit = side.tbf_bytes(20e6)
+        self.assertEqual((burst, limit - burst), (65536, int(side.cap_bps(20e6) / 8000 * 5)))
+        for bad in ('64 kb', 'x', 1000):
+            with self.subTest(burst=bad), self.assertRaises(config.ConfigError):
+                profiles.side_from('t', dict(cap=1.5, cap_burst=bad), 0)
+
     def test_reference_profile(self):
         p = profiles.load('random-loss')
         self.assertEqual(p.forward.netem_args(), 'limit 100000 delay 50ms rate 1gbit loss random 0.5% seed 2001')
@@ -104,12 +131,12 @@ class Profiles(unittest.TestCase):
     def test_bufferbloat_profiles(self):
         b1, b2, b3 = (profiles.load(n) for n in ('bloat-cable', 'bloat-cellular', 'cable-fqcodel'))
         tree = b1.forward.build('vb0', 20e6, seed=7)
-        self.assertIn('handle 20: tbf rate 51595744bit burst 64kb latency 500ms', tree[2])
+        self.assertIn('handle 20: tbf rate 51595744bit burst 6449 limit 3224734', tree[2])
         self.assertEqual(len(tree), 3)
         tree = b3.forward.build('vb0', 20e6, seed=7)
         self.assertEqual(tree[3], 'tc qdisc add dev vb0 parent 20:1 handle 30: fq_codel')
         self.assertEqual(b3.events, b1.events)
-        self.assertIn('latency 1000ms', b2.forward.build('vb0', 20e6)[2])
+        self.assertAlmostEqual(b2.forward.queue_ms(20e6), 1000, places=2)
         acts = b1.timeline(300, start_s=10)
         on = [a for a in acts if a[1] == 'cross_on']
         off = [a for a in acts if a[1] == 'cross_off']
@@ -600,6 +627,43 @@ class Delivered(unittest.TestCase):
         self.assertAlmostEqual(profiles.load('random-stress').forward.burst_pkts(), 1 / 0.97, places=3)
         self.assertIsNone(profiles.load('clean-50').forward.burst_pkts())
 
+    def test_the_overload_probe_reads_rate_queue_and_burst(self):
+        side = profiles.load('transcontinental').forward
+        mux = 2.2e6
+        plan = calibrate.cap_plan(side, mux)
+        cap, limit = side.cap_bps(mux), side.tbf_bytes(mux)[1]
+
+        def bottleneck(bucket, limit):
+            """A token bucket in front of a FIFO of limit bytes, 40 ms further on."""
+            frame, n = calibrate.FRAME, int(plan['pps'] * plan['seconds'])
+            sends = [k / plan['pps'] for k in range(n)]
+            sends += [plan['seconds'] + plan['idle_s'] + 1e-6 * k for k in range(plan['burst'])]
+            free, tokens, last, got = 0.0, bucket, 0.0, []
+            for seq, t in enumerate(sends):
+                if max(0.0, free - t) * cap / 8 + frame > limit:
+                    continue
+                start = max(t, free)
+                tokens = min(bucket, tokens + (start - last) * cap / 8)
+                done = start if tokens >= frame else start + (frame - tokens) * 8 / cap
+                tokens = tokens - frame if tokens >= frame else 0.0
+                free = last = done
+                got.append((seq, int(1e9 * t), int(1e9 * (done + 0.040))))
+            return n + plan['burst'], got
+
+        with tempfile.TemporaryDirectory() as d:
+            for bucket, depth, ok in ((3028, limit, True), (65536, limit, False), (3028, 3 * limit, False)):
+                sent, got = bottleneck(bucket, depth)
+                (Path(d) / 'cap-send.csv').write_text(f'seq,t_send_ns,t_echo_ns\n# sent {sent}\n')
+                (Path(d) / 'cap-echo.csv').write_text('seq,t_send_ns,t_recv_ns,t_user_ns\n' + ''.join(
+                    f'{s},{a},{b},{b}\n' for s, a, b in got))
+                r = calibrate.analyse_cap(Path(d), side, mux, plan)
+                with self.subTest(bucket=bucket, depth=depth):
+                    self.assertEqual(r['ok'], ok, r)
+                    self.assertTrue(r['ok_rate'], r)
+        codel = profiles.load('cable-fqcodel').forward
+        self.assertGreater(calibrate.cap_plan(codel, mux)['idle_s'], calibrate.cap_plan(profiles.load('bloat-cable').forward, mux)['idle_s'])
+        self.assertIsNone(calibrate.bottleneck_only(profiles.load('transcontinental')).forward.loss)
+
     def test_queue_fill_reads_the_bottleneck_backlog(self):
         import json
         from contrib import report
@@ -608,7 +672,7 @@ class Delivered(unittest.TestCase):
             lines = [dict(t=1.0, name='fwd', out=json.dumps([dict(kind='netem', handle='1:'), dict(tbf, backlog=b)]))
                      for b in (0, 125_000, 50_000)]
             (Path(d) / 'qdisc-wan.jsonl').write_text(''.join(json.dumps(x) + '\n' for x in lines))
-            self.assertEqual(report.queue_fill(Path(d)), {'fwd': dict(max_ms=50.0, depth_ms=100.0)})
+            self.assertEqual(report.queue_fill(Path(d)), {'fwd': dict(max_ms=50.0, depth_ms=126.214)})
             self.assertEqual(report.queue_fill(Path(d) / 'missing'), {})
 
 

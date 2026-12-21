@@ -68,6 +68,10 @@ class Node:
             self._work = stack_work(self.sh, self.dep.stack_dir, self.dep.name, self.host.target)
         return self._work
 
+    def interface_file(self, nic):
+        """The interface's state before up changed it: one per node, whichever deployment is up."""
+        return f'{self.work.rpartition("/")[0]}/interface-{nic}.json'
+
     def ids(self):
         if self.dep.uid is not None:
             self.user = f'{self.dep.uid}:{self.dep.gid if self.dep.gid is not None else self.dep.uid}'
@@ -85,6 +89,10 @@ class Node:
                 raise FabricError(f'{self.ns}: no route to {peer_address}: {out.strip()}')
             self._nic = m[1]
         return self._nic
+
+    def mtu(self, nic):
+        text = self.sh(f'cat /sys/class/net/{shlex.quote(nic)}/mtu', check=False).stdout.strip()
+        return int(text) if text.isdigit() else None
 
     def exec(self, cmd, check=False, timeout=120):
         r = self.sh(f'docker exec {self.holder} sh -c {shlex.quote(cmd)}', check=check, timeout=timeout)
@@ -188,6 +196,9 @@ class VmContrib:
         self.down()
         for ns, node in self.nodes.items():
             self.preflight(node)
+            nic = self.nic(ns)
+            path = shlex.quote(node.interface_file(nic))
+            node.sh(f'mkdir -p "$(dirname {path})" && cat > {path}', input=json.dumps(self.interface(node, nic)) + '\n')
             node.sh('sudo -n modprobe ifb numifbs=0', check=False)
             node.sh(' '.join(shlex.quote(a) for a in self.holder_argv(node)))
             rc, out = node.exec('set -e; ' + '; '.join(self.paths.setup_cmds(ns)))
@@ -205,13 +216,32 @@ class VmContrib:
             text = self.oneshot(node, f'ping -c 3 -i 0.2 -W 1 {peer} && echo PING-OK')
             if 'PING-OK' not in text:
                 raise FabricError(f'{ns} cannot reach {peer}:\n{text[-800:]}')
-            off = self.oneshot(node, f"ethtool -k {nic} | grep -E '^(generic-segmentation|generic-receive|"
-                                     "large-receive|tcp-segmentation|tx-udp-segmentation)-offload'")
+            off = topology.offload_state(self.oneshot(node, f'ethtool -k {nic}'))
             state = self.oneshot(node, self.paths.leftover_cmd(nic))
-            out['nodes'][ns] = dict(host=node.host.target, nic=nic, ping=ping_stats(text),
-                                    offloads=' '.join(ln.split(':')[1].split()[0] for ln in off.splitlines() if ':' in ln),
+            out['nodes'][ns] = dict(host=node.host.target, nic=nic, mtu=node.mtu(nic), ping=ping_stats(text),
+                                    offloads=' '.join(f'{k} {v}' for k, v in off.items()),
                                     chrony=node.chrony(), state=[ln.strip() for ln in state.splitlines() if ln.strip()])
         return out
+
+    def interface(self, node, nic):
+        """What setup_cmds changes on an interface: {offloads, mtu}."""
+        state = dict(offloads=topology.offload_state(self.oneshot(node, f'ethtool -k {nic}')), mtu=node.mtu(nic))
+        if not state['offloads'] or not state['mtu']:
+            raise FabricError(f'{node.ns}: cannot read the offloads and MTU of {nic}')
+        return state
+
+    def restore(self, node, nic):
+        """Set the interface back to its record and drop the record once it reads back the same."""
+        path = shlex.quote(node.interface_file(nic))
+        text = node.sh(f'cat {path} 2>/dev/null', check=False).stdout.strip()
+        if not text:
+            return
+        saved = json.loads(text)
+        self.oneshot(node, '; '.join(topology.interface_cmds(nic, saved)))
+        now = self.interface(node, nic)
+        if now != saved:
+            raise FabricError(f'{node.ns}: {nic} is at {now}, not back at {saved}; the record stays in {path}')
+        node.sh(f'rm -f {path}')
 
     def oneshot(self, node, script):
         """A shell in a throwaway tools container on a node's host network."""
@@ -221,13 +251,21 @@ class VmContrib:
         return r.stdout + r.stderr
 
     def down(self):
-        """Every container of the deployment, then the ifb, filter, dummy, nft table and offloads."""
+        """Every container of the deployment, then the ifb, filter, dummy and nft table; offloads and MTU as
+        up found them. Raises, both nodes done, when an interface could not be set back."""
+        failed = []
         for ns, node in self.nodes.items():
             r = node.sh(f'docker ps -aq --filter label={LABEL}={self.dep.name}', check=False)
             ids = r.stdout.split()
             if ids:
                 node.sh(f'docker rm -f {" ".join(ids)} >/dev/null', check=False)
             self.oneshot(node, '; '.join(self.paths.teardown_cmds(self.nic(ns))) + '; true')
+            try:
+                self.restore(node, self.nic(ns))
+            except FabricError as e:
+                failed.append(str(e))
+        if failed:
+            raise FabricError('\n'.join(failed))
 
     def run_dir(self, label, local_out):
         d = f'{self.work}/runs/{label}'
@@ -343,7 +381,8 @@ class VmContrib:
         return r.stdout + r.stderr
 
     def cell_meta(self):
-        """Each node's chrony tracking and the unimpaired RTT src to dst, for a run's meta."""
+        """Each node's chrony tracking and MTU, and the unimpaired RTT src to dst, for a run's meta."""
         rc, text = self.nodes['src'].exec(f'ping -c 5 -i 0.2 -W 1 {self.paths.dst_ip()}')
         return dict(clock={ns: node.chrony() for ns, node in self.nodes.items()},
+                    mtu={ns: node.mtu(self.nic(ns)) for ns, node in self.nodes.items()},
                     base_rtt_ms=ping_stats(text) if rc == 0 else None, t=time.time())

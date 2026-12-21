@@ -1,7 +1,7 @@
 id = "provisioned"
 name = "Provisioned link, policed"
 role = "realistic"
-description = "Dedicated access or cloud interconnect: committed rate policed at 1.25x the stream (5 ms queue, 64 kB bucket), a 0.01% loss floor, one 200 ms route flap per run."
+description = "Dedicated access or cloud interconnect: committed rate policed at 1.25x the stream, a 0.01% loss floor, one 200 ms route flap per run. A shaper stands in for the policer: its 64 kB bucket passes unshaped, and its queue holds those 64 kB plus 5 ms."
 basis = "ITU-T Y.1541 class 6/7 loss objective 1e-5 and G.1050 profile A; single-rate policing (RFC 2697); Flach et al., An Internet-Wide Analysis of Traffic Policing (SIGCOMM 2016)"
 rtt_ms = 40
 
@@ -9,6 +9,7 @@ rtt_ms = 40
 loss = { gemodel = [0.006667, 66.666667, 100, 0] }
 cap = 1.25
 cap_latency_ms = 5
+cap_burst = "64kb"
 seed = 4021
 
 [reverse]

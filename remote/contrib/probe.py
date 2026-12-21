@@ -2,11 +2,12 @@
 """Calibration probe: sequenced UDP through the emulator, echoed back, on one host clock.
 
   probe.py echo --bind 0.0.0.0:7000 --out FILE
-  probe.py send --to HOST:7000 --pps 1900 --size 1316 --seconds 60 --out FILE
+  probe.py send --to HOST:7000 --pps 1900 --size 1316 --seconds 60 [--burst N --idle S] --out FILE
 
 The echo side logs seq,t_send_ns,t_recv_ns for every packet (kernel receive time) and returns a 24-byte
-reply. Every stamp is CLOCK_MONOTONIC, which one host shares and no time sync steps. The sender logs seq,t_send_ns,t_echo_ns for every reply. Forward loss, reverse loss, one-way
-delay, RTT and reordering follow from the two files.
+reply. Every stamp is CLOCK_MONOTONIC, which one host shares and no time sync steps. The sender logs
+seq,t_send_ns,t_echo_ns for every reply. Forward loss, reverse loss, one-way delay, RTT and reordering
+follow from the two files. --burst sends N more packets back to back, S seconds after the paced ones end.
 """
 import argparse
 import signal
@@ -63,6 +64,7 @@ def send(a):
     with open(a.out, 'w', buffering=1 << 16) as f:
         f.write('seq,t_send_ns,t_echo_ns\n')
         drain_until = None
+        burst_at = end + int(a.idle * 1e9) if a.burst else None
         while True:
             now = time.monotonic_ns()
             if now < end:
@@ -71,6 +73,13 @@ def send(a):
                     s.sendto(HDR.pack(seq, time.monotonic_ns()) + pad, dest)
                     seq += 1
                     continue
+            elif burst_at is not None:
+                if now >= burst_at:
+                    first = seq
+                    for seq in range(first, first + a.burst):
+                        s.sendto(HDR.pack(seq, time.monotonic_ns()) + pad, dest)
+                    seq += 1
+                    burst_at = None
             elif drain_until is None:
                 drain_until = now + 3_000_000_000
             elif now > drain_until:
@@ -96,6 +105,8 @@ def main(argv=None):
     s.add_argument('--pps', type=float, default=1900)
     s.add_argument('--size', type=int, default=1316)
     s.add_argument('--seconds', type=float, default=60)
+    s.add_argument('--burst', type=int, default=0)
+    s.add_argument('--idle', type=float, default=1.0)
     s.add_argument('--out', required=True)
     a = p.parse_args(argv)
     (echo if a.mode == 'echo' else send)(a)

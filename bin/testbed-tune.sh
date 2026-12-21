@@ -203,9 +203,11 @@ printf '%-14s rings: %s   rps=%s rfs=%s\n' "" \
   "$(ethtool -g "$IF" 2>/dev/null | awk '/Current hardware/{f=1} f&&/^RX:/{r=$2} f&&/^TX:/{t=$2} END{print r"/"t}')" \
   "$(cat /sys/class/net/$IF/queues/rx-*/rps_cpus 2>/dev/null | xargs | tr ' ' '/')" \
   "$(sysctl -n net.core.rps_sock_flow_entries)"
-printf '%-14s sock buf: wmem_max=%s rmem_max=%s  nofile=%s  gso=%s\n' "" \
+printf '%-14s sock buf: wmem_max=%s rmem_max=%s  nofile=%s  gso=%s uso=%s gro=%s\n' "" \
   "$(sysctl -n net.core.wmem_max)" "$(sysctl -n net.core.rmem_max)" "$(ulimit -Hn)" \
-  "$(ethtool -k "$IF" 2>/dev/null | awk -F': ' '/^generic-segmentation-offload/{print $2}')"
+  "$(ethtool -k "$IF" 2>/dev/null | awk -F': ' '/^generic-segmentation-offload/{print $2}')" \
+  "$(ethtool -k "$IF" 2>/dev/null | awk -F': ' '/^tx-udp-segmentation/{print $2}')" \
+  "$(ethtool -k "$IF" 2>/dev/null | awk -F': ' '/^generic-receive-offload/{print $2}')"
 printf '%-14s limits: threads-max=%s pid_max=%s max_map_count=%s nproc=%s TasksMax=%s\n' "" \
   "$(sysctl -n kernel.threads-max)" "$(sysctl -n kernel.pid_max)" "$(sysctl -n vm.max_map_count)" \
   "$(ulimit -Hu)" "$(systemctl show -p TasksMax --value "user-$(id -u).slice" 2>/dev/null)"
