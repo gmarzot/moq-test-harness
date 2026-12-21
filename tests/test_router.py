@@ -56,20 +56,22 @@ class Role(unittest.TestCase):
 class Commands(unittest.TestCase):
     def test_every_script_is_valid_shell(self):
         for script in (router.router_setup('10.42.2.5'), router.client_setup('10.42.2.20'),
-                       router.client_path(['10.42.1.10'], 'router'), router.impair_cmds(20), router.sample_cmd(['a', 'b']),
+                       router.client_path(['10.42.1.10'], 'router', '10.42.1.20'), router.impair_cmds(20), router.sample_cmd(['a', 'b']),
                        router.impair_cmds(5, 50, 60)):
             r = subprocess.run(['bash', '-n', '-c', script], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_a_client_reaches_every_relay_through_the_router_or_none(self):
-        on = router.client_path(['10.42.1.10', '10.42.1.11'], 'router')
+        on = router.client_path(['10.42.1.10', '10.42.1.11'], 'router', '10.42.1.20')
         self.assertEqual(on.count('ip rule add to 10.42.1.1'), 2)
-        self.assertNotIn('ip rule add', router.client_path(['10.42.1.10'], 'direct'))
+        self.assertEqual(on.count('ip rule add from 10.42.1.20 to 10.42.1.1'), 2, 'its primary address keeps its interface')
+        self.assertNotIn('ip rule add', router.client_path(['10.42.1.10'], 'direct', '10.42.1.20'))
 
     def test_a_delay_sits_under_every_transmit_queue_and_a_rate_on_the_far_leg(self):
         delay = router.impair_cmds(delay_ms=20)
         self.assertEqual(delay.count('root handle 1: mq'), 2)
-        self.assertEqual(delay.count('netem delay 20ms limit 1000000'), 2)
+        self.assertEqual(delay.count('parent 1:$(printf %x $q) netem delay 20ms limit 1000000'), 2)
+        self.assertEqual(delay.count('else sudo tc qdisc add dev'), 2, 'one transmit queue has no mq')
         both = router.impair_cmds(delay_ms=5, rate_mbit=1000, queue_ms=20)
         self.assertIn('tc qdisc add dev "$far" parent 1:1 handle 20: tbf rate 1000000000bit burst 125000 limit 2500000', both)
         self.assertEqual(both.count('tbf'), 1)
@@ -84,19 +86,21 @@ class Commands(unittest.TestCase):
 
 
 class Usage(unittest.TestCase):
-    def sample(self, busy, idle, dropped=0, soft=0, t=100):
+    def sample(self, busy, idle, dropped=0, soft=0, t=100, packets=0):
         link = dict.fromkeys(('rx_packets', 'rx_bytes', 'tx_packets', 'tx_bytes', 'rx_dropped', 'tx_dropped',
                               'rx_missed_errors', 'rx_errors', 'tx_errors'), 0)
         return dict(t=t, stat=[[b, 0, 0, i, 0, 0, 0, 0] for b, i in zip(busy, idle)], softnet_dropped=soft,
-                    links={'e0': dict(link, rx_missed_errors=dropped)})
+                    links={'e0': dict(link, rx_missed_errors=dropped, rx_packets=packets)})
 
     def test_a_busy_core_or_a_drop_marks_the_router(self):
         zero = self.sample([0, 0], [0, 0], t=0)
         quiet = router.usage(zero, self.sample([10, 50], [90, 50]))
         self.assertEqual((quiet['busiest_cpu_pct'], quiet['cpu_pct'], quiet['limited']), (50.0, 30.0, False))
         self.assertTrue(router.usage(zero, self.sample([80, 0], [20, 100]))['limited'])
-        self.assertTrue(router.usage(zero, self.sample([1, 1], [99, 99], dropped=1))['limited'])
-        self.assertTrue(router.usage(zero, self.sample([1, 1], [99, 99], soft=1))['limited'])
+        self.assertTrue(router.usage(zero, self.sample([1, 1], [99, 99], dropped=20, packets=100000))['limited'])
+        self.assertTrue(router.usage(zero, self.sample([1, 1], [99, 99], soft=20, packets=100000))['limited'])
+        stray = router.usage(zero, self.sample([1, 1], [99, 99], dropped=2, packets=8000))
+        self.assertEqual((stray['dropped'], stray['limited']), (2, False))
 
     def test_busy_is_wall_time_less_idle_not_the_ticks(self):
         """A forwarding CPU: 40 of 100 ticks not idle, one of them seen as busy."""
@@ -105,10 +109,12 @@ class Usage(unittest.TestCase):
 
     def test_the_verdict_says_whose_limit_it_was(self):
         quiet, busy = dict(limited=False), dict(limited=True)
-        self.assertIsNone(router.judge(1, {'a': (1.5, 0.0), 'b': (1.5, 0.0)}, quiet))
-        self.assertIn('router', router.judge(1, {'a': (1.5, 0.5), 'b': (1.5, 0.0)}, quiet))
-        self.assertIn('router', router.judge(1, {'a': (1.5, 0.0), 'b': (1.5, 0.0)}, busy))
-        self.assertIn('measured host', router.judge(4, {'a': (3.9, 0.0), 'b': (6.0, 0.0)}, quiet))
+        ok = (1.5, 0.0, 0)
+        self.assertIsNone(router.judge(1, dict(a=ok, b=ok), quiet))
+        self.assertIsNone(router.judge(1, dict(a=(1.5, 0.0124, 1), b=ok), quiet), 'one packet of 8,000')
+        self.assertIn('did not count', router.judge(1, dict(a=(1.5, 0.5, 700), b=ok), quiet))
+        self.assertIn('runs out of CPU', router.judge(1, dict(a=ok, b=ok), busy))
+        self.assertIn('measured host', router.judge(4, dict(a=(3.9, 0.0, 0), b=(6.0, 0.0, 0)), quiet))
 
     def test_iperf_counts_what_arrived(self):
         doc = dict(end=dict(sum_received=dict(packets=100000, lost_packets=1000, seconds=1.0),

@@ -41,7 +41,7 @@ the only one defined. Set `TESTBED_ENV` once in `.env` at the repo root
 `router_count = 1` adds a router between the relay and the clients, with two
 subnets and the routes through it; `deployments/oci-router-example.toml` does
 the same from a deployment file. Everything is Terraform's, so `destroy` removes
-it. Without it nothing changes in a plan.
+it. Without it a plan changes no resource and adds four empty outputs.
 Always go through `./bin/testbed.sh`, which keeps the workspace and the
 environment together; with no arguments it lists both.
 

@@ -103,8 +103,8 @@ if [[ $MODE == apply || $MODE == mtu ]]; then
       sudo tee "/etc/systemd/network/$(basename "$NETFILE").d/50-mtu.conf" >/dev/null
   elif [[ -n $NMCON ]]; then
     printf '#!/bin/sh\n[ "$1" = "%s" ] || exit 0\ncase "$2" in up|dhcp4-change) ip link set dev "$1" mtu %s ;; esac\n' \
-      "$IF" "$MTU" | sudo tee /etc/NetworkManager/dispatcher.d/50-moqbench-mtu >/dev/null
-    sudo chmod 755 /etc/NetworkManager/dispatcher.d/50-moqbench-mtu
+      "$IF" "$MTU" | sudo tee "/etc/NetworkManager/dispatcher.d/50-moqbench-mtu-$IF" >/dev/null
+    sudo chmod 755 "/etc/NetworkManager/dispatcher.d/50-moqbench-mtu-$IF"
   else
     echo "$(hostname): neither networkd nor NetworkManager manages $IF; MTU set until the next DHCP renewal or boot" >&2
   fi
@@ -210,9 +210,11 @@ fi
 REMOTE
 
 echo "mode=$MODE mtu=$MTU qdisc=$QDISC provider=${PROVIDER:-unknown} rps=$RPS"
+RC=0
 for H in "${HOSTS[@]}"; do
   $SSH "$RUSER"@"$H" 'bash -s' -- "$MODE" "$QDISC" "$QD_FLOWS" "$QD_LIMIT" \
     "$TXQLEN" "$RFS_ENTRIES" "$QD_TARGET" "$QD_INTERVAL" "$QD_MEMLIMIT" "$MTU" "${PROVIDER:-none}" "$RPS" "$DEV" \
-    < /tmp/.tune_remote.sh 2>&1
+    < /tmp/.tune_remote.sh 2>&1 || { echo "$H: tuning failed" >&2; RC=1; }
 done
 rm -f /tmp/.tune_remote.sh
+exit $RC

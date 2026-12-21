@@ -31,7 +31,7 @@ TABLE = 142
 MTU = 1500
 HEADROOM = 1.5
 BUSY_PCT = 70.0
-LOSS_PCT = 0.01
+LOSS_PCT, LOST_MIN = 0.01, 10     # a loss counts past both: a stray packet, or an unknown frame, does not
 LINE = 1400 + 42
 NETEM_LIMIT = 1000000
 
@@ -76,11 +76,13 @@ echo "$far"
 '''
 
 
-def client_path(relays, via):
-    """Rules that take a client's traffic to the relays through the router, or the lack of them."""
-    out = f'while sudo ip rule del pref {TABLE + 1} 2>/dev/null; do :; done\n'
+def client_path(relays, via, primary):
+    """Rules that take a client's traffic to the relays through the router, or the lack of them. What leaves from
+    its primary address stays on that interface: the VCN drops a source address that is not the interface's."""
+    out = ''.join(f'while sudo ip rule del pref {p} 2>/dev/null; do :; done\n' for p in (TABLE - 1, TABLE + 1))
     if via == 'router':
-        out += ''.join(f'sudo ip rule add to {ip}/32 lookup {TABLE} pref {TABLE + 1}\n' for ip in relays)
+        out += ''.join(f'sudo ip rule add from {primary} to {ip}/32 lookup main pref {TABLE - 1}\n'
+                       f'sudo ip rule add to {ip}/32 lookup {TABLE} pref {TABLE + 1}\n' for ip in relays)
     return out
 
 
@@ -102,9 +104,10 @@ def impair_cmds(delay_ms=0, rate_mbit=None, queue_ms=None):
             else:
                 out += f'sudo tc qdisc add dev "{dev}" root {fifo}\n'
         elif delay_ms:
-            out += (f'sudo tc qdisc add dev "{dev}" root handle 1: mq\n'
-                    f'for q in $(seq 1 $(ls /sys/class/net/{dev}/queues | grep -c ^tx-)); do '
-                    f'sudo tc qdisc add dev "{dev}" parent 1:$(printf %x $q) {netem}; done\n')
+            out += (f'n=$(ls /sys/class/net/{dev}/queues | grep -c ^tx-)\n'
+                    f'if [ "$n" -gt 1 ]; then sudo tc qdisc add dev "{dev}" root handle 1: mq\n'
+                    f'for q in $(seq 1 $n); do sudo tc qdisc add dev "{dev}" parent 1:$(printf %x $q) {netem}; done\n'
+                    f'else sudo tc qdisc add dev "{dev}" root handle 1: {netem}; fi\n')
     return out
 
 
@@ -141,19 +144,25 @@ def usage(before, after):
     wall = after['t'] - before['t']
     busy = [min(100.0, max(0.0, 100.0 * (1 - (b[3] + b[4] - a[3] - a[4]) / wall))) if wall > 0 else 0.0
             for a, b in zip(before['stat'], after['stat'])]
-    drops = after['softnet_dropped'] - before['softnet_dropped']
+    drops, seen = after['softnet_dropped'] - before['softnet_dropped'], 0
     for dev, now in after['links'].items():
         was = before['links'].get(dev, {})
+        seen += now['rx_packets'] - was.get('rx_packets', 0)
         drops += sum(now[k] - was.get(k, 0) for k in ('rx_dropped', 'tx_dropped', 'rx_missed_errors', 'rx_errors', 'tx_errors'))
     out = dict(cpus=len(busy), busiest_cpu_pct=round(max(busy, default=0.0), 1),
                cpu_pct=round(sum(busy) / len(busy), 1) if busy else 0.0, dropped=drops)
-    out['limited'] = out['busiest_cpu_pct'] > BUSY_PCT or drops > 0
+    out['limited'] = out['busiest_cpu_pct'] > BUSY_PCT or counts(drops, seen)
     return out
 
 
+def counts(lost, of):
+    """Whether a loss is more than a stray packet."""
+    return lost > LOST_MIN and lost > LOSS_PCT / 100 * of
+
+
 def iperf_result(doc, overflows=(0, 0)):
-    """{direction: (Gb/s on the wire that crossed the router, loss percent on the way)} of an iperf3 --bidir -u
-    run. overflows: datagrams the client's and the relay's own sockets dropped, which did cross it."""
+    """{direction: (Gb/s on the wire that crossed the router, loss percent on the way, packets lost)} of an iperf3
+    --bidir -u run. overflows: datagrams the client's and the relay's own sockets dropped, which did cross it."""
     end = doc.get('end') or {}
     out = {}
     for (name, key), late in zip((('to clients', 'sum_received'), ('to relays', 'sum_received_bidir_reverse')), overflows):
@@ -161,7 +170,7 @@ def iperf_result(doc, overflows=(0, 0)):
         if not s.get('packets'):
             raise FabricError(f'iperf3 reported nothing received {name}: {doc.get("error", "no error text")}')
         lost = max(0, s.get('lost_packets', 0) - late)
-        out[name] = ((s['packets'] - lost) * LINE * 8 / s['seconds'] / 1e9, 100.0 * lost / s['packets'])
+        out[name] = ((s['packets'] - lost) * LINE * 8 / s['seconds'] / 1e9, 100.0 * lost / s['packets'], lost)
     return out
 
 
@@ -171,9 +180,12 @@ OVERFLOWS = "awk '/^Udp:/ && !n {for (i = 1; i <= NF; i++) if ($i == \"RcvbufErr
 def judge(need_gbps, flows, use):
     """Why the router does not carry HEADROOM x need both ways, or None."""
     want = need_gbps * HEADROOM
-    if use['limited'] or any(loss > LOSS_PCT for _, loss in flows.values()):
+    if use['limited']:
         return 'the router loses packets or runs out of CPU'
-    short = [k for k, (g, _) in flows.items() if g < 0.99 * want]
+    lossy = [k for k, (_, pct, lost) in flows.items() if lost > LOST_MIN and pct > LOSS_PCT]
+    if lossy:
+        return f'packets were lost {" and ".join(lossy)} that the router did not count: a host or the network between'
+    short = [k for k, (g, _, _) in flows.items() if g < 0.99 * want]
     if short:
         return f'only {min(flows[k][0] for k in short):.2f} of {want:.2f} Gb/s was offered {" and ".join(short)}: a measured host is the limit'
     return None
@@ -218,7 +230,7 @@ class Router:
 
     def path(self, via):
         for c in self.clients:
-            self.host(c).sh(client_path([r['private'] for r in self.relays], via))
+            self.host(c).sh(client_path([r['private'] for r in self.relays], via, c['private']))
 
     def passes(self, host, address):
         """Whether the router is among the first hops from a host to an address."""
@@ -262,7 +274,7 @@ class Router:
         use = usage(before, after)
         why = judge(need_gbps, flows, use)
         return dict(asked_gbps=round(need_gbps * HEADROOM, 2), router=use, ok=not why, why=why,
-                    flows={k: dict(gbps=round(g, 2), loss_pct=round(x, 4)) for k, (g, x) in flows.items()})
+                    flows={k: dict(gbps=round(g, 2), loss_pct=round(x, 4)) for k, (g, x, _) in flows.items()})
 
 
 def inventory(root=ROOT):
