@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 730" role="img" aria-label="Send and receive packet paths of a Linux host with the settings at each stage, the AF_XDP bypass, and three netem placements: on send, on receive, and on a router, where neither measured host pays for it.">
+<style>
+svg{color:#0c0c0d;font-family:"Segoe UI",Helvetica,Arial,sans-serif}
+.st{fill:#f7f7f8;stroke:#b9bbbf}.hot{stroke:#ff4f00;stroke-width:2;stroke-dasharray:6 4}.hot2{stroke:#ff4f00;stroke-width:2}
+.rt{fill:none;stroke:#0c0c0d;stroke-width:1.5}
+.nm{font-size:13.5px;font-weight:600;fill:#0c0c0d}.sb{font-size:12px;fill:#55585e}.hd{font-size:15px;font-weight:600;fill:#0c0c0d}
+.flow{stroke:#0c0c0d;stroke-width:2;fill:none}.ack{stroke-dasharray:2 4;stroke-width:1.6}
+.byp{stroke:#55585e;stroke-width:1.5;stroke-dasharray:5 4;fill:none}
+.co{fill:#f7f7f8;stroke:#ff4f00;stroke-width:1.5;stroke-dasharray:6 4}.cof{fill:#ff4f00}.dk{fill:#0c0c0d}
+.acc{stroke:#ff4f00;stroke-width:2;fill:none}.accf{fill:#ff4f00}
+</style>
+<rect width="1200" height="730" rx="10" fill="#e9eaec"/>
+<defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/>
+</marker><marker id="aho" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="accf"/>
+</marker></defs>
+<text class="hd" x="210.0" y="40" text-anchor="middle">Sending host</text>
+<text class="hd" x="990.0" y="40" text-anchor="middle">Receiving host</text>
+<line class="flow" x1="210.0" y1="110" x2="210.0" y2="388"/>
+<line class="flow" x1="990.0" y1="496" x2="990.0" y2="110"/>
+<rect class="st" x="40" y="64" width="340" height="46" rx="6"/>
+<text class="nm" x="54" y="83">Application</text>
+<text class="sb" x="54" y="100">congestion control, pacer, send batching</text>
+<rect class="st" x="40" y="118" width="340" height="46" rx="6"/>
+<text class="nm" x="54" y="137">Send syscall</text>
+<text class="sb" x="54" y="154">sendmmsg · io_uring · UDP_SEGMENT · SO_TXTIME</text>
+<rect class="st" x="40" y="172" width="340" height="46" rx="6"/>
+<text class="nm" x="54" y="191">UDP / IP</text>
+<text class="sb" x="54" y="208">SO_SNDBUF · PMTU · conntrack or NOTRACK</text>
+<rect class="st hot" x="40" y="226" width="340" height="46" rx="6"/>
+<text class="nm" x="54" y="245">Qdisc</text>
+<text class="sb" x="54" y="262">mq → fq_codel (default) · fq · netem · htb / tbf</text>
+<rect class="st" x="40" y="280" width="340" height="46" rx="6"/>
+<text class="nm" x="54" y="299">GSO split</text>
+<text class="sb" x="54" y="316">after the qdisc: software, or USO in the NIC</text>
+<rect class="st" x="40" y="334" width="340" height="46" rx="6"/>
+<text class="nm" x="54" y="353">Driver ring</text>
+<text class="sb" x="54" y="370">TX queue pick (XPS) · BQL · ring size</text>
+<rect class="st" x="40" y="388" width="340" height="46" rx="6"/>
+<text class="nm" x="54" y="407">NIC / VF</text>
+<text class="sb" x="54" y="424">USO · checksum · cloud VNIC rate limit</text>
+<rect class="st" x="820" y="64" width="340" height="46" rx="6"/>
+<text class="nm" x="834" y="83">Application</text>
+<text class="sb" x="834" y="100">congestion control, ACK batching</text>
+<rect class="st" x="820" y="118" width="340" height="46" rx="6"/>
+<text class="nm" x="834" y="137">Receive syscall</text>
+<text class="sb" x="834" y="154">recvmmsg · io_uring · UDP_GRO cmsg</text>
+<rect class="st" x="820" y="172" width="340" height="46" rx="6"/>
+<text class="nm" x="834" y="191">Socket queue</text>
+<text class="sb" x="834" y="208">SO_RCVBUF and rmem · udp_mem · RcvbufErrors</text>
+<rect class="st" x="820" y="226" width="340" height="46" rx="6"/>
+<text class="nm" x="834" y="245">Netfilter, routing</text>
+<text class="sb" x="834" y="262">conntrack or NOTRACK · forwarding</text>
+<rect class="st hot" x="820" y="280" width="340" height="46" rx="6"/>
+<text class="nm" x="834" y="299">tc ingress → IFB</text>
+<text class="sb" x="834" y="316">netem / tbf when impairing on receive</text>
+<rect class="st" x="820" y="334" width="340" height="46" rx="6"/>
+<text class="nm" x="834" y="353">RPS / RFS</text>
+<text class="sb" x="834" y="370">per-CPU backlog · netdev_max_backlog</text>
+<rect class="st" x="820" y="388" width="340" height="46" rx="6"/>
+<text class="nm" x="834" y="407">GRO</text>
+<text class="sb" x="834" y="424">UDP only for UDP_GRO sockets or GRO forwarding</text>
+<rect class="st" x="820" y="442" width="340" height="46" rx="6"/>
+<text class="nm" x="834" y="461">IRQ / NAPI</text>
+<text class="sb" x="834" y="478">affinity · budget · busy poll · XDP hook</text>
+<rect class="st" x="820" y="496" width="340" height="46" rx="6"/>
+<text class="nm" x="834" y="515">NIC / VF</text>
+<text class="sb" x="834" y="532">RSS → RX queues · ring size · VNIC limit</text>
+<path class="byp" d="M40,87 H22 V357 H38" marker-end="url(#ah)"/>
+<text class="sb" transform="translate(16,222.0) rotate(-90)" text-anchor="middle">AF_XDP send skips syscall, qdisc, GSO</text>
+<path class="byp" d="M1160,465 H1178 V87 H1162" marker-end="url(#ah)"/>
+<text class="sb" transform="translate(1186,276.0) rotate(90)" text-anchor="middle">AF_XDP receive skips GRO, RPS, tc, socket</text>
+<rect class="rt" x="420" y="500" width="360" height="212" rx="8"/>
+<text class="hd" x="436" y="526">Router node</text>
+<text class="sb" x="766" y="526" text-anchor="end">NIC and cores above peak load</text>
+<path class="flow" d="M210.0,434 V590 H420"/>
+<line class="flow" x1="420" y1="590" x2="780" y2="590"/>
+<path class="flow" d="M780,590 H990.0 V544" marker-end="url(#ah)"/>
+<path class="flow ack" d="M1050.0,542 V672 H780"/>
+<line class="flow ack" x1="780" y1="672" x2="420" y2="672"/>
+<path class="flow ack" d="M420,672 H150.0 V436" marker-end="url(#ah)"/>
+<text class="sb" x="295.0" y="582" text-anchor="middle">data</text>
+<text class="sb" x="915.0" y="664" text-anchor="middle">ACKs</text>
+<rect class="st" x="430" y="564" width="122" height="52" rx="5"/>
+<text class="nm" x="491.0" y="584" text-anchor="middle">RX</text>
+<text class="sb" x="491.0" y="602" text-anchor="middle">no GRO forwarding</text>
+<rect class="st" x="560" y="564" width="80" height="52" rx="5"/>
+<text class="nm" x="600.0" y="584" text-anchor="middle">Route</text>
+<text class="sb" x="600.0" y="602" text-anchor="middle">NOTRACK</text>
+<rect class="st hot2" x="648" y="564" width="124" height="52" rx="5"/>
+<text class="nm" x="710.0" y="584" text-anchor="middle">HTB rate</text>
+<text class="sb" x="710.0" y="602" text-anchor="middle">→ sized FIFO, AQM</text>
+<rect class="st hot2" x="546" y="650" width="222" height="40" rx="5"/>
+<text class="nm" x="657" y="675" text-anchor="middle">netem delay: the whole RTT</text>
+<rect class="co" x="410" y="132" width="380" height="76" rx="6"/>
+<text class="nm" x="422" y="152">netem on send: the sender pays</text>
+<text class="sb" x="422" y="169">per send batch, before the GSO split;</text>
+<text class="sb" x="422" y="186">loss drops whole batches</text>
+<path class="acc" d="M410,190 L384,249" marker-end="url(#aho)"/>
+<rect class="co" x="410" y="300" width="380" height="76" rx="6"/>
+<text class="nm" x="422" y="320">netem on receive (IFB): the receiver pays</text>
+<text class="sb" x="422" y="337">per skb after GRO, in softirq that</text>
+<text class="sb" x="422" y="354">process CPU does not show</text>
+<path class="acc" d="M790,340 L816,303" marker-end="url(#aho)"/>
+<rect class="cof" x="410" y="404" width="380" height="60" rx="6"/>
+<text class="nm dk" x="422" y="424">On a router between them: neither end pays.</text>
+<text class="sb dk" x="422" y="441">Record its CPU and drops every run.</text>
+<path class="acc" d="M600,464 V496" marker-end="url(#aho)"/>
+</svg>

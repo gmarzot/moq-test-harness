@@ -109,6 +109,7 @@ and record the ceiling beside every number.
 | `lib/contrib/`, `remote/contrib/` | Contribution runs: profiles, the WAN emulator, lanes, the Docker provider and analysis; the taps, playout and probes that run in the containers. |
 | `profiles/contrib/` | Network profiles for contribution runs. |
 | `lib/monitor/`, `remote/monitor/` | Delivery monitors: the spec, the generated scripts and systemd units; the stamper, fan-out, per-second rollup and dashboard on the hosts. `monitors/` holds the gitignored `*.local.toml` specs. |
+| `images/` | Diagrams the documents show. |
 | `moqbench/` | moq-bench track profiles. |
 | `relays.local.sh.example` | How to add a relay that is kept out of this repo (gitignored `relays.local.sh`). |
 | `.env.example` | Personal defaults every command reads from a gitignored `.env`, such as `TESTBED_ENV` (the environment for new deployments). Shell variables override it. |

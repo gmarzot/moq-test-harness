@@ -294,8 +294,26 @@ degrade, or does it collapse?**
 
 ### 6.1 Network impairment
 
-`netem` on the sender's egress, with the real qdisc as a child so netem's own
-queue is not the thing under test:
+Put the emulator on a node of its own, between the hosts you measure. The path
+a packet takes, the settings that act on it, and the three places `netem` can go:
+
+![Send and receive packet paths of a Linux host with the settings at each stage, the AF_XDP bypass, and netem on send, on receive and on a router](images/packet-path.svg)
+
+- **On send** it runs before the GSO split and takes the sender's CPU for every
+  batch; a loss drops the whole batch.
+- **On receive**, through an IFB, it runs after GRO and takes the receiver's
+  softirq for every packet or train GRO built. Process CPU does not show it.
+- **On a router** neither end pays. Give it more NIC bandwidth and cores than the
+  largest load in both directions, turn GRO forwarding off so that shaping and loss
+  act on packets, and record its CPU and drops with every run.
+
+Stacks batch very differently, so an emulator on a measured host can reorder a
+comparison whose limit is CPU. AF_XDP traffic passes no qdisc or IFB: only a
+router can impair it.
+
+Without a router, `netem` goes on the sender's egress, with the real qdisc as a
+child so netem's own queue is not the thing under test. Keep such runs out of
+CPU and capacity comparisons:
 
 ```bash
 tc qdisc del dev "$IF" root

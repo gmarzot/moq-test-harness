@@ -76,6 +76,9 @@ in the container's `ulimits` (§6) too. A process inherits the limit of whatever
 
 ## 2. Network device, every host
 
+`BENCHMARKING-GUIDE.md` §6.1 has a [diagram](images/packet-path.svg) of where each of these
+settings acts on the send and receive paths.
+
 Applied by tune. All of it reverts on reboot or resize.
 
 | setting | value | why |
