@@ -12,8 +12,7 @@ latency budgets, recovery overhead, and recovery from outages. The lanes are SRT
 docker build -t moqbench-contrib-tools:dev   -f build/contrib-tools.Dockerfile build
 docker build -t moqbench-contrib-ffmpeg:n9.0.2 -f build/contrib-ffmpeg.Dockerfile build
 docker build -t moqbench-contrib-moq2ts:dev  -f build/contrib-moq2ts.Dockerfile build
-docker build -t moqbench-contrib-aiomoqt:dev --build-arg AIOMOQT=git+https://github.com/gmarzot/aiomoqt@gmarzot-msfts \
-    -f build/contrib-aiomoqt.Dockerfile build
+docker build -t moqbench-contrib-aiomoqt:dev -f build/contrib-aiomoqt.Dockerfile build   # AIOMOQT, AIOPQUIC: other versions
 docker pull ghcr.io/openmoq/moqx:v0.3.7-amd64
 
 ./bin/moqbench contrib up docker-contrib-example          # namespaces, veths, routes; prints the checks
