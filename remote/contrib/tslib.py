@@ -266,6 +266,11 @@ def monotonic_of(ancdata):
     return t - (time.time_ns() - time.monotonic_ns())
 
 
+def realtime_of(ancdata):
+    """A datagram's kernel receive time on CLOCK_REALTIME (ns), for two hosts that chrony holds together."""
+    return timestamps_cmsg(ancdata) or time.time_ns()
+
+
 def timestamps_cmsg(ancdata):
     """The SO_TIMESTAMPNS kernel receive time in ns from recvmsg ancillary data, or None."""
     for level, kind, data in ancdata:

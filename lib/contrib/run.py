@@ -211,10 +211,10 @@ class Cell:
             procs.append(Proc('analyser', 'dst', 'tools', f'tsp -I ip {g}:{p} -P continuity -P pcrverify -O drop'))
         if self.test.capture != 'none':
             snap = SNAPLEN[self.test.capture]
-            for ln in self.prov.paths.links:
-                for ns, dev in (('src', ln['src_if']), ('dst', ln['dst_if'])):
-                    procs.append(Proc(f'pcap-{ns}{ln["k"]}', ns, 'tools',
-                                      f'tcpdump -i {dev} -p -n -s {snap} -U -w /out/{ns}{ln["k"]}.pcap '
+            for k, ends in enumerate(self.prov.paths.captures()):
+                for end, ns, dev in ends:
+                    procs.append(Proc(f'pcap-{end}{k}', ns, 'tools',
+                                      f'tcpdump -i {dev} -p -n -s {snap} -U -w /out/{end}{k}.pcap '
                                       f'not portrange {ports}', root=True))
             for ns, name, devs in self.prov.paths.qdisc_samplers():
                 sides = ' '.join(f'--cmd {d}="tc -s -j qdisc show dev {dev}"' for d, dev in devs)

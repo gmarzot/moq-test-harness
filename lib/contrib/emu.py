@@ -327,6 +327,7 @@ def parse_qdiscs(text):
 
 class Emulator:
     """Impairment control through wan_exec(command) -> (rc, stdout)."""
+    at = 'root'    # where each direction's tree sits on its device
 
     def __init__(self, paths, wan_exec, mux_bps):
         self.paths, self.exec, self.mux_bps = paths, wan_exec, mux_bps
@@ -348,8 +349,8 @@ class Emulator:
         cmds = [f'nft delete table inet {TABLE} 2>/dev/null; true']
         for k, (fdev, rdev) in enumerate(zip(self.paths.fwd_dev, self.paths.rev_dev)):
             fseed, rseed = (s + 500 * k for s in self.seeds)
-            cmds += profile.forward.build(fdev, self.mux_bps, fseed)
-            cmds += profile.reverse.build(rdev, self.mux_bps, rseed)
+            cmds += profile.forward.build(fdev, self.mux_bps, fseed, self.at)
+            cmds += profile.reverse.build(rdev, self.mux_bps, rseed, self.at)
         for c in cmds:
             self.sh(c)
         script = nft_script(self.paths, len(profile.drop_points())).replace("'", "'\\''")
@@ -383,7 +384,7 @@ class Emulator:
             cmds = []
             for dev in self.devs(args['direction']):
                 side = self.side(dev)
-                cmds.append(side.change_delay(dev, side.delay_ms + args['delta_ms'], self.seed_of(dev)))
+                cmds.append(side.change_delay(dev, side.delay_ms + args['delta_ms'], self.seed_of(dev), self.at))
             return ' && '.join(cmds)
         if action == 'rate':
             return self.profile.forward.change_rate(self.paths.fwd_dev[0], self.mux_bps, args['factor'])
@@ -531,7 +532,7 @@ class Emulator:
 
     def clear(self):
         cmds = [f'nft delete table inet {TABLE} 2>/dev/null']
-        cmds += [f'tc qdisc del dev {d} root 2>/dev/null' for d in self.paths.fwd_dev + self.paths.rev_dev]
+        cmds += [f'tc qdisc del dev {d} {self.at} 2>/dev/null' for d in self.paths.fwd_dev + self.paths.rev_dev]
         self.exec('; '.join(cmds) + '; true')
 
     def leftovers(self):
@@ -554,6 +555,21 @@ def vm_nft_script(paths, ns):
                       '  chain mbc_in { type filter hook prerouting priority -10; policy accept;',
                       '    ip saddr @blocked counter drop comment "outage"',
                       '  }', '}']) + '\n'
+
+
+class RouterEmulator(Emulator):
+    """The same trees on a router VM's legs, for the packets between src and dst only."""
+    anchored = False
+    at = f'parent {topology.LANE_BAND}'
+
+    def build(self, profile, repeat=0):
+        for dev in self.paths.fwd_dev + self.paths.rev_dev:
+            self.sh(topology.mtu_cmd(dev))
+        super().build(profile, repeat)
+
+    def leftovers(self):
+        rc, out = self.exec(f"tc qdisc show | grep -E 'netem|tbf|fq_codel 30:'; nft list table inet {TABLE} 2>/dev/null | head -1; true")
+        return [ln for ln in out.splitlines() if ln.strip()]
 
 
 class VmEmulator(Emulator):
