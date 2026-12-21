@@ -84,19 +84,31 @@ class Commands(unittest.TestCase):
 
 
 class Usage(unittest.TestCase):
-    def sample(self, busy, idle, dropped=0, soft=0):
+    def sample(self, busy, idle, dropped=0, soft=0, t=100):
         link = dict.fromkeys(('rx_packets', 'rx_bytes', 'tx_packets', 'tx_bytes', 'rx_dropped', 'tx_dropped',
                               'rx_missed_errors', 'rx_errors', 'tx_errors'), 0)
-        return dict(stat=[[b, 0, 0, i, 0, 0, 0, 0] for b, i in zip(busy, idle)], softnet_dropped=soft,
+        return dict(t=t, stat=[[b, 0, 0, i, 0, 0, 0, 0] for b, i in zip(busy, idle)], softnet_dropped=soft,
                     links={'e0': dict(link, rx_missed_errors=dropped)})
 
     def test_a_busy_core_or_a_drop_marks_the_router(self):
-        zero = self.sample([0, 0], [0, 0])
+        zero = self.sample([0, 0], [0, 0], t=0)
         quiet = router.usage(zero, self.sample([10, 50], [90, 50]))
         self.assertEqual((quiet['busiest_cpu_pct'], quiet['cpu_pct'], quiet['limited']), (50.0, 30.0, False))
         self.assertTrue(router.usage(zero, self.sample([80, 0], [20, 100]))['limited'])
         self.assertTrue(router.usage(zero, self.sample([1, 1], [99, 99], dropped=1))['limited'])
         self.assertTrue(router.usage(zero, self.sample([1, 1], [99, 99], soft=1))['limited'])
+
+    def test_busy_is_wall_time_less_idle_not_the_ticks(self):
+        """A forwarding CPU: 40 of 100 ticks not idle, one of them seen as busy."""
+        use = router.usage(self.sample([0], [0], t=0), self.sample([1], [60]))
+        self.assertEqual(use['busiest_cpu_pct'], 40.0)
+
+    def test_the_verdict_says_whose_limit_it_was(self):
+        quiet, busy = dict(limited=False), dict(limited=True)
+        self.assertIsNone(router.judge(1, {'a': (1.5, 0.0), 'b': (1.5, 0.0)}, quiet))
+        self.assertIn('router', router.judge(1, {'a': (1.5, 0.5), 'b': (1.5, 0.0)}, quiet))
+        self.assertIn('router', router.judge(1, {'a': (1.5, 0.0), 'b': (1.5, 0.0)}, busy))
+        self.assertIn('measured host', router.judge(4, {'a': (3.9, 0.0), 'b': (6.0, 0.0)}, quiet))
 
     def test_iperf_counts_what_arrived(self):
         doc = dict(end=dict(sum_received=dict(packets=100000, lost_packets=1000, seconds=1.0),
@@ -104,6 +116,7 @@ class Usage(unittest.TestCase):
         got = router.iperf_result(json.loads(json.dumps(doc)))
         self.assertAlmostEqual(got['to clients'][0], 99000 * 1442 * 8 / 1e9)
         self.assertEqual((got['to clients'][1], got['to relays'][1]), (1.0, 0.0))
+        self.assertEqual(router.iperf_result(doc, (1000, 0))['to clients'][1], 0.0, 'dropped by the receiving socket, after the router')
 
 
 if __name__ == '__main__':

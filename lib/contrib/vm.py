@@ -268,18 +268,22 @@ class VmContrib:
         rate = need_bps * router.HEADROOM * 1400 / router.LINE
         self.nodes['dst'].sh(f'docker exec -d {self.nodes["dst"].holder} iperf3 -s -1 -p 5201')
         time.sleep(1)
+        ends = self.nodes['dst'], self.nodes['src']
+        spilt = [int(n.sh(router.OVERFLOWS).stdout) for n in ends]
         before = self.router_sample()
         rc, text = self.nodes['src'].exec(f'iperf3 -c {self.paths.dst_ip()} -p 5201 -u -l 1400 -b {rate:.0f} -t {seconds} --bidir -J')
         after = self.router_sample()
+        spilt = [int(n.sh(router.OVERFLOWS).stdout) - was for n, was in zip(ends, spilt)]
         try:
-            flows = router.iperf_result(json.loads(text))
+            flows = router.iperf_result(json.loads(text), spilt)
         except ValueError:
             raise FabricError(f'wan: iperf3 gave no result: {text[-400:]}') from None
         use = router.usage(before, after)
         out = dict(offered_mbit=round(need_bps * router.HEADROOM / 1e6, 1), router=use, flows={
             k: dict(mbit=round(1000 * g, 1), loss_pct=round(x, 4)) for k, (g, x) in flows.items()})
-        if use['limited'] or any(x > router.LOSS_PCT for _, x in flows.values()):
-            raise FabricError(f'the router does not carry {router.HEADROOM}x the largest load of this suite: {json.dumps(out)}')
+        why = router.judge(need_bps / 1e9, flows, use)
+        if why:
+            raise FabricError(f"{router.HEADROOM}x the suite's largest load both ways not shown: {why}: {json.dumps(out)}")
         return out
 
     def interface(self, node, nic):

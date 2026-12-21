@@ -83,7 +83,7 @@ class Router(unittest.TestCase):
 
     def test_a_busy_router_marks_the_run(self):
         def sample(busy, idle):
-            return dict(stat=[[busy, 0, 0, idle, 0, 0, 0, 0]], softnet_dropped=0, links={})
+            return dict(t=busy + idle, stat=[[busy, 0, 0, idle, 0, 0, 0, 0]], softnet_dropped=0, links={})
         meta = dict(path=dict(start=dict(router=sample(0, 0)), end=dict(router=sample(90, 10))))
         self.assertTrue(report.router_use(meta)['limited'])
         self.assertIsNone(report.router_use(dict(path=dict(start={}, end={}))))

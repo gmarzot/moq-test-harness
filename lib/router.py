@@ -115,8 +115,9 @@ def impairment(lines):
 
 
 SAMPLE = '''python3 - {devs} <<'PY'
-import json, sys
+import json, os, sys, time
 def read(p): return open(p).read()
+t = time.monotonic() * os.sysconf('SC_CLK_TCK')
 stat = [list(map(int, l.split()[1:9])) for l in read('/proc/stat').splitlines() if l[:3] == 'cpu' and l[3:4].isdigit()]
 soft = [int(l.split()[1], 16) for l in read('/proc/net/softnet_stat').splitlines()]
 links = {}
@@ -124,7 +125,7 @@ for dev in sys.argv[1:]:
     base = f'/sys/class/net/{dev}/statistics/'
     links[dev] = {k: int(read(base + k)) for k in ('rx_packets', 'rx_bytes', 'tx_packets', 'tx_bytes', 'rx_dropped',
                                                    'tx_dropped', 'rx_missed_errors', 'rx_errors', 'tx_errors')}
-print(json.dumps(dict(stat=stat, softnet_dropped=sum(soft), links=links)))
+print(json.dumps(dict(t=t, stat=stat, softnet_dropped=sum(soft), links=links)))
 PY'''
 
 
@@ -134,12 +135,12 @@ def sample_cmd(devs):
 
 
 def usage(before, after):
-    """What the router did between two samples: busy share per CPU, and what it dropped outside its qdiscs."""
-    busy = []
-    for a, b in zip(before['stat'], after['stat']):
-        d = [y - x for x, y in zip(a, b)]
-        total = sum(d)
-        busy.append(100.0 * (total - d[3] - d[4]) / total if total else 0.0)
+    """What the router did between two samples: busy share per CPU, and what it dropped outside its qdiscs.
+    Busy is the wall time a CPU was not idle: forwarding is short interrupts, which the kernel's per-state
+    ticks mostly miss."""
+    wall = after['t'] - before['t']
+    busy = [min(100.0, max(0.0, 100.0 * (1 - (b[3] + b[4] - a[3] - a[4]) / wall))) if wall > 0 else 0.0
+            for a, b in zip(before['stat'], after['stat'])]
     drops = after['softnet_dropped'] - before['softnet_dropped']
     for dev, now in after['links'].items():
         was = before['links'].get(dev, {})
@@ -150,17 +151,32 @@ def usage(before, after):
     return out
 
 
-def iperf_result(doc):
-    """{direction: (Gb/s on the wire at the receiver, loss percent)} of an iperf3 --bidir -u run."""
+def iperf_result(doc, overflows=(0, 0)):
+    """{direction: (Gb/s on the wire that crossed the router, loss percent on the way)} of an iperf3 --bidir -u
+    run. overflows: datagrams the client's and the relay's own sockets dropped, which did cross it."""
     end = doc.get('end') or {}
     out = {}
-    for name, key in (('to clients', 'sum_received'), ('to relays', 'sum_received_bidir_reverse')):
+    for (name, key), late in zip((('to clients', 'sum_received'), ('to relays', 'sum_received_bidir_reverse')), overflows):
         s = end.get(key) or {}
         if not s.get('packets'):
             raise FabricError(f'iperf3 reported nothing received {name}: {doc.get("error", "no error text")}')
-        got = s['packets'] - s.get('lost_packets', 0)
-        out[name] = (got * LINE * 8 / s['seconds'] / 1e9, 100.0 * s.get('lost_packets', 0) / s['packets'])
+        lost = max(0, s.get('lost_packets', 0) - late)
+        out[name] = ((s['packets'] - lost) * LINE * 8 / s['seconds'] / 1e9, 100.0 * lost / s['packets'])
     return out
+
+
+OVERFLOWS = "awk '/^Udp:/ && !n {for (i = 1; i <= NF; i++) if ($i == \"RcvbufErrors\") n = i; next} /^Udp:/ {print $n}' /proc/net/snmp"
+
+
+def judge(need_gbps, flows, use):
+    """Why the router does not carry HEADROOM x need both ways, or None."""
+    want = need_gbps * HEADROOM
+    if use['limited'] or any(loss > LOSS_PCT for _, loss in flows.values()):
+        return 'the router loses packets or runs out of CPU'
+    short = [k for k, (g, _) in flows.items() if g < 0.99 * want]
+    if short:
+        return f'only {min(flows[k][0] for k in short):.2f} of {want:.2f} Gb/s was offered {" and ".join(short)}: a measured host is the limit'
+    return None
 
 
 class Router:
@@ -233,19 +249,20 @@ class Router:
             raise FabricError('the router is impairing: moqbench router clear first')
         client.sh('pkill -x iperf3; sleep 0.3; iperf3 -s -1 -D -p 5201', check=False)
         rate = need_gbps * HEADROOM * 1400 / LINE / streams
+        spilt = [int(h.sh(OVERFLOWS).stdout) for h in (client, relay)]
         before = json.loads(self.on_router(sample_cmd(self.devs)).stdout)
         r = relay.sh(f'iperf3 -c {self.clients[0]["far"]} -p 5201 -u -l 1400 -b {rate * 1e9:.0f} -P {streams} -t {seconds} '
                      '--bidir -J', check=False, timeout=seconds + 60)
         after = json.loads(self.on_router(sample_cmd(self.devs)).stdout)
+        spilt = [int(h.sh(OVERFLOWS).stdout) - n for h, n in zip((client, relay), spilt)]
         try:
-            flows = iperf_result(json.loads(r.stdout))
+            flows = iperf_result(json.loads(r.stdout), spilt)
         except ValueError:
             raise FabricError(f'iperf3 gave no result: {(r.stderr or r.stdout)[-400:]}') from None
-        want = need_gbps * HEADROOM
         use = usage(before, after)
-        ok = all(g >= 0.99 * want and loss <= LOSS_PCT for g, loss in flows.values()) and not use['dropped']
-        return dict(offered_gbps=round(want, 2), flows={k: dict(gbps=round(g, 2), loss_pct=round(x, 4)) for k, (g, x) in flows.items()},
-                    router=use, ok=ok)
+        why = judge(need_gbps, flows, use)
+        return dict(asked_gbps=round(need_gbps * HEADROOM, 2), router=use, ok=not why, why=why,
+                    flows={k: dict(gbps=round(g, 2), loss_pct=round(x, 4)) for k, (g, x) in flows.items()})
 
 
 def inventory(root=ROOT):
@@ -286,7 +303,7 @@ def main(argv):
             out = r.capacity(a.need, a.seconds, a.streams)
             print(json.dumps(out, indent=1))
             if not out['ok']:
-                print(f'moqbench: the router does not carry {HEADROOM}x {a.need:g} Gb/s both ways without loss', file=sys.stderr)
+                print(f'moqbench: {HEADROOM}x {a.need:g} Gb/s both ways not shown: {out["why"]}', file=sys.stderr)
             return 0 if out['ok'] else 1
         out = r.check()
         print(json.dumps(out, indent=1))
