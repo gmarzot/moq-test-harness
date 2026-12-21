@@ -13,6 +13,8 @@ latency for whoever survived.
 import os
 from statistics import median
 
+import telemetry
+
 NCLI = int(os.environ["NCLI"])
 BUSY_CAP = float(os.environ["CLIENT_MAX_BUSY"])
 SLO_MS = float(os.environ["SLO_MS"])
@@ -52,55 +54,16 @@ OBJ_DELAY_MS = float(os.environ.get("OBJ_DELAY_MS", "33"))
 JIFFY = 100.0  # USER_HZ
 
 
-def snap(path):
-    """First line is the host aggregate + process jiffies; the rest per-core."""
-    try:
-        lines = open(path).read().strip().splitlines()
-        total, idle, proc, ncpu = lines[0].split()
-        per = [tuple(float(x) for x in ln.split()) for ln in lines[1:]]
-        return float(total), float(idle), float(proc), int(ncpu), per
-    except Exception:
-        return None
-
-
-def hottest_core_pct(a, b):
-    """Utilisation of the busiest single core. A host average cannot reveal one
-    pegged CPU, which is the usual shape of a single-RX-queue softirq limit."""
-    if not a or not b or not a[4] or len(a[4]) != len(b[4]):
-        return None
-    worst = None
-    for (ta, ia), (tb, ib) in zip(a[4], b[4]):
-        dt, di = tb - ta, ib - ia
-        if dt > 0:
-            pct = 100.0 * (dt - di) / dt
-            worst = pct if worst is None else max(worst, pct)
-    return worst
-
-
-def busy_pct(a, b):
-    if not a or not b:
-        return None
-    dt, di = b[0] - a[0], b[1] - a[1]
-    return 100.0 * (dt - di) / dt if dt > 0 else None
-
-
-def wall_seconds(a, b):
-    """/proc/stat jiffies accumulate across every core, so elapsed time is the
-    total delta divided by the core count."""
-    return (b[0] - a[0]) / JIFFY / a[3] if a and b and a[3] else None
-
-
 def proc_cores(a, b):
-    w = wall_seconds(a, b)
-    return (b[2] - a[2]) / JIFFY / w if w else None
+    w = telemetry.snapshot_seconds(a, b)
+    return (b["proc"] - a["proc"]) / JIFFY / w if w else None
 
 
-def host_cores(a, b):
+def host_cores(a, busy):
     """Busy cores across the host. This, not process CPU, is the honest
     denominator for Mbps/core: softirq packet processing is real cost
     that is never charged to the relay process."""
-    bp = busy_pct(a, b)
-    return bp * a[3] / 100.0 if bp is not None and a else None
+    return busy * a["ncpu"] / 100.0 if busy is not None else None
 
 
 def parse_client(path):
@@ -226,11 +189,12 @@ def percentile_ms(buckets, total, pct):
     return float("inf")
 
 
-r0, r1 = snap("/tmp/.r0"), snap("/tmp/.r1")
-relay_busy = busy_pct(r0, r1)
+r0, r1 = telemetry.snapshot("/tmp/.r0"), telemetry.snapshot("/tmp/.r1")
+# A host average cannot reveal one pegged CPU, which is the usual shape of a
+# single-RX-queue softirq limit, so the hottest one is read beside it.
+relay_busy, relay_hot = telemetry.snapshot_busy(r0, r1)
 relay_proc = proc_cores(r0, r1)
-relay_host = host_cores(r0, r1)
-relay_hot = hottest_core_pct(r0, r1)
+relay_host = host_cores(r0, relay_busy)
 
 mbps = objs = 0.0
 subs_held = 0
@@ -263,12 +227,10 @@ for i in range(NCLI):
         # the publisher's end-of-track resets every subscriber's stream.
         scored = steady[:-2] if len(steady) > 4 else steady
         resets_total += max(0, scored[-1][4] - scored[0][4])
-    ca, cb = snap(f"/tmp/.c0.{i}"), snap(f"/tmp/.c1.{i}")
-    b = busy_pct(ca, cb)
+    b, h = telemetry.snapshot_busy(telemetry.snapshot(f"/tmp/.c0.{i}"), telemetry.snapshot(f"/tmp/.c1.{i}"))
     if b is not None:
         client_busy.append(b)
     # A client with one saturated core is client-bound even at low average.
-    h = hottest_core_pct(ca, cb)
     if h is not None:
         client_hot.append(h)
 

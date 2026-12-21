@@ -43,7 +43,7 @@ declare -A LABEL=(
 declare -A IMAGE=()
 AIOMOQT_IMAGE=${AIOMOQT_IMAGE:-}
 
-# Line 1 is the host aggregate plus the named process; the rest are per-core.
+# Line 1 is the host aggregate, the named process, the CPU count and the uptime; the rest are per-core.
 # Per-core matters because an average cannot show a single pegged core, and
 # with one NIC receive queue all softirq lands on one CPU — the host can read
 # as mostly idle while the thing that actually limits throughput is saturated.
@@ -51,7 +51,7 @@ CPUSNAP='read _ u n s i io irq sirq st rest < /proc/stat
 T=$((u+n+s+i+io+irq+sirq+st)); I=$((i+io))
 P=$(pgrep -x "$1" | head -1); C=0
 [ -n "$P" ] && C=$(awk "{print \$14+\$15}" /proc/$P/stat 2>/dev/null || echo 0)
-echo "$T $I ${C:-0} $(nproc)"
+echo "$T $I ${C:-0} $(nproc) $(cut -d" " -f1 /proc/uptime)"
 awk "/^cpu[0-9]/{print \$2+\$3+\$4+\$5+\$6+\$7+\$8+\$9, \$5+\$6}" /proc/stat'
 
 # The Prometheus latency histogram only exists in builds carrying moxygen

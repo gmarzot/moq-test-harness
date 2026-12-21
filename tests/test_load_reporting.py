@@ -75,6 +75,30 @@ class Reporting(unittest.TestCase):
         b['process'] = dict(a['process'], ticks=700)
         self.assertEqual(telemetry.rates(a, b, 100)['process_cores'], 2)
 
+    def test_host_cpu_is_wall_time_less_idle_not_the_ticks(self):
+        """Forwarding on two CPUs: idle for 40 and 90 of 100 ticks, with 2 ticks seen busy in all."""
+        def stat(t):
+            return f'cpu  0 0 {2 * t} {130 * t} 0 0 0 0\ncpu0 0 0 {2 * t} {40 * t} 0 0 0 0\ncpu1 0 0 0 {90 * t} 0 0 0 0\n'
+        a = dict(monitor.snapshot(0), monotonic=0.0, cpu=stat(0))
+        r = telemetry.rates(a, dict(a, monotonic=1.0, cpu=stat(1)), 100)
+        self.assertAlmostEqual(r['host_busy_pct'], 35.0)
+        self.assertAlmostEqual(r['hottest_cpu_pct'], 60.0)
+        self.assertAlmostEqual(telemetry.busy_seconds(dict(a, monotonic=1.0, cpu=stat(1)), 100) - telemetry.busy_seconds(a, 100), 0.7)
+
+    def test_run_snapshots(self):
+        with tempfile.TemporaryDirectory() as d:
+            def snap(name, text):
+                (Path(d) / name).write_text(text)
+                return telemetry.snapshot(Path(d) / name)
+            a, b = snap('a', '0 0 0 2 10.00\n0 0\n0 0\n'), snap('b', '1320 1300 50 2 20.00\n420 400\n900 900\n')
+            self.assertEqual(telemetry.snapshot_seconds(a, b), 10.0)
+            self.assertEqual([round(x, 6) for x in telemetry.snapshot_busy(a, b)], [35.0, 60.0])
+            old = snap('c', '0 0 0 2\n0 0\n0 0\n'), snap('d', '2000 1300 50 2\n1000 400\n1000 900\n')
+            self.assertEqual([round(x, 6) for x in telemetry.snapshot_busy(*old)], [35.0, 60.0], 'files without an uptime')
+            self.assertEqual(telemetry.snapshot_busy(None, b), (None, None))
+            self.assertIsNone(telemetry.snapshot(Path(d) / 'missing'))
+            self.assertIsNone(snap('empty', ''))
+
     def test_nic_allowance_counters(self):
         text = """NIC statistics:
      tx_timeout: 0

@@ -162,23 +162,18 @@ cpu_snap() {
 }
 cpu_report() {
   python3 - "$OUT" "$CFG" <<'PY'
-import glob, os, sys
-out, cfg = sys.argv[1], sys.argv[2]
-def load(p):
-    rows = [list(map(int, l.split())) for l in open(p) if l.strip()]
-    return rows[0], rows[1:]
+import glob, sys
+sys.path.insert(0, "lib")
+import telemetry
+out = sys.argv[1]
 for a in sorted(glob.glob(f"{out}/.cpu-a-*")):
     who = a.rsplit("-", 1)[1]
-    b = a.replace(".cpu-a-", ".cpu-b-")
-    if not (os.path.getsize(a) and os.path.exists(b) and os.path.getsize(b)):
+    busy, hot = telemetry.snapshot_busy(telemetry.snapshot(a), telemetry.snapshot(a.replace(".cpu-a-", ".cpu-b-")))
+    if busy is None:
         print(f"{who:8} no sample"); continue
-    (t0, i0, c0, n), cores0 = load(a); (t1, i1, c1, _), cores1 = load(b)
-    dt = max(t1 - t0, 1)
-    busy = 100 * (1 - (i1 - i0) / dt)
-    hot = max((100 * (1 - (y[1] - x[1]) / max(y[0] - x[0], 1)) for x, y in zip(cores0, cores1)), default=0)
     proc = "  process CPU: see telemetry-summary.txt (identity checked)" if who == "relay" else ""
     flag = "  <-- client-bound, discard" if who != "relay" and busy > 85 else ""
-    print(f"{who:8} host {busy:5.1f}% busy  hottest core {hot:5.1f}%{proc}{flag}")
+    print(f"{who:8} host {busy:5.1f}% busy  hottest core {hot or 0:5.1f}%{proc}{flag}")
 PY
 }
 

@@ -13,6 +13,52 @@ def cpu(text):
     return result
 
 
+def busy_pct(idle, wall):
+    """Percent of wall ticks a CPU was not idle. Counted this way, and not from the user, system and softirq
+    columns, because most kernels fill those on clock ticks and miss interrupts shorter than one: on a mostly
+    idle host that is nearly all packet work. The idle column stops at every interrupt."""
+    return min(100.0, max(0.0, 100 * (1 - idle / wall))) if wall > 0 else 0.0
+
+
+def busy_seconds(sample, hz):
+    """Host CPU seconds used, up to a constant: the difference between two samples of a host counts."""
+    c = cpu(sample['cpu'])
+    return sample['monotonic'] * (len(c) - 1) - c['cpu'][1] / hz
+
+
+def snapshot(path):
+    """A CPUSNAP file (lib/run.sh): {total, idle, proc: ticks, ncpu, uptime: s, or None in older files,
+    per: (total, idle) of each CPU}; None when it cannot be read."""
+    try:
+        with open(path) as f:
+            first, *rest = f.read().strip().splitlines()
+        total, idle, proc, ncpu, *up = first.split()
+        return dict(total=float(total), idle=float(idle), proc=float(proc), ncpu=int(ncpu),
+                    uptime=float(up[0]) if up else None, per=[tuple(map(float, x.split())) for x in rest])
+    except (OSError, ValueError):
+        return None
+
+
+def snapshot_seconds(a, b, hz=100):
+    """Wall time between two snapshots. Without an uptime, every CPU's ticks over the CPU count, which falls
+    short by the interrupt time the ticks missed."""
+    if not a or not b or not a['ncpu']:
+        return None
+    if a['uptime'] is not None and b['uptime'] is not None:
+        return b['uptime'] - a['uptime']
+    return (b['total'] - a['total']) / hz / a['ncpu']
+
+
+def snapshot_busy(a, b, hz=100):
+    """(percent of the host, percent of its hottest CPU) not idle between two snapshots; None each when unknown."""
+    wall = snapshot_seconds(a, b, hz)
+    if not wall or wall < 0:
+        return None, None
+    hot = ([busy_pct(y[1] - x[1], wall * hz) for x, y in zip(a['per'], b['per'])]
+           if len(a['per']) == len(b['per']) else [])
+    return busy_pct(b['idle'] - a['idle'], wall * hz * a['ncpu']), max(hot, default=None)
+
+
 def net(text):
     return {line.split(':')[0].strip(): list(map(int, line.split(':')[1].split()))
             for line in text.splitlines() if ':' in line}
@@ -29,8 +75,8 @@ def udp(text):
 def rates(a, b, hz):
     dt = b['monotonic'] - a['monotonic']
     ac, bc = cpu(a['cpu']), cpu(b['cpu'])
-    busy = {k: 100 * (1 - (bc[k][1] - ac[k][1]) / max(1, bc[k][0] - ac[k][0]))
-            for k in ac.keys() & bc.keys()}
+    cpus = len(bc) - 1
+    busy = {k: busy_pct(bc[k][1] - ac[k][1], dt * hz * (cpus if k == 'cpu' else 1)) for k in ac.keys() & bc.keys()}
     an, bn = net(a['netdev']), net(b['netdev'])
     interfaces = (an.keys() & bn.keys()) - {'lo'}
     au, bu = udp(a['snmp']), udp(b['snmp'])
