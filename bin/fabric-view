@@ -280,8 +280,7 @@ class Monitor:
             self.cpu.feed(t, None)
             out.append(dict(k='cpu', t=t, node=self.host, cores=None, mem=None, basis='process'))
         elif 'cpu' in row:
-            total, idle = telemetry.cpu(row['cpu'])['cpu']
-            cores = self.cpu.feed(t, (total - idle) / self.hz)
+            cores = self.cpu.feed(t, telemetry.busy_seconds(row, self.hz))
             if cores is not None:
                 out.append(dict(k='cpu', t=t, node=self.host, cores=cores, mem=None, basis='host'))
         return out + self.readout(t, row)

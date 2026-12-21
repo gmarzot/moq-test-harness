@@ -107,10 +107,10 @@ class Costs(unittest.TestCase):
     def test_process_host_and_container_over_the_sends(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
-            monitor(d / 'monitor-r1.jsonl', 'h1', [dict(t_wall=100 + i, cpu=cpu_line(1000 + 50 * i, 0),
+            monitor(d / 'monitor-r1.jsonl', 'h1', [dict(t_wall=100 + i, monotonic=i, cpu=cpu_line(1000 + 50 * i, 0),
                                                         comm=dict(ticks=25 * i, rss_bytes=(40 + i) * 2**20, threads=4,
                                                                   count=1)) for i in range(6)])
-            monitor(d / 'monitor-load-1.jsonl', 'h2', [dict(t_wall=100 + i, cpu=cpu_line(200 * i, 1000 * i),
+            monitor(d / 'monitor-load-1.jsonl', 'h2', [dict(t_wall=100 + i, monotonic=i, cpu=cpu_line(5 * i, 25 * i),
                                                             comm=dict(ticks=0, rss_bytes=0, threads=0, count=0))
                                                        for i in range(6)])
             (d / 'cgroup.jsonl').write_text(''.join(json.dumps(dict(t=100 + i, name='cgroup', cg={'r2': [
@@ -119,12 +119,13 @@ class Costs(unittest.TestCase):
         self.assertEqual(list(cost), ['r1', 'r2', 'load-1'])
         self.assertEqual(cost['r1'], dict(basis='process', cores_mean=0.25, cores_peak=0.25, mem_peak_mib=45.0))
         self.assertEqual(cost['r2'], dict(basis='container', cores_mean=0.25, cores_peak=0.25, mem_peak_mib=1024.0))
-        self.assertEqual(cost['load-1'], dict(basis='host', cores_mean=2.0, cores_peak=2.0, mem_peak_mib=None))
+        self.assertEqual(cost['load-1'], dict(basis='host', cores_mean=0.75, cores_peak=0.75, mem_peak_mib=None),
+                         'one CPU idle a quarter of the time, whatever its ticks show')
         text = report.text(dict(label='t', scenario='s', topology='line', links=[], sent=6, subscribers={},
                                 verdicts=[], cost=cost))
         self.assertIn("  CPU cores mean/peak and peak memory over the publisher's sends:", text)
         self.assertIn('    r1          0.25/0.25 cores      45 MiB  (process)', text)
-        self.assertIn('    load-1      2.00/2.00 cores       - MiB  (host)', text)
+        self.assertIn('    load-1      0.75/0.75 cores       - MiB  (host)', text)
 
     def test_a_line_cut_short_is_left_out(self):
         with tempfile.TemporaryDirectory() as tmp:

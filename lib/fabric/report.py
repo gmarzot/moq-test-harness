@@ -391,8 +391,7 @@ def cpu_series(run_dir):
         elif rows:
             series = []
             for r in rows:
-                total, idle = telemetry.cpu(r['cpu'])['cpu']
-                series.append((r['t_wall'], (total - idle) / hz, None))
+                series.append((r['t_wall'], telemetry.busy_seconds(r, hz), None))
             out[path.stem[len('monitor-'):]] = ('host', series)
     path = Path(run_dir) / 'cgroup.jsonl'
     if path.is_file():

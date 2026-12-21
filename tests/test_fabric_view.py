@@ -154,10 +154,10 @@ class Parsers(unittest.TestCase):
         self.assertEqual([round(r['bps']) for r in rows if r['k'] == 'link'], [2000, 2000])
         self.assertEqual([r['node'] for r in rows if r['k'] == 'peers'], ['b'])
         host = fv.parser_for('monitor-ref.jsonl', ctx())
-        stat = 'cpu  {0} 0 0 {1} 0 0 0 0\n'
-        rows = [r for t, busy in [(0, 0), (1, 100)] for r in host.feed(json.dumps({'t_wall': t, 'comm': None,
-                                                                                    'cpu': stat.format(busy, 1000)}))]
-        self.assertEqual([(r['cores'], r['basis']) for r in rows], [(1.0, 'host')])
+        stat = 'cpu  0 0 0 {0} 0 0 0 0\ncpu0 0 0 0 {0} 0 0 0 0\n'
+        rows = [r for t in (0, 1) for r in host.feed(json.dumps({'t_wall': t, 'monotonic': t, 'comm': None,
+                                                                                    'cpu': stat.format(1000 + 25 * t)}))]
+        self.assertEqual([(r['cores'], r['basis']) for r in rows], [(0.75, 'host')])
 
     def test_cgroup(self):
         p = fv.parser_for('cgroup.jsonl', ctx())
