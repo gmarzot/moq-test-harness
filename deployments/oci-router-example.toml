@@ -1,0 +1,32 @@
+# Example: a relay and a load host with a router between them, on AMD E6 VMs in one
+# availability domain; set region to yours. The router carries every impairment
+# (./bin/moqbench router), so no measured host pays for it. Its VNICs carry both
+# directions: give it twice the OCPUs of the largest other node, which is also
+# what it gets when ocpus is left out.
+provider = "oci"
+region   = "us-ashburn-1"
+arch     = "amd64"
+tag      = "ocirt"
+network_type = "VFIO"
+
+[[nodes]]
+name      = "relay"
+instance  = "VM.Standard.E6.Flex"
+ocpus     = 4
+memory_gb = 16
+vcpus     = 8
+roles     = ["relay"]
+
+[[nodes]]
+name      = "load"
+instance  = "VM.Standard.E6.Flex"
+ocpus     = 4
+memory_gb = 16
+roles     = ["subscriber", "publisher"]
+
+[[nodes]]
+name      = "router"
+instance  = "VM.Standard.E6.Flex"
+ocpus     = 8
+memory_gb = 16
+roles     = ["router"]

@@ -6,8 +6,10 @@
 
 The host list every command in bin/ reads (lib/hosts.sh). The v1 keys are
 unchanged; schema 2 adds region, arch and per-host id and name; schema 3 adds
-relays, every relay host in order, of which relay is the first. Exits 1
-without writing anything when the outputs hold no relay yet.
+relays, every relay host in order, of which relay is the first. With a router
+the list has it (private is its near leg, far its far leg), and each client has
+far, its address behind the router. Exits 1 without writing anything when the
+outputs hold no relay yet.
 """
 import argparse
 import json
@@ -38,16 +40,24 @@ def build(outputs, deployment, environment, provider, user='ubuntu', region=None
     else:
         relays = [host(v('relay_public_ip'), v('relay_private_ip'), 'relay-01', next(counter, None))]
     first = dict(relays[0], name='relay')
+    clients = pairs('client', 'client_public_ips', 'client_private_ips')
+    probes = pairs('probe', 'probe_public_ips', 'probe_private_ips')
+    routers = pairs('router', 'router_public_ips', 'router_private_ips')
+    extra = {}
+    if routers:
+        extra['router'] = dict(routers[0], name='router', far=v('router_far_ips')[0])
+        clients = [dict(c, far=far) for c, far in zip(clients, v('client_far_ips'))]
     return {
         'deployment': deployment, 'environment': environment, 'provider': provider, 'user': v('ssh_user', user),
         'ssh_key_file': outputs['ssh_key_file']['value'],
         'relay': first,
-        'clients': pairs('client', 'client_public_ips', 'client_private_ips'),
-        'probes': pairs('probe', 'probe_public_ips', 'probe_private_ips'),
+        'clients': clients,
+        'probes': probes,
         'relays': relays,
         'schema': 3,
         'region': v('region', region),
         'arch': v('arch', arch),
+        **extra,
     }
 
 

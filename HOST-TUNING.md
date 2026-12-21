@@ -34,7 +34,7 @@ Some settings apply only under a condition, and some exclude each other:
 | RPS / RFS (§2) | fewer receive queues than CPUs: paravirtualized NICs, some large shapes | as many queues as CPUs; the dedicated CPU layout (§3) |
 | `netdev_max_backlog` (§1) | RPS is on, bridge networking, loopback | otherwise unused, but harmless |
 | `txqueuelen` (§2) | the `pfifo_fast` baseline | `fq_codel` and `netem` take their own `limit` |
-| `mq` with `fq_codel` per queue (§2) | always | emulated delay (`DELAY_MS`) replaces it with one `netem` root |
+| `mq` with `fq_codel` per queue (§2) | relays and load generators | the router, whose qdiscs are the impairment |
 | CPU layout (§3) | shared or dedicated, one per host | never both |
 | interrupts on CPU 0 (§8) | one or two queues on a small host | a queue per CPU: keep them spread |
 | NOTRACK on the relay's port (§3, §4) | host networking, nothing NATs that port | Docker `-p`, bridge networking, Kubernetes Services: raise `nf_conntrack_max` instead |
@@ -101,10 +101,9 @@ The qdisc:
 - **Relaxed AQM:** limit 200000, flows 65536, target 20 ms, interval 200 ms, memory limit
   512 MiB, no ECN, so codel does not drop into a measurement. `QDISC=pfifo_fast` gives the
   untuned baseline for an A/B.
-- **Emulated delay replaces this layout.** `DELAY_MS` installs one `netem` root, with
-  `fq_codel` as its child, on every tuned host, the relay included: the single-root layout
-  above. Keep delay runs apart from capacity runs, or attach `netem` under each `mq` class,
-  with `fq_codel` below it.
+- **No emulated delay here.** `netem` on a measured host takes its CPU and replaces this
+  layout with a single root. It belongs on a router node: `./bin/moqbench router impair`
+  (`BENCHMARKING-GUIDE.md` §6.1).
 
 RPS and RFS:
 

@@ -1,7 +1,7 @@
 # OCI lab
 
 Terraform and lifecycle for the OCI testbed: one relay (the system under test),
-N load generators, and optionally a probe node, on a private VCN. This folder
+N load generators, and optionally a probe and a router node, on a private VCN. This folder
 only creates, sizes and powers the hosts: `./bin/testbed.sh` hands any
 environment defined here to `oci/testbed.sh`. That writes the hosts to
 `.testbed/inventory.json`, which the commands that run on them
@@ -38,6 +38,10 @@ environment is the one with the deployment's own name, else `TESTBED_ENV`, else
 the only one defined. Set `TESTBED_ENV` once in `.env` at the repo root
 (gitignored; start from `.env.example`) or in your shell, where it overrides
 `.env`.
+`router_count = 1` adds a router between the relay and the clients, with two
+subnets and the routes through it; `deployments/oci-router-example.toml` does
+the same from a deployment file. Everything is Terraform's, so `destroy` removes
+it. Without it a plan changes no resource and adds four empty outputs.
 Always go through `./bin/testbed.sh`, which keeps the workspace and the
 environment together; with no arguments it lists both.
 

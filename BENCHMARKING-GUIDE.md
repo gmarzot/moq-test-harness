@@ -311,6 +311,11 @@ Stacks batch very differently, so an emulator on a measured host can reorder a
 comparison whose limit is CPU. AF_XDP traffic passes no qdisc or IFB: only a
 router can impair it.
 
+An OCI deployment gets such a node from the `router` role
+(`deployments/oci-router-example.toml`). `./bin/moqbench router` sets it up, puts
+a delay, or a rate with a sized queue, on it, and measures what it can carry
+(`RUNBOOK.md` §4).
+
 Without a router, `netem` goes on the sender's egress, with the real qdisc as a
 child so netem's own queue is not the thing under test. Keep such runs out of
 CPU and capacity comparisons:
@@ -436,6 +441,11 @@ overrun.
 - **CPU**, total and per-core. Hot-core skew matters: one core pegged while
   others idle is a single-path limit, not CPU exhaustion, and adding cores will
   not help.
+- **Count a host's CPU as wall time less idle time.** Most kernels sample the
+  user, system and softirq columns of `/proc/stat` on clock ticks, and packet work
+  arrives as interrupts far shorter than one: on a host that is mostly idle they
+  can miss nearly all of it. The idle column stops at every interrupt. Cycle
+  counters (`perf stat -a -e ref-cycles`) are the check.
 - **RSS, and RSS per subscriber over time.** Take it at intervals, not once.
   The derivative is the interesting part — flat per-subscriber RSS means
   bounded state; a rising line means either a leak or unbounded queueing, and

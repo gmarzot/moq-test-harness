@@ -121,6 +121,32 @@ raise it again; `bw-baseline.sh` refuses to run above 1500.
 
 What each setting does and why, for any relay or load generator, is in `HOST-TUNING.md`.
 
+### Emulated delay and bottlenecks
+
+With a `router` node in the deployment (`deployments/oci-router-example.toml`), every
+impairment lives on it and none on a measured host:
+
+```bash
+./bin/moqbench router setup                        # after every boot, once testbed-tune.sh has run
+./bin/moqbench router capacity --need 3            # it must carry 1.5x 3 Gb/s, both ways at once, without loss
+./bin/moqbench router impair --delay 25            # 50 ms RTT
+./bin/moqbench router impair --delay 10 --rate 1000 --queue-ms 20   # and 1 Gb/s to the clients, 20 ms FIFO
+./bin/moqbench router path direct                  # clients reach the relays around it, for an A/B; path router undoes it
+./bin/moqbench router clear
+```
+
+Each client has a second interface behind the router and reaches the relays from it, so the
+load tools dial the addresses they always do. Traffic a relay starts toward a client passes
+the router only when it dials the client's far address (`far` in `.testbed/inventory.json`).
+Every command ends with the path it measured in both directions, the round trip and what the
+router's qdiscs hold.
+
+- A VM's bandwidth covers all its VNICs, and the router carries both directions, so it gets
+  twice the OCPUs of the largest other node unless the deployment says otherwise.
+- Installing or restarting Docker on the router sets its FORWARD policy to drop: run `setup` again.
+- It forwards packet by packet (GRO forwarding off), so that a shaper or a queue acts on packets,
+  not on trains. One flow stays on one core: check `capacity` at the load you will offer.
+
 What `testbed-tune.sh` fixes is everything that does not: txqueuelen (resets to 1000),
 qdisc (resets to `pfifo_fast`), RPS/RFS, NIC channel and ring counts.
 
