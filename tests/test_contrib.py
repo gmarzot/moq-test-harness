@@ -864,7 +864,7 @@ class Cell(unittest.TestCase):
         proc = c.prov.started[-1]
         self.assertEqual((proc.name, proc.ns), ('cross-tcp-upload-2', 'src'))
         self.assertEqual(proc.cmd, 'iperf3 -c 10.79.2.10 -p 5201 -t 20 -i 1 -J --connect-timeout 3000 '
-                                   '--logfile /out/cross-tcp-upload-2.json -M 1460 -P 2 -C cubic')
+                                   '--logfile /out/cross-tcp-upload-2.json -P 2 -C cubic')
         self.assertEqual(rec['action'], 'cross_on')
         off(dict(name='tcp-upload#2', port=5201))
         self.assertEqual(c.prov.stopped, [(['mbc-r001-cross-tcp-upload-2'], 'INT')])

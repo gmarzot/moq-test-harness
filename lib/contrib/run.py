@@ -258,8 +258,7 @@ class Cell:
             if args['proto'] == 'udp':
                 cmd += f" -u -l 1200 -b {int(args['load'] * profiles.l2_bps(self.tier.mux_bps))}"
             else:
-                # 1500-byte packets on a jumbo path too: the bottleneck's bucket holds no larger frame.
-                cmd += ' -M 1460' + (f" -P {args['streams']}" if args['streams'] > 1 else '') + (f" -C {args['cc']}" if args['cc'] else '')
+                cmd += (f" -P {args['streams']}" if args['streams'] > 1 else '') + (f" -C {args['cc']}" if args['cc'] else '')
             proc = Proc(name, 'src', 'tools', cmd)
             t0 = time.time()
             n = self.prov.start(proc, run_dir, bin_dir, self.cid(proc))

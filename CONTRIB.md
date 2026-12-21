@@ -147,8 +147,7 @@ root 1:  netem limit 100000 delay D [slot MIN MAX] rate 1gbit [loss gemodel p r 
   once leaves at the cap. `cap_burst` (bytes, or a size like `"64kb"`) sets a larger one: it passes
   unshaped after a pause and adds as much to the queue. `provisioned` uses it to stand in for a policer.
 - **Cross traffic.** A `cross` event runs iperf3 from `src` to a server in `dst` through the same
-  tree, so the queue it builds depends on load: a TCP flow (the kernel's controller, or `cc`), in
-  1500-byte packets, fills
+  tree, so the queue it builds depends on load: a TCP flow (the kernel's controller, or `cc`) fills
   the bottleneck buffer the way a competing upload does. The k-th cross event uses port 5201 + k.
 - **Counters.** nft accounting counters count every packet per direction before any qdisc, and cross
   traffic apart. Each run records them every second, with every qdisc's packets, drops and backlog.
@@ -770,7 +769,8 @@ for 239.0.0.0/8). `collect` pulls both nodes' run folders into the one local run
 
 **Impairment.** `up` sends everything arriving from the peer's address through an ifb on each node
 (a `clsact` ingress filter at pref 300 with `mirred` to `mbcf0` on dst, `mbcr0` on src), and turns
-receive and segmentation offloads off on the interface toward the peer. Each run builds the
+receive and segmentation offloads off on the interface toward the peer, whose MTU it sets to 1500: cloud
+networks often offer 9000, which no contribution path carries. Each run builds the
 profile's trees on the ifbs: forward on dst, reverse on src. A profile's delay is added to the real
 path; each run records the unimpaired RTT before and after (`path.start`, `path.end` in `meta.json`).
 `cloud-path` adds nothing. nft accounting has the docker counter names: `fwd0` counts what src sends
@@ -784,7 +784,7 @@ marked `clock_disturbed` when either node is more than 1 ms from NTP time, as we
 step above 20 ms.
 
 **Teardown.** `down` removes every container of the deployment, the ifbs, the filter, the dummy
-interface and the nft table on both nodes, and sets the offloads back to what `up` found. `check` pings each
+interface and the nft table on both nodes, and sets the offloads and the MTU back to what `up` found. `check` pings each
 way and reports offloads, chrony and what the deployment has left on each node, with or without
 `up`.
 
@@ -796,8 +796,6 @@ way and reports offloads, chrony and what the deployment has left on each node, 
   hand when it is not small.
 - The `dst0.pcap` capture is taken on dst's ifb, after the forward tree but before the outage drop,
   so packets an outage drops still appear in it, and SRT's capture score counts them as arrived.
-- The VM interface keeps its MTU, often a jumbo one on cloud networks. Cross traffic sends 1500-byte
-  packets all the same; other TCP between the nodes in frames above the bucket would be dropped at a cap.
 - `render-vm` prints the commands `up` runs on each node.
 
 ## Limits

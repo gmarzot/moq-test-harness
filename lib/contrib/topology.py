@@ -17,6 +17,7 @@ OFFLOADS = 'gso off gro off tso off tx-udp-segmentation off'
 MCAST = '239.0.0.0/8'
 GROUP_OUT = '239.79.0.2'
 PORTS_OUT = {'out': 6000, 'second': 6001, 'raw': 6002}
+MTU = 1500
 
 
 class Paths:
@@ -64,7 +65,7 @@ class Paths:
         for ln in self.links:
             for cmds, dev, ip in ((src, ln['src_if'], ln['src_ip']), (wan, ln['wan_a'], ln['wan_a_ip']),
                                   (wan, ln['wan_b'], ln['wan_b_ip']), (dst, ln['dst_if'], ln['dst_ip'])):
-                cmds += [f'ip addr add {ip}/24 dev {dev}', f'ip link set {dev} mtu 1500 up',
+                cmds += [f'ip addr add {ip}/24 dev {dev}', f'ip link set {dev} mtu {MTU} up',
                          f'ethtool -K {dev} {OFFLOADS} >/dev/null 2>&1 || true']
             src.append(f"ip route add {ln['b_net']} via {ln['wan_a_ip']}")
             dst.append(f"ip route add {ln['a_net']} via {ln['wan_b_ip']}")
@@ -109,6 +110,12 @@ def offload_state(text):
     return out
 
 
+def restore_cmds(nic, ethtool_k, mtu):
+    """Commands that set an interface back to the offloads and MTU setup_cmds changes."""
+    off = ' '.join(f'{k} {v}' for k, v in offload_state(ethtool_k).items())
+    return ([f'ethtool -K {nic} {off} >/dev/null 2>&1'] if off else []) + ([f'ip link set {nic} mtu {mtu}'] if mtu else [])
+
+
 class VmPaths:
     """Two VMs: src and dst addresses, the interface each reaches the other on (nic(ns), resolved on
     first use), the forward ifb on dst and the reverse ifb on src."""
@@ -148,10 +155,11 @@ class VmPaths:
         return 'dst' if dev == FWD_IFB else 'src'
 
     def setup_cmds(self, ns):
-        """Commands on a node (host network namespace) that loop multicast back locally and send
-        everything from the peer through the node's ifb."""
+        """Commands on a node (host network namespace) that bring the path to MTU 1500, loop multicast
+        back locally and send everything from the peer through the node's ifb."""
         nic, ifb, peer = self.nic(ns), self.ifb(ns), self.addr[self.peer(ns)]
         return [f'ethtool -K {nic} {VM_OFFLOADS} >/dev/null 2>&1 || true',
+                f'[ "$(cat /sys/class/net/{nic}/mtu)" = {MTU} ] || ip link set {nic} mtu {MTU}',
                 f'ip link add {MC_DEV} type dummy 2>/dev/null || true', f'ip link set {MC_DEV} multicast on up',
                 f'ip addr replace 169.254.79.1/32 dev {MC_DEV}', f'ip route replace {MCAST} dev {MC_DEV}',
                 f'ip link add {ifb} type ifb 2>/dev/null || true', f'ip link set {ifb} up',
@@ -160,12 +168,12 @@ class VmPaths:
                 f'tc filter add dev {nic} ingress pref {IFB_PREF} protocol ip flower src_ip {peer} '
                 f'action mirred egress redirect dev {ifb}']
 
-    def teardown_cmds(self, nic, offloads=''):
-        """Commands that remove everything setup_cmds and the emulator leave on a node, and set
-        offloads (ethtool -K arguments), when given, on its interface."""
+    def teardown_cmds(self, nic):
+        """Commands that remove everything setup_cmds and the emulator leave on a node, apart from the
+        interface's settings (restore_cmds)."""
         return ['nft delete table inet mbc 2>/dev/null', f'tc filter del dev {nic} ingress pref {IFB_PREF} 2>/dev/null',
                 f'ip link del {FWD_IFB} 2>/dev/null', f'ip link del {REV_IFB} 2>/dev/null',
-                f'ip link del {MC_DEV} 2>/dev/null', *([f'ethtool -K {nic} {offloads} >/dev/null 2>&1'] if offloads else [])]
+                f'ip link del {MC_DEV} 2>/dev/null']
 
     def leftover_cmd(self, nic):
         """Shell that prints what setup_cmds or the emulator left on a node, one item per line."""

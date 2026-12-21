@@ -69,9 +69,9 @@ class Node:
         return self._work
 
     @property
-    def offloads_file(self):
-        """The interface's offloads before up turned them off."""
-        return f'{self.work}/offloads'
+    def restore_file(self):
+        """The commands that set the interface back to what up found."""
+        return f'{self.work}/restore'
 
     def ids(self):
         if self.dep.uid is not None:
@@ -90,6 +90,10 @@ class Node:
                 raise FabricError(f'{self.ns}: no route to {peer_address}: {out.strip()}')
             self._nic = m[1]
         return self._nic
+
+    def mtu(self, nic):
+        text = self.sh(f'cat /sys/class/net/{shlex.quote(nic)}/mtu', check=False).stdout.strip()
+        return int(text) if text.isdigit() else None
 
     def exec(self, cmd, check=False, timeout=120):
         r = self.sh(f'docker exec {self.holder} sh -c {shlex.quote(cmd)}', check=check, timeout=timeout)
@@ -193,8 +197,9 @@ class VmContrib:
         self.down()
         for ns, node in self.nodes.items():
             self.preflight(node)
-            state = topology.offload_state(self.oneshot(node, f'ethtool -k {self.nic(ns)}'))
-            node.sh(f'cat > {shlex.quote(node.offloads_file)}', input=' '.join(f'{k} {v}' for k, v in state.items()) + '\n')
+            nic = self.nic(ns)
+            restore = topology.restore_cmds(nic, self.oneshot(node, f'ethtool -k {nic}'), node.mtu(nic))
+            node.sh(f'cat > {shlex.quote(node.restore_file)}', input='; '.join(restore) + '\n')
             node.sh('sudo -n modprobe ifb numifbs=0', check=False)
             node.sh(' '.join(shlex.quote(a) for a in self.holder_argv(node)))
             rc, out = node.exec('set -e; ' + '; '.join(self.paths.setup_cmds(ns)))
@@ -214,7 +219,7 @@ class VmContrib:
                 raise FabricError(f'{ns} cannot reach {peer}:\n{text[-800:]}')
             off = topology.offload_state(self.oneshot(node, f'ethtool -k {nic}'))
             state = self.oneshot(node, self.paths.leftover_cmd(nic))
-            out['nodes'][ns] = dict(host=node.host.target, nic=nic, ping=ping_stats(text),
+            out['nodes'][ns] = dict(host=node.host.target, nic=nic, mtu=node.mtu(nic), ping=ping_stats(text),
                                     offloads=' '.join(f'{k} {v}' for k, v in off.items()),
                                     chrony=node.chrony(), state=[ln.strip() for ln in state.splitlines() if ln.strip()])
         return out
@@ -227,15 +232,15 @@ class VmContrib:
         return r.stdout + r.stderr
 
     def down(self):
-        """Every container of the deployment, then the ifb, filter, dummy and nft table; offloads as up found them."""
+        """Every container of the deployment, then the ifb, filter, dummy and nft table; offloads and MTU as up found them."""
         for ns, node in self.nodes.items():
             r = node.sh(f'docker ps -aq --filter label={LABEL}={self.dep.name}', check=False)
             ids = r.stdout.split()
             if ids:
                 node.sh(f'docker rm -f {" ".join(ids)} >/dev/null', check=False)
-            saved = node.sh(f'cat {shlex.quote(node.offloads_file)} 2>/dev/null', check=False).stdout.strip()
-            self.oneshot(node, '; '.join(self.paths.teardown_cmds(self.nic(ns), saved)) + '; true')
-            node.sh(f'rm -f {shlex.quote(node.offloads_file)}', check=False)
+            restore = node.sh(f'cat {shlex.quote(node.restore_file)} 2>/dev/null', check=False).stdout.strip()
+            self.oneshot(node, '; '.join([*self.paths.teardown_cmds(self.nic(ns)), *([restore] if restore else [])]) + '; true')
+            node.sh(f'rm -f {shlex.quote(node.restore_file)}', check=False)
 
     def run_dir(self, label, local_out):
         d = f'{self.work}/runs/{label}'

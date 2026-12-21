@@ -195,17 +195,19 @@ class UpDown(unittest.TestCase):
                 self.assertIn(part, text)
             self.assertNotIn('ethtool -K', text, 'nothing recorded, nothing to restore')
 
-    def test_down_restores_the_offloads_up_found(self):
+    def test_down_restores_the_offloads_and_mtu_up_found(self):
         prov = provider()
         host, files = prov.nodes['dst'].host, {}
         orig = host.sh
 
         def sh(script, check=True, timeout=300, input=None):
             r = orig(script, check, timeout, input)
-            path = '/home/d/mbc/vmx/offloads'
+            path = '/home/d/mbc/vmx/restore'
             if 'ethtool -k ens5' in script:
                 r.stdout = ('generic-receive-offload: off\nlarge-receive-offload: off [fixed]\n'
                             'generic-segmentation-offload: on\ntx-udp-segmentation: on\n')
+            elif script == 'cat /sys/class/net/ens5/mtu':
+                r.stdout = '9000\n'
             elif script == f'cat > {path}':
                 files[path] = input
             elif script.startswith(f'cat {path}'):
@@ -215,9 +217,11 @@ class UpDown(unittest.TestCase):
             return r
         host.sh = sh
         prov.up()
-        self.assertEqual(files, {'/home/d/mbc/vmx/offloads': 'gro off gso on tx-udp-segmentation on\n'})
+        restore = 'ethtool -K ens5 gro off gso on tx-udp-segmentation on >/dev/null 2>&1; ip link set ens5 mtu 9000'
+        self.assertEqual(files, {'/home/d/mbc/vmx/restore': restore + '\n'})
+        self.assertIn('ip link set ens5 mtu 1500', '\n'.join(cmds(prov, 'dst')))
         prov.down()
-        self.assertIn('ethtool -K ens5 gro off gso on tx-udp-segmentation on >/dev/null', '\n'.join(cmds(prov, 'dst')[-3:]))
+        self.assertIn(restore, '\n'.join(cmds(prov, 'dst')[-3:]).replace("'\"'\"'", "'"))
         self.assertEqual(files, {})
 
     def test_unsynchronised_chrony_stops_up(self):
