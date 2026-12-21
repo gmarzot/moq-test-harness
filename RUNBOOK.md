@@ -143,6 +143,7 @@ router's qdiscs hold.
 
 - A VM's bandwidth covers all its VNICs, and the router carries both directions, so it gets
   twice the OCPUs of the largest other node unless the deployment says otherwise.
+- Installing or restarting Docker on the router sets its FORWARD policy to drop: run `setup` again.
 - It forwards packet by packet (GRO forwarding off), so that a shaper or a queue acts on packets,
   not on trains. One flow stays on one core: check `capacity` at the load you will offer.
 
