@@ -716,7 +716,8 @@ drained must leave at the cap once the bucket is spent. A profile is `OK` when b
 the right queue means the host held the emulator up for longer than its bucket lasts: a busy or virtual
 machine.
 
-Calibration runs on a docker deployment only: its one-way delay needs one clock. It also records the
+The queue's delay is read from the round trip, on one clock. On VMs the one-way delay is reported but not
+judged, since it rests on two clocks. It also records the
 host's socket buffer limits. `net.core.rmem_max` is global, not per namespace;
 below 8 MB it is raised with `sudo -n sysctl`, and the value before and after is recorded.
 
@@ -733,7 +734,8 @@ below 8 MB it is raised with `sudo -n sysctl`, and the value before and after is
 ## VM deployments
 
 An `aws` or `oci` deployment runs on two VMs, `src` and `dst`. The real path between them is the
-WAN; a profile's impairment is layered on top of it.
+WAN; a profile's impairment is layered on top of it: on a third VM, `wan`, that routes between them,
+or without one on each receiver.
 
 ```toml
 provider = "oci"            # or "aws"
@@ -751,7 +753,21 @@ cpus    = "0-3"                 # optional: every container on the node is pinne
 name    = "dst"
 host    = "user@dst-vm"
 address = "10.0.0.20"
+
+[[nodes]]                       # optional: a router that carries the impairment
+name    = "wan"
+host    = "user@router-vm"
 ```
+
+**With a router.** Give the deployment a `wan` node whenever CPU matters: neither endpoint then takes
+any emulator work, and both keep their offloads. The router needs one interface toward each endpoint
+and has to be on the path both ways. `./bin/moqbench router setup` arranges that on an OCI testbed with
+a `router` node; `src` is then the relay host at its private address, and `dst` a client at its `far`
+address (`.testbed/inventory.json`). The trees sit on the router's legs, for the packets between the two
+addresses only. `up` stops when a path goes around the router or the router already holds an impairment,
+and `run` when it does not carry 1.5x the suite's largest load both ways at once. Each run records the
+router's CPU and what it dropped outside its queues (`router` in `summary.json`), and is marked `ROUTER`
+when a core passed 70 % or anything was dropped. Captures are taken on the router.
 
 **What each node needs.**
 
@@ -769,7 +785,8 @@ node its placement names and is reached on `127.0.0.1` from its own side, as in 
 The source and output multicast groups loop back locally on a dummy interface (`mbcmc0`, with a route
 for 239.0.0.0/8). `collect` pulls both nodes' run folders into the one local run folder.
 
-**Impairment.** `up` sends everything arriving from the peer's address through an ifb on each node
+**Impairment without a router.** The receiver pays for it, more so when its stack reads single packets:
+keep such runs out of CPU comparisons. `up` sends everything arriving from the peer's address through an ifb on each node
 (a `clsact` ingress filter at pref 300 with `mirred` to `mbcf0` on dst, `mbcr0` on src), and turns
 receive and segmentation offloads off on the interface toward the peer, whose MTU it lowers to 1500: cloud
 networks often offer 9000, which no contribution path carries. Each run lowers it again, since a DHCP
