@@ -33,8 +33,10 @@ def snapshot(path):
         with open(path) as f:
             first, *rest = f.read().strip().splitlines()
         total, idle, proc, ncpu, *up = first.split()
-        return dict(total=float(total), idle=float(idle), proc=float(proc), ncpu=int(ncpu),
-                    uptime=float(up[0]) if up else None, per=[tuple(map(float, x.split())) for x in rest])
+        per = [tuple(map(float, x.split())) for x in rest]
+        # nproc counts only the CPUs its session may use.
+        return dict(total=float(total), idle=float(idle), proc=float(proc), ncpu=len(per) or int(ncpu),
+                    uptime=float(up[0]) if up else None, per=per)
     except (OSError, ValueError):
         return None
 
