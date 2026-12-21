@@ -68,6 +68,11 @@ class Node:
             self._work = stack_work(self.sh, self.dep.stack_dir, self.dep.name, self.host.target)
         return self._work
 
+    @property
+    def offloads_file(self):
+        """The interface's offloads before up turned them off."""
+        return f'{self.work}/offloads'
+
     def ids(self):
         if self.dep.uid is not None:
             self.user = f'{self.dep.uid}:{self.dep.gid if self.dep.gid is not None else self.dep.uid}'
@@ -188,6 +193,8 @@ class VmContrib:
         self.down()
         for ns, node in self.nodes.items():
             self.preflight(node)
+            state = topology.offload_state(self.oneshot(node, f'ethtool -k {self.nic(ns)}'))
+            node.sh(f'cat > {shlex.quote(node.offloads_file)}', input=' '.join(f'{k} {v}' for k, v in state.items()) + '\n')
             node.sh('sudo -n modprobe ifb numifbs=0', check=False)
             node.sh(' '.join(shlex.quote(a) for a in self.holder_argv(node)))
             rc, out = node.exec('set -e; ' + '; '.join(self.paths.setup_cmds(ns)))
@@ -205,11 +212,10 @@ class VmContrib:
             text = self.oneshot(node, f'ping -c 3 -i 0.2 -W 1 {peer} && echo PING-OK')
             if 'PING-OK' not in text:
                 raise FabricError(f'{ns} cannot reach {peer}:\n{text[-800:]}')
-            off = self.oneshot(node, f"ethtool -k {nic} | grep -E '^(generic-segmentation|generic-receive|"
-                                     "large-receive|tcp-segmentation|tx-udp-segmentation)-offload'")
+            off = topology.offload_state(self.oneshot(node, f'ethtool -k {nic}'))
             state = self.oneshot(node, self.paths.leftover_cmd(nic))
             out['nodes'][ns] = dict(host=node.host.target, nic=nic, ping=ping_stats(text),
-                                    offloads=' '.join(ln.split(':')[1].split()[0] for ln in off.splitlines() if ':' in ln),
+                                    offloads=' '.join(f'{k} {v}' for k, v in off.items()),
                                     chrony=node.chrony(), state=[ln.strip() for ln in state.splitlines() if ln.strip()])
         return out
 
@@ -221,13 +227,15 @@ class VmContrib:
         return r.stdout + r.stderr
 
     def down(self):
-        """Every container of the deployment, then the ifb, filter, dummy, nft table and offloads."""
+        """Every container of the deployment, then the ifb, filter, dummy and nft table; offloads as up found them."""
         for ns, node in self.nodes.items():
             r = node.sh(f'docker ps -aq --filter label={LABEL}={self.dep.name}', check=False)
             ids = r.stdout.split()
             if ids:
                 node.sh(f'docker rm -f {" ".join(ids)} >/dev/null', check=False)
-            self.oneshot(node, '; '.join(self.paths.teardown_cmds(self.nic(ns))) + '; true')
+            saved = node.sh(f'cat {shlex.quote(node.offloads_file)} 2>/dev/null', check=False).stdout.strip()
+            self.oneshot(node, '; '.join(self.paths.teardown_cmds(self.nic(ns), saved)) + '; true')
+            node.sh(f'rm -f {shlex.quote(node.offloads_file)}', check=False)
 
     def run_dir(self, label, local_out):
         d = f'{self.work}/runs/{label}'

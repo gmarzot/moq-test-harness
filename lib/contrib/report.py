@@ -797,7 +797,9 @@ def queue_fill(run):
             o = q.get('options') or {}
             if q.get('kind') != 'tbf' or not o.get('rate'):
                 continue
-            cur = out.setdefault(rec.get('name', 'fwd'), dict(max_ms=0.0, depth_ms=r3(o.get('lat', 0) / 1000)))
+            # tc's lat leaves the bucket out of the queue it limits.
+            depth = (o['limit'] / o['rate'] if 'limit' in o else o.get('lat', 0) / 1e6 + o.get('burst', 0) / o['rate'])
+            cur = out.setdefault(rec.get('name', 'fwd'), dict(max_ms=0.0, depth_ms=r3(1000 * depth)))
             cur['max_ms'] = max(cur['max_ms'], r3(1000 * (q.get('backlog') or 0) / o['rate']))
     return out
 

@@ -127,7 +127,7 @@ direction has a fixed tree built once per run, on its egress interface:
 ```
 root 1:  netem limit 100000 delay D [slot MIN MAX] rate 1gbit [loss gemodel p r 1-h 1-k] seed S
 10:      netem delay 1ms reorder P%       (when the profile reorders)
-20:      tbf rate CAP burst 64kb latency 60ms   (CAP = cap x the stream's Ethernet rate)
+20:      tbf rate CAP burst B limit Q     (CAP = cap x the stream's Ethernet rate; Q = 60 ms at CAP)
 30:      fq_codel                         (cap_aqm = "fq_codel": replaces tbf's drop-tail FIFO)
 ```
 
@@ -140,9 +140,15 @@ root 1:  netem limit 100000 delay D [slot MIN MAX] rate 1gbit [loss gemodel p r 
   its planned length plus one nft call. With a file source, events are anchored instead (see below).
 - **Bottleneck buffer.** `cap_latency_ms` sizes the tbf FIFO as queueing delay at the cap rate (60 ms
   by default). The bloat profiles deepen it to bloated sizes; with `cap_aqm = "fq_codel"` FQ-CoDel at its
-  defaults manages that queue instead.
+  defaults manages that queue instead. The queue is set in bytes, at least two full frames, and a `rate`
+  event leaves those bytes alone, as a device's buffer does: at half the rate the same queue takes twice
+  as long to drain.
+- **Bucket.** The tbf bucket is 1 ms at the cap rate, at least two full frames, so what a sender sends at
+  once leaves at the cap. `cap_burst` (bytes, or a size like `"64kb"`) sets a larger one: it passes
+  unshaped after a pause and adds as much to the queue. `provisioned` uses it to stand in for a policer.
 - **Cross traffic.** A `cross` event runs iperf3 from `src` to a server in `dst` through the same
-  tree, so the queue it builds depends on load: a TCP flow (the kernel's controller, or `cc`) fills
+  tree, so the queue it builds depends on load: a TCP flow (the kernel's controller, or `cc`), in
+  1500-byte packets, fills
   the bottleneck buffer the way a competing upload does. The k-th cross event uses port 5201 + k.
 - **Counters.** nft accounting counters count every packet per direction before any qdisc, and cross
   traffic apart. Each run records them every second, with every qdisc's packets, drops and backlog.
@@ -177,7 +183,7 @@ repository's. Scenario-specific event schedules belong there, as profiles that `
 | `cloud-bloat` | real path, bloated uplink (VMs) | 0 ms added | — | — | 2.5×, 500 ms FIFO | as `bloat-cable` |
 | `cloud-outage-ladder` | real path, outage ladder (VMs) | as `cloud-lossy` | | | 1.5× | as `outage-ladder` |
 | `clean-50`, `clean-100` | clean provisioned path | 50 / 100 ms | — | — | — | — |
-| `provisioned` | dedicated access or cloud interconnect | 40 ms | — | GE 0.01 % | 1.25×, policed (5 ms queue) | 200 ms route flap |
+| `provisioned` | dedicated access or cloud interconnect | 40 ms | — | GE 0.01 % | 1.25×, 64 kB bucket, FIFO of 64 kB + 5 ms | 200 ms route flap |
 | `isp-transit` | best-effort ISP transit | 100 ms | — | — (from the queue) | 2.0×, 100 ms FIFO | 4 TCP uploads 10 s every 41.7 s; 256 ms outage; 8 ms step |
 | `geo-satellite` | GEO satellite IP link | 600 ms | — | GE 0.01 % | 1.5×, 100 ms FIFO | rain fade to 0.75× for 30 s (assumed) |
 | `starlink-business` | LEO business uplink | 40 ms, redrawn | — | GE 0.4 % each way | 30 Mb/s, 150 ms FIFO | capacity, delay and a 60 ms loss burst every 15 s (assumed sizes) |
@@ -194,7 +200,7 @@ labelled envelope. A profile's `role` says which it is: `control`, `realistic`, 
 
 - **Profile keys.** `role`, `basis`; `forward`, `reverse`: `delay_ms` (default RTT/2), `slot_ms`, `rate`,
   `loss = { gemodel = [...] }` or `{ random = PCT }`, `reorder_pct`, `cap` or `cap_mbit`,
-  `cap_latency_ms`, `cap_aqm` (`fifo` or `fq_codel`), `seed`. `[[event]]` tables have a `kind`:
+  `cap_latency_ms`, `cap_burst`, `cap_aqm` (`fifo` or `fq_codel`), `seed`. `[[event]]` tables have a `kind`:
   - `outage`: `for_ms`, `direction`;
   - `step`: `delta_ms`, `for_s`;
   - `rate`: `factor`, `for_s`;
@@ -704,6 +710,11 @@ profile (events off) and echoes it back. It reports, against what the profile co
 - forward loss periods (RFC 3357): count, mean, p99 and longest in packets, mean in ms, and the mean
   distance between them, against the mean burst the loss model commands.
 
+A profile with a forward cap then gets a second pass over its bottleneck alone, without loss, jitter or
+reordering. A probe at 1.3x the cap must come out at the cap (within 1 %) and wait as long as the full
+queue is deep; under FQ-CoDel that wait is reported, not judged. A burst after an idle second must leave
+at the cap once the bucket is spent. A profile is `OK` when both passes hold.
+
 Calibration runs on a docker deployment only: its one-way delay needs one clock. It also records the
 host's socket buffer limits. `net.core.rmem_max` is global, not per namespace;
 below 8 MB it is raised with `sudo -n sysctl`, and the value before and after is recorded.
@@ -773,7 +784,7 @@ marked `clock_disturbed` when either node is more than 1 ms from NTP time, as we
 step above 20 ms.
 
 **Teardown.** `down` removes every container of the deployment, the ifbs, the filter, the dummy
-interface and the nft table on both nodes, and turns GRO, GSO and TSO back on. `check` pings each
+interface and the nft table on both nodes, and sets the offloads back to what `up` found. `check` pings each
 way and reports offloads, chrony and what the deployment has left on each node, with or without
 `up`.
 
@@ -785,8 +796,8 @@ way and reports offloads, chrony and what the deployment has left on each node, 
   hand when it is not small.
 - The `dst0.pcap` capture is taken on dst's ifb, after the forward tree but before the outage drop,
   so packets an outage drops still appear in it, and SRT's capture score counts them as arrived.
-- The VM interface keeps its MTU; cloud networks often run jumbo frames, which TCP cross traffic
-  uses.
+- The VM interface keeps its MTU, often a jumbo one on cloud networks. Cross traffic sends 1500-byte
+  packets all the same; other TCP between the nodes in frames above the bucket would be dropped at a cap.
 - `render-vm` prints the commands `up` runs on each node.
 
 ## Limits

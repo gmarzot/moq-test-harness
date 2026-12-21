@@ -30,7 +30,7 @@ class Profiles(unittest.TestCase):
             for side in (p.forward, p.reverse):
                 self.assertEqual((side.cap_mbit, side.cap_latency_ms, side.cap_aqm, side.loss), (30, 35, 'fifo', None))
                 self.assertEqual(side.delay_ms, rtt / 2)
-                self.assertEqual(side.tbf_args(20e6), 'rate 30000000bit burst 64kb latency 35ms')
+                self.assertEqual(side.tbf_args(20e6), 'rate 30000000bit burst 3750 limit 131250')
             self.assertEqual(p.events, [])
 
     def test_drop_points_and_timeline(self):

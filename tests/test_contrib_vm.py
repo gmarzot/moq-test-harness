@@ -191,8 +191,34 @@ class UpDown(unittest.TestCase):
             self.assertIn('docker ps -aq --filter label=org.moqbench.contrib=vmx', text)
             for part in ('docker run --rm --network host', 'nft delete table inet mbc',
                          f'tc filter del dev {nic} ingress pref 300', 'ip link del mbcf0', 'ip link del mbcr0',
-                         'ip link del mbcmc0', f'ethtool -K {nic} gro on gso on tso on'):
+                         'ip link del mbcmc0'):
                 self.assertIn(part, text)
+            self.assertNotIn('ethtool -K', text, 'nothing recorded, nothing to restore')
+
+    def test_down_restores_the_offloads_up_found(self):
+        prov = provider()
+        host, files = prov.nodes['dst'].host, {}
+        orig = host.sh
+
+        def sh(script, check=True, timeout=300, input=None):
+            r = orig(script, check, timeout, input)
+            path = '/home/d/mbc/vmx/offloads'
+            if 'ethtool -k ens5' in script:
+                r.stdout = ('generic-receive-offload: off\nlarge-receive-offload: off [fixed]\n'
+                            'generic-segmentation-offload: on\ntx-udp-segmentation: on\n')
+            elif script == f'cat > {path}':
+                files[path] = input
+            elif script.startswith(f'cat {path}'):
+                r.stdout = files.get(path, '')
+            elif script == f'rm -f {path}':
+                files.pop(path, None)
+            return r
+        host.sh = sh
+        prov.up()
+        self.assertEqual(files, {'/home/d/mbc/vmx/offloads': 'gro off gso on tx-udp-segmentation on\n'})
+        prov.down()
+        self.assertIn('ethtool -K ens5 gro off gso on tx-udp-segmentation on >/dev/null', '\n'.join(cmds(prov, 'dst')[-3:]))
+        self.assertEqual(files, {})
 
     def test_unsynchronised_chrony_stops_up(self):
         prov = provider()

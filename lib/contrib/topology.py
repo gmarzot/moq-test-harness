@@ -94,7 +94,19 @@ FWD_IFB, REV_IFB = 'mbcf0', 'mbcr0'
 MC_DEV = 'mbcmc0'
 IFB_PREF = 300
 VM_OFFLOADS = 'gro off lro off ' + OFFLOADS
-VM_OFFLOADS_ON = 'gro on gso on tso on'
+OFFLOAD_FLAGS = {'generic-receive-offload': 'gro', 'large-receive-offload': 'lro', 'generic-segmentation-offload': 'gso',
+                 'tcp-segmentation-offload': 'tso', 'tx-udp-segmentation': 'tx-udp-segmentation'}
+
+
+def offload_state(text):
+    """{ethtool -K flag: 'on' or 'off'} of the offloads VM_OFFLOADS turns off, from `ethtool -k`;
+    those the driver fixes are left out."""
+    out = {}
+    for ln in text.splitlines():
+        name, _, value = ln.strip().partition(': ')
+        if name in OFFLOAD_FLAGS and value.split()[:1] in (['on'], ['off']) and '[fixed]' not in value:
+            out[OFFLOAD_FLAGS[name]] = value.split()[0]
+    return out
 
 
 class VmPaths:
@@ -148,11 +160,12 @@ class VmPaths:
                 f'tc filter add dev {nic} ingress pref {IFB_PREF} protocol ip flower src_ip {peer} '
                 f'action mirred egress redirect dev {ifb}']
 
-    def teardown_cmds(self, nic):
-        """Commands that remove everything setup_cmds and the emulator leave on a node."""
+    def teardown_cmds(self, nic, offloads=''):
+        """Commands that remove everything setup_cmds and the emulator leave on a node, and set
+        offloads (ethtool -K arguments), when given, on its interface."""
         return ['nft delete table inet mbc 2>/dev/null', f'tc filter del dev {nic} ingress pref {IFB_PREF} 2>/dev/null',
                 f'ip link del {FWD_IFB} 2>/dev/null', f'ip link del {REV_IFB} 2>/dev/null',
-                f'ip link del {MC_DEV} 2>/dev/null', f'ethtool -K {nic} {VM_OFFLOADS_ON} >/dev/null 2>&1']
+                f'ip link del {MC_DEV} 2>/dev/null', *([f'ethtool -K {nic} {offloads} >/dev/null 2>&1'] if offloads else [])]
 
     def leftover_cmd(self, nic):
         """Shell that prints what setup_cmds or the emulator left on a node, one item per line."""

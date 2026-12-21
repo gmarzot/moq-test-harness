@@ -4,7 +4,12 @@ rate, against what each profile commands; and the host settings a run depends on
 Per profile and direction: measured loss against the commanded mean (with the expected spread of a
 Gilbert-Elliott chain over that many packets), one-way delay and its spread, RTT, and reordering.
 Events are not applied: the probe measures the steady profile.
+
+A profile with a forward cap gets a second pass over its bottleneck alone, without loss, jitter or
+reordering: a probe at OVERLOAD x the cap, which gives the delivered rate and the delay of a full queue,
+then a burst after an idle second, which the cap has to spread.
 """
+from dataclasses import replace
 import json
 import math
 from pathlib import Path
@@ -15,6 +20,9 @@ from contrib import profiles, report
 from contrib.lanes import Proc
 
 PROBE_PORT = 7000
+FRAME = profiles.DATAGRAM + profiles.L2_OVERHEAD
+OVERLOAD = 1.3
+FULL_S, BURST_MAX = 3.0, 48      # seconds measured with the queue full; packets of the burst
 RMEM_MIN = 8 << 20
 
 
@@ -147,6 +155,65 @@ def analyse(run, prof, pps, seconds):
                 ok=bool(ok_loss and ok_delay and ok_rtt), ok_loss=ok_loss, ok_delay=ok_delay, ok_rtt=ok_rtt)
 
 
+def bottleneck_only(prof):
+    """The profile's delay and caps without its loss, jitter and reordering."""
+    fwd, rev = (replace(s, loss=None, slot_ms=None, reorder_pct=0.0) for s in (prof.forward, prof.reverse))
+    return replace(prof, forward=fwd, reverse=rev, events=[])
+
+
+def cap_plan(side, mux_bps):
+    """The overload probe of a side's cap: packet rate, seconds until its queue is full, seconds in all,
+    burst length and the idle time before it."""
+    cap = side.cap_bps(mux_bps)
+    limit = side.tbf_bytes(mux_bps)[1]
+    fill = 1.0 + side.queue_ms(mux_bps) / 1000 / (OVERLOAD - 1)
+    return dict(pps=OVERLOAD * cap / 8 / FRAME, fill_s=fill, seconds=fill + FULL_S,
+                burst=min(BURST_MAX, limit // FRAME - 1), idle_s=1.0 + side.queue_ms(mux_bps) / 1000)
+
+
+def analyse_cap(run, side, mux_bps, plan):
+    """What the bottleneck did under the overload probe and its burst, against its settings."""
+    got = sorted((int(r['t_recv_ns']), int(r['seq']), int(r['t_send_ns'])) for r in report.rows(run / 'cap-echo.csv'))
+    sent = int(next(ln for ln in (run / 'cap-send.csv').read_text().splitlines() if ln.startswith('# sent ')).split()[-1])
+    cap, (bucket, _), frame_ms = side.cap_bps(mux_bps), side.tbf_bytes(mux_bps), FRAME * 8000 / side.cap_bps(mux_bps)
+    first = sent - plan['burst']
+    paced, burst = [r for r in got if r[1] < first], [r for r in got if r[1] >= first]
+    t0 = min((s for _, _, s in paced), default=0)
+    full = [r for r in paced if plan['fill_s'] <= (r[2] - t0) / 1e9 and (r[0] - t0) / 1e9 <= plan['seconds']]
+    rate = (len(full) - 1) * FRAME * 8 / ((full[-1][0] - full[0][0]) / 1e9) if len(full) > 1 else None
+    depth = pct([(tr - ts) / 1e6 for tr, _, ts in full], 50)
+    depth = depth - side.delay_ms if depth is not None else None
+    fifo = side.cap_aqm == 'fifo'
+    want = side.queue_ms(mux_bps) if fifo else None
+    span = (burst[-1][0] - burst[0][0]) / 1e6 if burst else None
+    floor = max(0.0, ((plan['burst'] - 1) * FRAME - bucket) * 8000 / cap)
+    ok_rate = rate is not None and abs(rate / cap - 1) <= 0.01
+    ok_depth = not fifo or (depth is not None and abs(depth - want) <= max(2.0, 0.05 * want) + frame_ms)
+    ok_burst = plan['burst'] < 2 or (len(burst) == plan['burst'] and span >= floor - 1.0)
+    return dict(rate_mbit=r3(rate / 1e6) if rate else None, rate_commanded_mbit=r3(cap / 1e6),
+                queue_ms=r3(depth), queue_commanded_ms=r3(want), lost_pct=r3(100 * (1 - len(paced) / first)) if first else None,
+                burst_pkts=plan['burst'], burst_received=len(burst), burst_span_ms=r3(span), burst_least_ms=r3(floor),
+                ok=bool(ok_rate and ok_depth and ok_burst), ok_rate=ok_rate, ok_depth=ok_depth, ok_burst=ok_burst)
+
+
+def probe(prov, run_dir, bin_dir, cell, name, pps, seconds, extra=''):
+    """One echo and one sender through the emulator as it is built; returns both containers' names."""
+    out = f'/out/{name}'
+    names = [prov.start(Proc(f'{name}-echo', 'dst', 'tools',
+                             f'python3 /contrib/bin/probe.py echo --bind 0.0.0.0:{PROBE_PORT} --out {out}-echo.csv'),
+                        run_dir, bin_dir, f'{cell}-{name}-echo')]
+    time.sleep(1)
+    names.append(prov.start(Proc(f'{name}-send', 'src', 'tools',
+                                 f'python3 /contrib/bin/probe.py send --to {prov.paths.dst_ip()}:{PROBE_PORT} '
+                                 f'--pps {pps:.0f} --size {profiles.DATAGRAM} --seconds {seconds:g}{extra} --out {out}-send.csv'),
+                            run_dir, bin_dir, f'{cell}-{name}-send'))
+    end = time.time() + seconds + 15
+    while time.time() < end and prov.state(names[-1]).get('Running'):
+        time.sleep(1)
+    prov.stop(names[:1], signal='TERM')
+    return names
+
+
 def run(prov, profile_ids, seconds, root, tier):
     bin_dir = prov.bin_dir()
     rows = []
@@ -160,26 +227,23 @@ def run(prov, profile_ids, seconds, root, tier):
         run_dir = prov.run_dir(label, out)
         emu = prov.emulator(tier.mux_bps)
         emu.build(prof)
-        names = []
+        names, plan = [], None
         try:
-            echo = Proc('probe-echo', 'dst', 'tools',
-                        f'python3 /contrib/bin/probe.py echo --bind 0.0.0.0:{PROBE_PORT} --out /out/probe-echo.csv')
-            names.append(prov.start(echo, run_dir, bin_dir, f'{i:02d}-probe-echo'))
-            time.sleep(1)
-            send = Proc('probe-send', 'src', 'tools',
-                        f'python3 /contrib/bin/probe.py send --to {prov.paths.dst_ip()}:{PROBE_PORT} '
-                        f'--pps {tier.pps:.0f} --size 1316 --seconds {seconds} --out /out/probe-send.csv')
-            names.append(prov.start(send, run_dir, bin_dir, f'{i:02d}-probe-send'))
-            end = time.time() + seconds + 15
-            while time.time() < end and prov.state(names[-1]).get('Running'):
-                time.sleep(1)
-            prov.stop(names[:1], signal='TERM')
+            names += probe(prov, run_dir, bin_dir, f'{i:02d}', 'probe', tier.pps, seconds)
             final = dict(qdisc=emu.qdisc_stats(), nft=emu.counters())
+            if prof.forward.cap_bps(tier.mux_bps):
+                plan = cap_plan(prof.forward, tier.mux_bps)
+                emu.build(bottleneck_only(prof))
+                names += probe(prov, run_dir, bin_dir, f'{i:02d}', 'cap', plan['pps'], plan['seconds'],
+                               f" --burst {plan['burst']} --idle {plan['idle_s']:g}")
         finally:
             emu.clear()
             prov.remove(names)
         prov.collect(run_dir, out)
         row = analyse(out, prof, tier.pps, seconds)
+        if plan:
+            row['cap'] = analyse_cap(out, prof.forward, tier.mux_bps, plan)
+            row['ok'] = row['ok'] and row['cap']['ok']
         row['netem'] = {f"{q['dev']}:{q['handle']}": dict(packets=q['packets'], drops=q['drops'])
                         for q in final['qdisc']}
         (out / 'calibration.json').write_text(json.dumps(row, indent=1) + '\n')
@@ -195,8 +259,14 @@ def line(r):
             f"{' + slot ' + str(r['slot_ms']) if r['slot_ms'] else ''}), RTT p50 {r['rtt_ms']['p50']} ms "
             f"(cmd {r['rtt_commanded_ms']}), reordered {r['reordered']} in {r['reorder_events']} events, "
             f"loss periods {r['fwd_loss_periods']['count']} of mean {r['fwd_loss_periods']['mean_pkts']} pkts "
-            f"(cmd {r['fwd_burst_commanded_pkts']})  "
+            f"(cmd {r['fwd_burst_commanded_pkts']}){cap_line(r['cap']) if r.get('cap') else ''}  "
             f"{'OK' if r['ok'] else 'CHECK'}")
+
+
+def cap_line(c):
+    queue = f"full queue {c['queue_ms']} ms" + (f" (cmd {c['queue_commanded_ms']})" if c['queue_commanded_ms'] else ' (AQM)')
+    return (f", cap {c['rate_mbit']} Mb/s (cmd {c['rate_commanded_mbit']}), {queue}, burst {c['burst_received']} of "
+            f"{c['burst_pkts']} pkts in {c['burst_span_ms']} ms (least {c['burst_least_ms']})")
 
 
 def table(rows):

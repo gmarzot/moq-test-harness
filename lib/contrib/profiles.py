@@ -5,7 +5,7 @@ fixed qdisc tree built once per run on the emulator's egress interface for that 
 
   root 1: netem  delay, slot jitter, rate (keeps jitter FIFO), loss, seed
   10:     netem  delay 1ms reorder P%          (only with reorder_pct)
-  20:     tbf    rate = cap x stream L2 rate   (only with cap)
+  20:     tbf    rate = cap x stream L2 rate, queue sized in bytes at that rate   (only with cap)
   30:     fq_codel                             (only with cap_aqm = "fq_codel"; replaces tbf's FIFO)
 
 Events change the tree in place (`tc qdisc change`, restating every netem parameter) or add nft drop
@@ -15,6 +15,7 @@ drop event drops one datagram at each of its points (ms from the first source da
 only).
 """
 from dataclasses import dataclass, field
+import re
 
 import config
 
@@ -23,6 +24,8 @@ NETEM_LIMIT = 100000
 ORDER_RATE = '1gbit'
 L2_OVERHEAD = 14 + 20 + 8
 DATAGRAM = 1316
+MAX_FRAME = 1514
+BUCKET_MS = 1.0      # tbf bucket at the cap rate, at least two full frames
 SIDE_KEYS = {'delay_ms', 'slot_ms', 'rate', 'loss', 'reorder_pct', 'cap', 'cap_mbit', 'cap_latency_ms',
              'cap_burst', 'cap_aqm', 'seed', 'limit'}
 AQMS = ('fifo', 'fq_codel')
@@ -67,7 +70,7 @@ class Side:
     cap: float = None
     cap_mbit: float = None
     cap_latency_ms: float = 60.0
-    cap_burst: str = '64kb'
+    cap_burst: str = None
     cap_aqm: str = 'fifo'
     seed: int = None
     limit: int = NETEM_LIMIT
@@ -112,9 +115,24 @@ class Side:
             parts.append(f'seed {int(s)}')
         return ' '.join(parts)
 
+    def tbf_bytes(self, mux_bps):
+        """(bucket, queue limit) in bytes. The limit holds cap_latency_ms at the cap rate; a profile's
+        own cap_burst passes unshaped and deepens the queue by as much, as tbf's latency does."""
+        byte_ms = self.cap_bps(mux_bps) / 8000
+        queue = byte_ms * self.cap_latency_ms
+        if self.cap_burst is not None:
+            burst = size_bytes(self.cap_burst)
+            return burst, burst + int(queue)
+        return max(2 * MAX_FRAME, int(byte_ms * BUCKET_MS)), max(2 * MAX_FRAME, int(queue))
+
+    def queue_ms(self, mux_bps):
+        """Delay of a full bottleneck queue at the cap rate."""
+        return self.tbf_bytes(mux_bps)[1] * 8000 / self.cap_bps(mux_bps)
+
     def tbf_args(self, mux_bps, factor=1.0):
-        bps = self.cap_bps(mux_bps)
-        return f'rate {int(bps * factor)}bit burst {self.cap_burst} latency {fmt(self.cap_latency_ms)}ms'
+        """A rate factor changes the rate alone: the queue keeps its bytes, so it drains more slowly."""
+        burst, limit = self.tbf_bytes(mux_bps)
+        return f'rate {int(self.cap_bps(mux_bps) * factor)}bit burst {burst} limit {limit}'
 
     def tbf_parent(self):
         return '10:1' if self.reorder_pct else '1:1'
@@ -137,6 +155,14 @@ class Side:
 
     def change_rate(self, dev, mux_bps, factor):
         return f'tc qdisc change dev {dev} parent {self.tbf_parent()} handle 20: tbf {self.tbf_args(mux_bps, factor)}'
+
+
+def size_bytes(v):
+    """A tc size: bytes, or a number with kb or mb (1024-based)."""
+    m = re.fullmatch(r'(\d+)(b|kb|mb)?', str(v))
+    if not m:
+        raise ValueError(f'{v!r} is not a size: bytes, or a number with kb or mb')
+    return int(m[1]) * {'kb': 1 << 10, 'mb': 1 << 20}.get(m[2], 1)
 
 
 def fmt(v):
@@ -257,7 +283,14 @@ def side_from(where, data, default_delay):
     for key in ('reorder_pct', 'cap', 'cap_mbit', 'cap_latency_ms', 'limit'):
         if key in data:
             setattr(s, key, data[key])
-    s.cap_burst = data.get('cap_burst', s.cap_burst)
+    s.cap_burst = data.get('cap_burst')
+    if s.cap_burst is not None:
+        try:
+            burst = size_bytes(s.cap_burst)
+        except ValueError as e:
+            raise config.ConfigError(f'{where}: cap_burst {e}')
+        if burst < MAX_FRAME:
+            raise config.ConfigError(f'{where}: cap_burst holds at least one full frame ({MAX_FRAME} bytes)')
     s.cap_aqm = data.get('cap_aqm', s.cap_aqm)
     if s.cap_aqm not in AQMS:
         raise config.ConfigError(f'{where}: cap_aqm is one of {", ".join(AQMS)}')
