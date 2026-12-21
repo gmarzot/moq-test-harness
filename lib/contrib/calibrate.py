@@ -7,7 +7,7 @@ Events are not applied: the probe measures the steady profile.
 
 A profile with a forward cap gets a second pass over its bottleneck alone, without loss, jitter or
 reordering: a probe at OVERLOAD x the cap, which gives the delivered rate and the delay of a full queue,
-then a burst after an idle second, which the cap has to spread.
+then, a second after its queue has drained, a burst, which the cap has to spread.
 """
 from dataclasses import replace
 import json
@@ -166,15 +166,20 @@ def cap_plan(side, mux_bps):
     burst length and the idle time before it."""
     cap = side.cap_bps(mux_bps)
     limit = side.tbf_bytes(mux_bps)[1]
-    fill = 1.0 + side.queue_ms(mux_bps) / 1000 / (OVERLOAD - 1)
-    return dict(pps=OVERLOAD * cap / 8 / FRAME, fill_s=fill, seconds=fill + FULL_S,
-                burst=min(BURST_MAX, limit // FRAME - 1), idle_s=1.0 + side.queue_ms(mux_bps) / 1000)
+    wait = side.queue_ms(mux_bps) / 1000
+    fill = 1.0 + wait / (OVERLOAD - 1)
+    seconds = fill + FULL_S + wait + side.delay_ms / 1000
+    # An AQM's queue is not held to the label: at worst it keeps the whole overload.
+    drain = wait if side.cap_aqm == 'fifo' else (OVERLOAD - 1) * seconds
+    return dict(pps=OVERLOAD * cap / 8 / FRAME, fill_s=fill, seconds=seconds,
+                burst=min(BURST_MAX, limit // FRAME - 1), idle_s=1.0 + drain)
 
 
 def analyse_cap(run, side, mux_bps, plan):
     """What the bottleneck did under the overload probe and its burst, against its settings."""
     got = sorted((int(r['t_recv_ns']), int(r['seq']), int(r['t_send_ns'])) for r in report.rows(run / 'cap-echo.csv'))
-    sent = int(next(ln for ln in (run / 'cap-send.csv').read_text().splitlines() if ln.startswith('# sent ')).split()[-1])
+    tail = [ln for ln in (run / 'cap-send.csv').read_text().splitlines() if ln.startswith('# sent ')]
+    sent = int(tail[-1].split()[-1]) if tail else int(plan['pps'] * plan['seconds']) + plan['burst']
     cap, (bucket, _), frame_ms = side.cap_bps(mux_bps), side.tbf_bytes(mux_bps), FRAME * 8000 / side.cap_bps(mux_bps)
     first = sent - plan['burst']
     paced, burst = [r for r in got if r[1] < first], [r for r in got if r[1] >= first]
@@ -186,10 +191,13 @@ def analyse_cap(run, side, mux_bps, plan):
     fifo = side.cap_aqm == 'fifo'
     want = side.queue_ms(mux_bps) if fifo else None
     span = (burst[-1][0] - burst[0][0]) / 1e6 if burst else None
-    floor = max(0.0, ((plan['burst'] - 1) * FRAME - bucket) * 8000 / cap)
+    # An AQM may drop from a burst that waits too long; what is left still leaves at the cap.
+    due = plan['burst'] if fifo else len(burst)
+    floor = max(0.0, ((due - 1) * FRAME - bucket) * 8000 / cap)
     ok_rate = rate is not None and abs(rate / cap - 1) <= 0.01
     ok_depth = not fifo or (depth is not None and abs(depth - want) <= max(2.0, 0.05 * want) + frame_ms)
-    ok_burst = plan['burst'] < 2 or (len(burst) == plan['burst'] and span >= floor - 1.0)
+    arrived = len(burst) == plan['burst'] if fifo else len(burst) > 1
+    ok_burst = plan['burst'] < 2 or (arrived and span >= floor - 1.0)
     return dict(rate_mbit=r3(rate / 1e6) if rate else None, rate_commanded_mbit=r3(cap / 1e6),
                 queue_ms=r3(depth), queue_commanded_ms=r3(want), lost_pct=r3(100 * (1 - len(paced) / first)) if first else None,
                 burst_pkts=plan['burst'], burst_received=len(burst), burst_span_ms=r3(span), burst_least_ms=r3(floor),

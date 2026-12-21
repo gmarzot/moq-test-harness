@@ -27,6 +27,7 @@ import shlex
 import threading
 import time
 
+from contrib import topology
 from contrib.profiles import CROSS_MAX, CROSS_PORT
 from fabric import faults
 
@@ -574,6 +575,7 @@ class VmEmulator(Emulator):
         self.seeds = profile.seeds(repeat)
         self.changes = {}
         for ns, side, seed in (('dst', profile.forward, self.seeds[0]), ('src', profile.reverse, self.seeds[1])):
+            self.on(ns, topology.mtu_cmd(self.paths.nic(ns)))     # a DHCP renewal may have raised it since up
             self.on(ns, f'nft delete table inet {TABLE} 2>/dev/null; true')
             for c in side.build(self.paths.ifb(ns), self.mux_bps, seed):
                 self.on(ns, c)

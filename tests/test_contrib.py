@@ -660,6 +660,8 @@ class Delivered(unittest.TestCase):
                 with self.subTest(bucket=bucket, depth=depth):
                     self.assertEqual(r['ok'], ok, r)
                     self.assertTrue(r['ok_rate'], r)
+        codel = profiles.load('cable-fqcodel').forward
+        self.assertGreater(calibrate.cap_plan(codel, mux)['idle_s'], calibrate.cap_plan(profiles.load('bloat-cable').forward, mux)['idle_s'])
         self.assertIsNone(calibrate.bottleneck_only(profiles.load('transcontinental')).forward.loss)
 
     def test_queue_fill_reads_the_bottleneck_backlog(self):

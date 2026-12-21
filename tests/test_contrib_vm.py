@@ -1,6 +1,7 @@
 """Contribution runs on two VMs: spec, placement, rendered commands, emulator and clocks, without ssh."""
 import json
 from pathlib import Path
+import re
 import sys
 from types import SimpleNamespace
 import unittest
@@ -53,6 +54,10 @@ class FakeHost:
             out = '1001\n1002\n'
         elif script.startswith('chronyc'):
             out = CHRONY
+        elif 'ethtool -k ' in script:
+            out = 'generic-receive-offload: on\ngeneric-segmentation-offload: on\n'
+        elif script.startswith('cat /sys/class/net/'):
+            out = '1500\n'
         elif 'ping' in script:
             out = PING + ('PING-OK\n' if 'PING-OK' in script else '')
         elif 'nft -j list table' in script and self.nft:
@@ -72,8 +77,55 @@ def nft_doc(*rules):
     return {'nftables': [{'rule': {'comment': c, 'expr': [{'counter': {'packets': p, 'bytes': b}}]}} for c, p, b in rules]}
 
 
-def provider(src_nft=None, dst_nft=None):
-    dep = spec.Deployment('vmx', vm_data(), 'vmx')
+class NicHost(FakeHost):
+    """A host that keeps an interface's offloads and MTU, and files whose folder exists."""
+
+    NAMES = {v: k for k, v in topology.OFFLOAD_FLAGS.items()}
+
+    def __init__(self, target, home, nic, state):
+        super().__init__(target, home, nic)
+        self.state, self.files, self.folders, self.broken = dict(state), {}, {home}, False
+
+    def sh(self, script, check=True, timeout=300, input=None):
+        r = super().sh(script, check, timeout, input)
+        if script.startswith('docker run --rm') and self.broken:
+            return SimpleNamespace(stdout='', stderr='docker: error', returncode=125)
+        for path in re.findall(r'mkdir -p "\$\(dirname (\S+)\)"', script):
+            self.folders.add(path.rpartition('/')[0])
+        if input is not None:
+            path = script.rpartition('> ')[2]
+            if path.rpartition('/')[0] not in self.folders:
+                raise contrib_vm.FabricError(f'{path}: No such file or directory')
+            self.files[path] = input
+        elif re.fullmatch(r'cat (\S+) 2>/dev/null', script):
+            r.stdout = self.files.get(script.split()[1], '')
+        elif script.startswith('rm -f '):
+            self.files.pop(script.split()[-1], None)
+        elif script == f'cat /sys/class/net/{self.nic}/mtu':
+            r.stdout = f"{self.state['mtu']}\n"
+        elif f'ethtool -k {self.nic}' in script:
+            r.stdout = ''.join(f'{self.NAMES[k]}: {v}\n' for k, v in self.state.items() if k != 'mtu') + \
+                'large-receive-offload: off [fixed]\n'
+        for flags in re.findall(rf'ethtool -K {self.nic} ([a-z -]+)', script):
+            words = flags.split()
+            self.state.update((k, v) for k, v in zip(words[::2], words[1::2]) if k in self.state)
+        for test, mtu in re.findall(rf'(-le 1500 \] \|\| )?ip link set {self.nic} mtu (\d+)', script):
+            if not test or self.state['mtu'] > 1500:
+                self.state['mtu'] = int(mtu)
+        return r
+
+
+def interfaces(state):
+    """(provider, {node: NicHost}), both interfaces in the given state."""
+    prov = provider()
+    nics = dict(src=NicHost('user@src-vm', '/home/s', 'ens3', state), dst=NicHost('user@dst-vm', '/home/d', 'ens5', state))
+    for ns, host in nics.items():
+        prov.nodes[ns].host = host
+    return prov, nics
+
+
+def provider(src_nft=None, dst_nft=None, name='vmx'):
+    dep = spec.Deployment(name, vm_data(), name)
     prov = contrib_vm.VmContrib(dep)
     prov.nodes['src'].host = FakeHost('user@src-vm', '/home/s', 'ens3', src_nft)
     prov.nodes['dst'].host = FakeHost('user@dst-vm', '/home/d', 'ens5', dst_nft)
@@ -195,34 +247,48 @@ class UpDown(unittest.TestCase):
                 self.assertIn(part, text)
             self.assertNotIn('ethtool -K', text, 'nothing recorded, nothing to restore')
 
-    def test_down_restores_the_offloads_and_mtu_up_found(self):
-        prov = provider()
-        host, files = prov.nodes['dst'].host, {}
-        orig = host.sh
-
-        def sh(script, check=True, timeout=300, input=None):
-            r = orig(script, check, timeout, input)
-            path = '/home/d/mbc/vmx/restore'
-            if 'ethtool -k ens5' in script:
-                r.stdout = ('generic-receive-offload: off\nlarge-receive-offload: off [fixed]\n'
-                            'generic-segmentation-offload: on\ntx-udp-segmentation: on\n')
-            elif script == 'cat /sys/class/net/ens5/mtu':
-                r.stdout = '9000\n'
-            elif script == f'cat > {path}':
-                files[path] = input
-            elif script.startswith(f'cat {path}'):
-                r.stdout = files.get(path, '')
-            elif script == f'rm -f {path}':
-                files.pop(path, None)
-            return r
-        host.sh = sh
+    def test_down_sets_the_interface_back_to_what_up_found(self):
+        found = dict(gro='off', gso='on', tso='on', **{'tx-udp-segmentation': 'on'}, mtu=9000)
+        prov, nics = interfaces(found)
         prov.up()
-        restore = 'ethtool -K ens5 gro off gso on tx-udp-segmentation on >/dev/null 2>&1; ip link set ens5 mtu 9000'
-        self.assertEqual(files, {'/home/d/mbc/vmx/restore': restore + '\n'})
-        self.assertIn('ip link set ens5 mtu 1500', '\n'.join(cmds(prov, 'dst')))
+        self.assertEqual(nics['dst'].state, dict(gro='off', gso='off', tso='off', **{'tx-udp-segmentation': 'off'}, mtu=1500))
+        self.assertEqual(list(nics['dst'].files), ['/home/d/mbc/interface-ens5.json'])
+        prov.up()
         prov.down()
-        self.assertIn(restore, '\n'.join(cmds(prov, 'dst')[-3:]).replace("'\"'\"'", "'"))
-        self.assertEqual(files, {})
+        self.assertEqual((nics['src'].state, nics['dst'].state), (found, found))
+        self.assertEqual((nics['src'].files, nics['dst'].files), ({}, {}))
+        prov.down()
+        self.assertEqual(nics['dst'].state, found)
+
+    def test_a_failed_restore_keeps_the_record(self):
+        found = dict(gro='on', gso='on', tso='on', mtu=9000)
+        prov, nics = interfaces(found)
+        prov.up()
+        nics['dst'].broken = True
+        with self.assertRaisesRegex(contrib_vm.FabricError, 'dst'):
+            prov.down()
+        self.assertEqual(nics['src'].state, found)
+        self.assertTrue(nics['dst'].files)
+        nics['dst'].broken = False
+        prov.down()
+        self.assertEqual((nics['dst'].state, nics['dst'].files), (found, {}))
+
+    def test_two_deployments_on_the_same_nodes_share_the_record(self):
+        found = dict(gro='on', gso='on', tso='on', mtu=9000)
+        a, nics = interfaces(found)
+        b = provider(name='other')
+        for ns in ('src', 'dst'):
+            b.nodes[ns].host = nics[ns]
+        a.up()
+        b.up()
+        a.down()
+        b.down()
+        self.assertEqual((nics['src'].state, nics['dst'].state), (found, found))
+
+    def test_a_tunnel_below_1500_keeps_its_mtu(self):
+        prov, nics = interfaces(dict(gro='on', gso='on', tso='on', mtu=1420))
+        prov.up()
+        self.assertEqual(nics['dst'].state['mtu'], 1420)
 
     def test_unsynchronised_chrony_stops_up(self):
         prov = provider()

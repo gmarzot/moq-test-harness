@@ -711,8 +711,8 @@ profile (events off) and echoes it back. It reports, against what the profile co
 
 A profile with a forward cap then gets a second pass over its bottleneck alone, without loss, jitter or
 reordering. A probe at 1.3x the cap must come out at the cap (within 1 %) and wait as long as the full
-queue is deep; under FQ-CoDel that wait is reported, not judged. A burst after an idle second must leave
-at the cap once the bucket is spent. A profile is `OK` when both passes hold. A rate short of the cap with
+queue is deep; under FQ-CoDel that wait is reported, not judged. A burst sent a second after the queue has
+drained must leave at the cap once the bucket is spent. A profile is `OK` when both passes hold. A rate short of the cap with
 the right queue means the host held the emulator up for longer than its bucket lasts: a busy or virtual
 machine.
 
@@ -771,8 +771,9 @@ for 239.0.0.0/8). `collect` pulls both nodes' run folders into the one local run
 
 **Impairment.** `up` sends everything arriving from the peer's address through an ifb on each node
 (a `clsact` ingress filter at pref 300 with `mirred` to `mbcf0` on dst, `mbcr0` on src), and turns
-receive and segmentation offloads off on the interface toward the peer, whose MTU it sets to 1500: cloud
-networks often offer 9000, which no contribution path carries. Each run builds the
+receive and segmentation offloads off on the interface toward the peer, whose MTU it lowers to 1500: cloud
+networks often offer 9000, which no contribution path carries. Each run lowers it again, since a DHCP
+renewal can raise it, and records it with the RTT; `bin/testbed-tune.sh` pins it for good. Each run builds the
 profile's trees on the ifbs: forward on dst, reverse on src. A profile's delay is added to the real
 path; each run records the unimpaired RTT before and after (`path.start`, `path.end` in `meta.json`).
 `cloud-path` adds nothing. nft accounting has the docker counter names: `fwd0` counts what src sends
@@ -786,7 +787,8 @@ marked `clock_disturbed` when either node is more than 1 ms from NTP time, as we
 step above 20 ms.
 
 **Teardown.** `down` removes every container of the deployment, the ifbs, the filter, the dummy
-interface and the nft table on both nodes, and sets the offloads and the MTU back to what `up` found. `check` pings each
+interface and the nft table on both nodes, and sets the offloads and the MTU back to what `up` found
+(recorded in `stack_dir` on the node, and kept there if they cannot be set back). `check` pings each
 way and reports offloads, chrony and what the deployment has left on each node, with or without
 `up`.
 

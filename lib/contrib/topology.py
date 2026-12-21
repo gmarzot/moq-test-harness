@@ -110,10 +110,15 @@ def offload_state(text):
     return out
 
 
-def restore_cmds(nic, ethtool_k, mtu):
-    """Commands that set an interface back to the offloads and MTU setup_cmds changes."""
-    off = ' '.join(f'{k} {v}' for k, v in offload_state(ethtool_k).items())
-    return ([f'ethtool -K {nic} {off} >/dev/null 2>&1'] if off else []) + ([f'ip link set {nic} mtu {mtu}'] if mtu else [])
+def mtu_cmd(nic):
+    """Shell that lowers an interface to MTU; one already below it, such as a tunnel, stays."""
+    return f'[ "$(cat /sys/class/net/{nic}/mtu)" -le {MTU} ] || ip link set {nic} mtu {MTU}'
+
+
+def interface_cmds(nic, state):
+    """Commands that set an interface to a recorded state: {offloads: offload_state, mtu}."""
+    off = ' '.join(f'{k} {v}' for k, v in state['offloads'].items())
+    return ([f'ethtool -K {nic} {off} >/dev/null 2>&1'] if off else []) + [f"ip link set {nic} mtu {state['mtu']}"]
 
 
 class VmPaths:
@@ -159,7 +164,7 @@ class VmPaths:
         back locally and send everything from the peer through the node's ifb."""
         nic, ifb, peer = self.nic(ns), self.ifb(ns), self.addr[self.peer(ns)]
         return [f'ethtool -K {nic} {VM_OFFLOADS} >/dev/null 2>&1 || true',
-                f'[ "$(cat /sys/class/net/{nic}/mtu)" = {MTU} ] || ip link set {nic} mtu {MTU}',
+                mtu_cmd(nic),
                 f'ip link add {MC_DEV} type dummy 2>/dev/null || true', f'ip link set {MC_DEV} multicast on up',
                 f'ip addr replace 169.254.79.1/32 dev {MC_DEV}', f'ip route replace {MCAST} dev {MC_DEV}',
                 f'ip link add {ifb} type ifb 2>/dev/null || true', f'ip link set {ifb} up',
@@ -170,7 +175,7 @@ class VmPaths:
 
     def teardown_cmds(self, nic):
         """Commands that remove everything setup_cmds and the emulator leave on a node, apart from the
-        interface's settings (restore_cmds)."""
+        interface's settings (interface_cmds)."""
         return ['nft delete table inet mbc 2>/dev/null', f'tc filter del dev {nic} ingress pref {IFB_PREF} 2>/dev/null',
                 f'ip link del {FWD_IFB} 2>/dev/null', f'ip link del {REV_IFB} 2>/dev/null',
                 f'ip link del {MC_DEV} 2>/dev/null']
