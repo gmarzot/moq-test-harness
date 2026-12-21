@@ -14,7 +14,7 @@ import string
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-ROLES = {'relay', 'subscriber', 'publisher', 'probe', 'peer'}
+ROLES = {'relay', 'subscriber', 'publisher', 'probe', 'peer', 'router'}
 PROVIDERS = {'aws', 'oci', 'static', 'docker'}
 TOOLS = {'aiomoqt': 'aio', 'moqperf': 'mp'}
 TEST_TYPES = {'capacity': 'ramp until the latency SLO is crossed',
@@ -432,6 +432,7 @@ class Deployment:
         self.check_regions(where)
         if self.fabric is None and len(relays) != 1:
             raise ConfigError(f'{where}: exactly one node has the relay role (several need a [fabric] table)')
+        self.check_router(where)
         if not self.with_role('subscriber'):
             raise ConfigError(f'{where}: no node has the subscriber role')
         if self.provider in ('aws', 'oci') and len({n['instance'] for n in self.load_nodes}) > 1:
@@ -439,6 +440,21 @@ class Deployment:
         if self.provider in ('aws', 'oci') and len({(n['instance'], n.get('ocpus'), n.get('memory_gb'))
                                                     for n in self.with_role('relay')}) > 1:
             raise ConfigError(f'{where}: relay nodes must share one shape on {self.provider}')
+
+    def check_router(self, where):
+        """The router: one oci node of its own, at least as large as every relay and load node."""
+        routers = self.with_role('router')
+        if not routers:
+            return
+        if self.provider != 'oci' or self.fabric is not None or len(routers) > 1:
+            raise ConfigError(f'{where}: an oci deployment without a [fabric] table takes one router node')
+        node = routers[0]
+        if node['roles'] != ['router']:
+            raise ConfigError(f'{where}: node {node["name"]}: a router has no other role')
+        largest = max((n.get('ocpus', 0) for n in self.with_role('relay') + self.load_nodes), default=0)
+        if 'ocpus' in node and node['ocpus'] < largest:
+            raise ConfigError(f'{where}: node {node["name"]} carries both directions: give it at least {largest} ocpus, '
+                              f'as the largest relay or load node has')
 
     def check_outside(self, node, where):
         name = node['name']
@@ -582,12 +598,16 @@ class Deployment:
             if self.network_type:
                 out['network_type'] = self.network_type
             out.update(relay_count=len(self.with_role('relay')), client_count=len(load), probe_count=len(probes))
-            for prefix, node in (('relay', self.relay), ('client', load[0] if load else None), ('probe', probes[0] if probes else None)):
+            router = next(iter(self.with_role('router')), None)
+            for prefix, node in (('relay', self.relay), ('client', load[0] if load else None),
+                                 ('probe', probes[0] if probes else None), ('router', router)):
                 if node:
                     out[f'{prefix}_shape'] = node['instance']
                     for key, var in (('ocpus', 'ocpus'), ('memory_gb', 'memory_gb')):
                         if key in node:
                             out[f'{prefix}_{var}'] = node[key]
+            if router:
+                out['router_count'] = 1
         else:
             raise ConfigError(f'{self.name}: a {self.provider} deployment has no Terraform variables')
         return out

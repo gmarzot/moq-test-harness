@@ -188,6 +188,31 @@ variable "probe_shape" {
 variable "probe_ocpus" { default = 4 }
 variable "probe_memory_gb" { default = 8 }
 
+// Router: a host between the relays and the clients that carries every impairment, so that no measured
+// host pays for it. Each client gets a second VNIC in the far subnet; traffic between that address and
+// the relays' subnet passes the router both ways, while the primary addresses stay a direct path.
+// Twice the largest measured host by default: a VM's bandwidth covers all its VNICs, and the router's
+// carry both directions.
+variable "router_count" {
+  default = 0
+  validation {
+    condition     = contains([0, 1], var.router_count)
+    error_message = "router_count must be 0 or 1."
+  }
+}
+variable "router_shape" {
+  type    = string
+  default = "VM.Standard.E6.Flex"
+}
+variable "router_ocpus" {
+  type    = number
+  default = null
+}
+variable "router_memory_gb" {
+  type    = number
+  default = null
+}
+
 // Ubuntu 22.04 to match the existing toolchain (glibc 2.35 binaries), or Oracle
 // Linux 9 (glibc 2.34) with os = "oraclelinux".
 variable "image_ocid" {
@@ -222,8 +247,9 @@ locals {
   ingress_tcp = distinct(concat([22, 4433, 4533, 4500, 9100, 5201], var.extra_tcp_ports))
   ingress_udp = distinct(concat([443, 4433, 4533, 5201], var.extra_udp_ports))
   // MoQT clients and moq-fabric peering.
-  fabric_udp = [4433, 33434]
-  image      = var.image_ocid != "" ? var.image_ocid : data.oci_core_images.newest[0].images[0].id
+  fabric_udp   = [4433, 33434]
+  router_ocpus = coalesce(var.router_ocpus, min(94, 2 * max(var.relay_ocpus, var.client_ocpus)))
+  image        = var.image_ocid != "" ? var.image_ocid : data.oci_core_images.newest[0].images[0].id
 }
 
 data "oci_core_images" "newest" {
@@ -283,6 +309,13 @@ resource "oci_core_route_table" "rt" {
   route_rules {
     destination       = "0.0.0.0/0"
     network_entity_id = oci_core_internet_gateway.gw.id
+  }
+  dynamic "route_rules" {
+    for_each = data.oci_core_private_ips.router_near[*].private_ips[0].id
+    content {
+      destination       = local.far_cidr
+      network_entity_id = route_rules.value
+    }
   }
 }
 
@@ -370,7 +403,7 @@ resource "oci_core_security_list" "sl" {
 resource "oci_core_subnet" "lab" {
   compartment_id    = var.compartment_ocid
   vcn_id            = oci_core_vcn.lab.id
-  cidr_block        = "10.42.1.0/24"
+  cidr_block        = local.lab_cidr
   display_name      = "${local.deployment}-subnet"
   dns_label         = "lab"
   route_table_id    = oci_core_route_table.rt.id
@@ -518,6 +551,160 @@ resource "oci_core_instance" "probe" {
   }
 }
 
+// The router's own subnet holds its near leg: the lab subnet's route table names that leg, so it cannot
+// sit in the lab subnet itself.
+locals {
+  lab_cidr  = "10.42.1.0/24"
+  far_cidr  = "10.42.2.0/24"
+  near_cidr = "10.42.3.0/24"
+}
+
+resource "oci_core_route_table" "near" {
+  count          = var.router_count
+  compartment_id = var.compartment_ocid
+  vcn_id         = oci_core_vcn.lab.id
+  display_name   = "${local.deployment}-rt-near"
+  route_rules {
+    destination       = "0.0.0.0/0"
+    network_entity_id = oci_core_internet_gateway.gw.id
+  }
+}
+
+resource "oci_core_subnet" "near" {
+  count             = var.router_count
+  compartment_id    = var.compartment_ocid
+  vcn_id            = oci_core_vcn.lab.id
+  cidr_block        = local.near_cidr
+  display_name      = "${local.deployment}-subnet-near"
+  route_table_id    = oci_core_route_table.near[0].id
+  security_list_ids = [oci_core_security_list.sl.id]
+}
+
+resource "oci_core_subnet" "far" {
+  count                      = var.router_count
+  compartment_id             = var.compartment_ocid
+  vcn_id                     = oci_core_vcn.lab.id
+  cidr_block                 = local.far_cidr
+  display_name               = "${local.deployment}-subnet-far"
+  prohibit_public_ip_on_vnic = true
+  security_list_ids          = [oci_core_security_list.sl.id]
+}
+
+resource "oci_core_instance" "router" {
+  count               = var.router_count
+  compartment_id      = var.compartment_ocid
+  availability_domain = local.ad
+  display_name        = "${local.deployment}-router-${format("%02d", count.index + 1)}"
+  shape               = var.router_shape
+  freeform_tags       = local.tags
+
+  instance_options {
+    are_legacy_imds_endpoints_disabled = true
+  }
+
+  dynamic "launch_options" {
+    for_each = var.network_type != "" ? [var.network_type] : []
+    content {
+      network_type = launch_options.value
+    }
+  }
+
+  shape_config {
+    ocpus         = local.router_ocpus
+    memory_in_gbs = coalesce(var.router_memory_gb, 2 * local.router_ocpus)
+  }
+
+  create_vnic_details {
+    subnet_id              = oci_core_subnet.near[0].id
+    assign_public_ip       = true
+    skip_source_dest_check = true
+  }
+
+  source_details {
+    source_type             = "image"
+    source_id               = local.image
+    boot_volume_size_in_gbs = 60
+  }
+
+  metadata = {
+    ssh_authorized_keys = local.ssh_public_key
+    user_data           = local.cloud_init
+  }
+
+  lifecycle {
+    precondition {
+      condition     = local.router_ocpus >= max(var.relay_ocpus, var.client_ocpus)
+      error_message = "The router carries both directions: give it at least as many OCPUs as the largest relay or client host."
+    }
+  }
+}
+
+resource "oci_core_vnic_attachment" "router_far" {
+  count        = var.router_count
+  instance_id  = oci_core_instance.router[0].id
+  display_name = "router-far"
+  create_vnic_details {
+    subnet_id              = oci_core_subnet.far[0].id
+    assign_public_ip       = false
+    skip_source_dest_check = true
+    display_name           = "${local.deployment}-router-far"
+  }
+}
+
+resource "oci_core_vnic_attachment" "client_far" {
+  count        = var.router_count > 0 ? var.client_count : 0
+  instance_id  = oci_core_instance.client[count.index].id
+  display_name = "client-far"
+  create_vnic_details {
+    subnet_id        = oci_core_subnet.far[0].id
+    assign_public_ip = false
+    display_name     = "${local.deployment}-client-${format("%02d", count.index + 1)}-far"
+  }
+}
+
+data "oci_core_vnic_attachments" "router_near" {
+  count          = var.router_count
+  compartment_id = var.compartment_ocid
+  instance_id    = oci_core_instance.router[0].id
+  filter {
+    name   = "subnet_id"
+    values = [oci_core_subnet.near[0].id]
+  }
+}
+
+data "oci_core_private_ips" "router_near" {
+  count   = var.router_count
+  vnic_id = data.oci_core_vnic_attachments.router_near[0].vnic_attachments[0].vnic_id
+}
+
+data "oci_core_private_ips" "router_far" {
+  count   = var.router_count
+  vnic_id = oci_core_vnic_attachment.router_far[0].vnic_id
+}
+
+data "oci_core_private_ips" "client_far" {
+  count   = var.router_count > 0 ? var.client_count : 0
+  vnic_id = oci_core_vnic_attachment.client_far[count.index].vnic_id
+}
+
+// Attached after the far leg exists, since the table names it.
+resource "oci_core_route_table" "far" {
+  count          = var.router_count
+  compartment_id = var.compartment_ocid
+  vcn_id         = oci_core_vcn.lab.id
+  display_name   = "${local.deployment}-rt-far"
+  route_rules {
+    destination       = local.lab_cidr
+    network_entity_id = data.oci_core_private_ips.router_far[0].private_ips[0].id
+  }
+}
+
+resource "oci_core_route_table_attachment" "far" {
+  count          = var.router_count
+  subnet_id      = oci_core_subnet.far[0].id
+  route_table_id = oci_core_route_table.far[0].id
+}
+
 output "relay_public_ip" { value = oci_core_instance.relay[0].public_ip }
 output "relay_private_ip" { value = oci_core_instance.relay[0].private_ip }
 output "relay_public_ips" { value = oci_core_instance.relay[*].public_ip }
@@ -526,6 +713,11 @@ output "client_public_ips" { value = oci_core_instance.client[*].public_ip }
 output "client_private_ips" { value = oci_core_instance.client[*].private_ip }
 output "probe_public_ips" { value = oci_core_instance.probe[*].public_ip }
 output "probe_private_ips" { value = oci_core_instance.probe[*].private_ip }
+
+output "router_public_ips" { value = oci_core_instance.router[*].public_ip }
+output "router_private_ips" { value = oci_core_instance.router[*].private_ip }
+output "router_far_ips" { value = data.oci_core_private_ips.router_far[*].private_ips[0].ip_address }
+output "client_far_ips" { value = data.oci_core_private_ips.client_far[*].private_ips[0].ip_address }
 
 output "ssh_user" { value = var.os == "oraclelinux" ? "opc" : "ubuntu" }
 
@@ -536,7 +728,7 @@ output "ssh_key_file" {
 
 output "instance_ids" {
   description = "For ./bin/testbed.sh stop|start, which power-cycle through the OCI CLI."
-  value       = concat(oci_core_instance.relay[*].id, oci_core_instance.client[*].id, oci_core_instance.probe[*].id)
+  value       = concat(oci_core_instance.relay[*].id, oci_core_instance.client[*].id, oci_core_instance.probe[*].id, oci_core_instance.router[*].id)
 }
 
 output "inventory" {

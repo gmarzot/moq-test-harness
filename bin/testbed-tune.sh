@@ -10,7 +10,7 @@
 #   ./bin/testbed-tune.sh              # apply to every relay, client and probe, then verify
 #   ./bin/testbed-tune.sh --check      # report only, change nothing
 #   ./bin/testbed-tune.sh --mtu-only   # only pin the MTU: an otherwise untuned baseline
-#   ./bin/testbed-tune.sh --host 203.0.113.10
+#   ./bin/testbed-tune.sh --host 203.0.113.10 [--if DEV]   # DEV: another interface than the default route's
 #   QDISC=fq_codel ./bin/testbed-tune.sh
 #   RPS=0 ./bin/testbed-tune.sh    # leave receive work on the NIC's queues
 #
@@ -21,16 +21,20 @@
 set -uo pipefail
 cd "$(dirname "$(readlink -f "$0")")/.."
 source ./lib/dotenv.sh
-MODE=apply
+MODE=apply DEV=""
 HOSTS=()
 while [[ $# -gt 0 ]]; do
   case $1 in
     --check) MODE=check; shift ;;
     --mtu-only) MODE=mtu; shift ;;
     --host)  HOSTS+=("$2"); shift 2 ;;
+    --if)    DEV=$2; shift 2 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
+[[ -z ${DELAY_MS:-} || $DELAY_MS == 0 ]] || {
+  echo "DELAY_MS is gone: an emulator on a measured host takes its CPU. Give the deployment a router node and use" >&2
+  echo "./bin/moqbench router impair --delay MS (BENCHMARKING-GUIDE.md 6.1)" >&2; exit 2; }
 # Every host by default: an untuned second client or probe produces exactly the
 # plausible-but-wrong numbers this script exists to prevent.
 if [[ ${#HOSTS[@]} -eq 0 ]]; then
@@ -57,11 +61,6 @@ QD_LIMIT=${QD_LIMIT:-200000}
 QD_TARGET=${QD_TARGET:-20ms}
 QD_INTERVAL=${QD_INTERVAL:-200ms}
 QD_MEMLIMIT=${QD_MEMLIMIT:-536870912}
-# Emulated one-way delay, milliseconds. Applied on BOTH hosts, so the resulting
-# RTT is twice this. 0 leaves the native path alone. netem installs as the root
-# qdisc and would otherwise discard the fq_codel tuning below, so fq_codel is
-# attached as its child rather than replaced.
-DELAY_MS=${DELAY_MS:-0}
 TXQLEN=${TXQLEN:-20000}
 RFS_ENTRIES=${RFS_ENTRIES:-65536}
 # Wire packets stay at Internet size. OCI hands VNICs a 9000-byte MTU over
@@ -75,8 +74,8 @@ PROVIDER=${PROVIDER:-$(python3 -c 'import json; print(json.load(open(".testbed/i
 cat > /tmp/.tune_remote.sh <<'REMOTE'
 set -uo pipefail
 MODE=$1 QDISC=$2 QD_FLOWS=$3 QD_LIMIT=$4 TXQLEN=$5 RFS_ENTRIES=$6
-QD_TARGET=$7 QD_INTERVAL=$8 QD_MEMLIMIT=$9 DELAY_MS=${10} MTU=${11} PROVIDER=${12} RPS=${13}
-IF=$(ip -o -4 route show to default | awk '{print $5}' | head -1)   # two default routes exist; take the first
+QD_TARGET=$7 QD_INTERVAL=$8 QD_MEMLIMIT=$9 MTU=${10} PROVIDER=${11} RPS=${12} IF=${13:-}
+IF=${IF:-$(ip -o -4 route show to default | awk '{print $5}' | head -1)}   # two default routes exist; take the first
 NCPU=$(nproc)
 
 # All-CPU hex mask for RPS, 32 bits per comma-separated group, high group first.
@@ -133,14 +132,7 @@ if [[ $MODE == apply ]]; then
     esac
   }
   NTXQ=$(ls /sys/class/net/"$IF"/queues/ | grep -c '^tx-')
-  if [[ ${DELAY_MS:-0} -gt 0 ]]; then
-    # netem's own queue must hold a full delay-bandwidth product or it drops:
-    # at 10 Gbps and 50ms that is ~60k packets, so the limit is generous. netem
-    # is a single root qdisc, so emulated delay always funnels every TX queue.
-    sudo tc qdisc add dev "$IF" root handle 1: netem \
-      delay "${DELAY_MS}ms" limit 200000
-    leaf "parent 1:1 handle 10:"
-  elif (( NTXQ > 1 )); then
+  if (( NTXQ > 1 )); then
     # One qdisc per hardware TX queue under mq, the way the kernel sets it up.
     # A single root qdisc over several queues makes every sending core take the
     # same lock: on the 2-queue E5 NIC it cut 4-sender UDP from ~6.9 to ~5.0
@@ -217,10 +209,10 @@ if [[ $PROVIDER == aws ]]; then
 fi
 REMOTE
 
-echo "mode=$MODE mtu=$MTU qdisc=$QDISC one-way-delay=${DELAY_MS}ms (RTT=$((DELAY_MS*2))ms) provider=${PROVIDER:-unknown} rps=$RPS"
+echo "mode=$MODE mtu=$MTU qdisc=$QDISC provider=${PROVIDER:-unknown} rps=$RPS"
 for H in "${HOSTS[@]}"; do
   $SSH "$RUSER"@"$H" 'bash -s' -- "$MODE" "$QDISC" "$QD_FLOWS" "$QD_LIMIT" \
-    "$TXQLEN" "$RFS_ENTRIES" "$QD_TARGET" "$QD_INTERVAL" "$QD_MEMLIMIT" "$DELAY_MS" "$MTU" "${PROVIDER:-none}" "$RPS" \
+    "$TXQLEN" "$RFS_ENTRIES" "$QD_TARGET" "$QD_INTERVAL" "$QD_MEMLIMIT" "$MTU" "${PROVIDER:-none}" "$RPS" "$DEV" \
     < /tmp/.tune_remote.sh 2>&1
 done
 rm -f /tmp/.tune_remote.sh

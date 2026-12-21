@@ -74,7 +74,7 @@ def wait_for_ssh(deployment, limit_s=300):
     inv = inventory()
     relays = inv.get('relays') or [inv['relay']]
     hosts = [*(r['public'] for r in relays), *(c['public'] for c in inv['clients']),
-             *(p['public'] for p in inv.get('probes', []))]
+             *(p['public'] for p in inv.get('probes', [])), *([inv['router']['public']] if inv.get('router') else [])]
     user = inv.get('user') or 'ubuntu'
     end = time.time() + limit_s
     for host in hosts:
@@ -539,12 +539,16 @@ def main(argv=None):
     c.add_argument('rest', nargs=argparse.REMAINDER)
     m = sub.add_parser('monitor', help='long-running delivery measurements: deploy, status, stop', add_help=False)
     m.add_argument('rest', nargs=argparse.REMAINDER)
+    x = sub.add_parser('router', help='the node that carries a testbed\'s impairment: setup, impair, capacity', add_help=False)
+    x.add_argument('rest', nargs=argparse.REMAINDER)
     argv = sys.argv[1:] if argv is None else argv
-    if argv[:1] in (['fabric'], ['contrib'], ['monitor']):
+    if argv[:1] in (['fabric'], ['contrib'], ['monitor'], ['router']):
         if argv[0] == 'fabric':
             from fabric import cli
         elif argv[0] == 'contrib':
             from contrib import cli
+        elif argv[0] == 'router':
+            import router as cli
         else:
             from monitor import cli
         try:
