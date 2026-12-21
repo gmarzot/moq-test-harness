@@ -212,6 +212,9 @@ class VmContrib:
         """Holders, multicast loopback, and the ifb on both nodes or the lane's classes on the router;
         idempotent (rebuilds from scratch)."""
         self.down()
+        other = self.other_lane()
+        if other:
+            raise FabricError(f'wan carries another deployment\'s lane, between {" and ".join(other)}: bring that down first')
         for ns, node in self.nodes.items():
             self.preflight(node)
             for nic in self.paths.nics(ns):
@@ -253,6 +256,17 @@ class VmContrib:
                                     chrony=node.chrony(), state=[ln.strip() for ln in state.splitlines() if ln.strip()])
         return out
 
+    def other_lane(self):
+        """The addresses of another deployment's lane on the router, or None."""
+        if not self.routed:
+            return None
+        ours = set(self.paths.addr.values())
+        for nic in self.paths.nics('wan'):
+            held = set(self.oneshot(self.nodes['wan'], self.paths.lane_cmd(nic)).split())
+            if held and held != ours:
+                return sorted(held)
+        return None
+
     def passes_router(self, node, address):
         """Whether the router is among the first hops from a node to an address."""
         legs = self.nodes['wan'].sh('; '.join(f'ip -o -4 addr show dev {d}' for d in self.paths.nics('wan'))).stdout
@@ -280,7 +294,7 @@ class VmContrib:
             raise FabricError(f'wan: iperf3 gave no result: {text[-400:]}') from None
         use = router.usage(before, after)
         out = dict(offered_mbit=round(need_bps * router.HEADROOM / 1e6, 1), router=use, flows={
-            k: dict(mbit=round(1000 * g, 1), loss_pct=round(x, 4)) for k, (g, x) in flows.items()})
+            k: dict(mbit=round(1000 * g, 1), loss_pct=round(x, 4)) for k, (g, x, _) in flows.items()})
         why = router.judge(need_bps / 1e9, flows, use)
         if why:
             raise FabricError(f"{router.HEADROOM}x the suite's largest load both ways not shown: {why}: {json.dumps(out)}")
@@ -302,6 +316,8 @@ class VmContrib:
         saved = json.loads(text)
         self.oneshot(node, '; '.join(topology.interface_cmds(nic, saved)))
         now = self.interface(node, nic)
+        # A record from an earlier version may know fewer offloads.
+        now['offloads'] = {k: v for k, v in now['offloads'].items() if k in saved['offloads']}
         if now != saved:
             raise FabricError(f'{node.ns}: {nic} is at {now}, not back at {saved}; the record stays in {path}')
         node.sh(f'rm -f {path}')
@@ -315,14 +331,20 @@ class VmContrib:
 
     def down(self):
         """Every container of the deployment, then the ifb, filter, dummy and nft table; offloads and MTU as
-        up found them. Raises, every node done, when an interface could not be set back."""
+        up found them. A router that carries another deployment's lane is left alone. Raises, every node
+        done, when an interface could not be set back."""
         failed = []
         for ns, node in self.nodes.items():
             r = node.sh(f'docker ps -aq --filter label={LABEL}={self.dep.name}', check=False)
             ids = r.stdout.split()
             if ids:
                 node.sh(f'docker rm -f {" ".join(ids)} >/dev/null', check=False)
-            for nic in self.paths.nics(ns):
+            try:
+                nics = [] if ns == 'wan' and self.other_lane() else self.paths.nics(ns)
+            except FabricError as e:
+                failed.append(str(e))
+                continue
+            for nic in nics:
                 self.oneshot(node, '; '.join(self.paths.teardown_cmds(nic)) + '; true')
                 try:
                     self.restore(node, nic)

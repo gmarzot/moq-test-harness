@@ -259,14 +259,17 @@ class RouterPaths(VmPaths):
                     f'dst_ip {self.addr[b]} classid {LANE_BAND}']
         return out
 
+    def lane_cmd(self, nic):
+        """Shell that prints the addresses of the lane whose classes a leg has, if any."""
+        return f"tc filter show dev {nic} parent {LANE_ROOT} 2>/dev/null | awk '$1 ~ /^(src|dst)_ip$/ {{print $2}}'"
+
     def teardown_cmds(self, nic):
-        return ['nft delete table inet mbc 2>/dev/null', f'ip link del {MC_DEV} 2>/dev/null',
+        """VmPaths' too: a run without a router may have left its ifb on an endpoint."""
+        return [*super().teardown_cmds(nic),
                 f"tc qdisc show dev {nic} | grep -q 'prio {LANE_ROOT} root' && tc qdisc del dev {nic} root"]
 
     def leftover_cmd(self, nic):
-        return (f"ip -o link show {MC_DEV} 2>/dev/null | cut -d: -f2; "
-                f"tc qdisc show dev {nic} | grep -E 'netem|tbf|fq_codel 30:|prio {LANE_ROOT}'; "
-                "nft list table inet mbc 2>/dev/null | head -1; true")
+        return f"tc qdisc show dev {nic} | grep -E 'netem|tbf|fq_codel 30:|prio {LANE_ROOT}'; {super().leftover_cmd(nic)}"
 
     def qdisc_samplers(self):
         return [('wan', 'qdisc-wan', [('fwd', self.leg('dst')), ('rev', self.leg('src'))])]

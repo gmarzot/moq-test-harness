@@ -96,17 +96,13 @@ def cmd_run(a):
     root = ROOT / 'results' / 'contrib' / f'{dep.name}-{stamp()}'
     root.mkdir(parents=True, exist_ok=True)
     topo = prov.up()
-    host = dict(calibrate.host_info(prov), topology=topo)
-    if getattr(prov, 'routed', False):
-        try:
-            host['router'] = prov.capacity(largest_load(suite, a))
-        except FabricError:
-            prov.down()
-            raise
-    (root / 'host.json').write_text(json.dumps(host, indent=1) + '\n')
-    print(f'host: {json.dumps(host)}', flush=True)
     feature_cache, source_cache, summaries, status = {}, {}, [], 0
     try:
+        host = dict(calibrate.host_info(prov), topology=topo)
+        if getattr(prov, 'routed', False):
+            host['router'] = prov.capacity(largest_load(suite, a))
+        (root / 'host.json').write_text(json.dumps(host, indent=1) + '\n')
+        print(f'host: {json.dumps(host)}', flush=True)
         for k, (test, lane, prof, repeat, variant) in enumerate(cells(suite, a), 1):
             scenario = spec.load_scenario(a.scenario or test.scenario)
             if a.seconds:

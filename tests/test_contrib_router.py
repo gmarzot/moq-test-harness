@@ -98,6 +98,67 @@ class Router(unittest.TestCase):
         self.assertAlmostEqual(load[('clean-50',)], 2 * profiles.l2_bps(20e6))
 
 
+class Host:
+    """A node that answers route lookups, and says what lane its legs carry."""
+
+    def __init__(self, routes, lane=''):
+        self.target, self.routes, self.lane, self.cmds = 'x', routes, lane, []
+
+    def sh(self, script, check=True, timeout=300, input=None):
+        self.cmds.append(script)
+        out = ''
+        if script.startswith('printf %s'):
+            out = '/home/u'
+        elif script.startswith('ip -o route get'):
+            dev = self.routes.get(script.split()[-1])
+            out = f'x dev {dev} src y' if dev else 'unreachable'
+        elif 'tc filter show' in script:
+            out = self.lane
+        return SimpleNamespace(stdout=out, stderr='', returncode=0)
+
+
+def provider(lane='', legs=((SRC, 'ens3'), (DST, 'enp1s0'))):
+    prov = contrib_vm.VmContrib(spec.Deployment('c', data(WAN), 'c'))
+    prov.nodes['src'].host, prov.nodes['dst'].host = Host({DST: 'ens3'}), Host({SRC: 'enp1s0'})
+    prov.nodes['wan'].host = Host(dict(legs), lane)
+    return prov
+
+
+class Down(unittest.TestCase):
+    def test_another_deployments_lane_stops_up_and_survives_down(self):
+        prov = provider(lane=f'{SRC}\n10.42.2.99\n')
+        with self.assertRaisesRegex(contrib_vm.FabricError, '10.42.2.99'):
+            prov.up()
+        wan = '\n'.join(prov.nodes['wan'].host.cmds)
+        self.assertNotIn('tc qdisc del', wan)
+        self.assertNotIn('ethtool -K', wan)
+        own = provider(lane=f'{SRC}\n{DST}\n')
+        own.down()
+        self.assertIn('tc qdisc del dev enp1s0 root', '\n'.join(own.nodes['wan'].host.cmds))
+
+    def test_a_router_that_lost_a_leg_does_not_keep_dst_from_being_cleaned(self):
+        prov = provider(legs=((SRC, 'ens3'),))
+        with self.assertRaises(contrib_vm.FabricError):
+            prov.down()
+        self.assertIn('ip link del mbcmc0', '\n'.join(prov.nodes['dst'].host.cmds))
+
+    def test_an_endpoint_also_loses_an_ifb_left_without_a_router(self):
+        prov = provider()
+        prov.down()
+        self.assertIn('ip link del mbcf0', '\n'.join(prov.nodes['dst'].host.cmds))
+        self.assertIn('mbcf0', prov.paths.leftover_cmd('enp1s0'))
+
+    def test_an_older_record_is_compared_by_what_it_holds(self):
+        prov = provider()
+        node = prov.nodes['src']
+        prov.interface = lambda *a: dict(offloads={'gro': 'on', 'rx-udp-gro-forwarding': 'off'}, mtu=9000)
+        real = node.host.sh
+        node.host.sh = lambda s, **k: (SimpleNamespace(stdout='{"offloads": {"gro": "on"}, "mtu": 9000}', stderr='', returncode=0)
+                                       if s.startswith('cat ') else real(s, **k))
+        prov.restore(node, 'ens3')
+        self.assertTrue(node.host.cmds[-1].startswith('rm -f'))
+
+
 class Calibration(unittest.TestCase):
     def test_two_hosts_stamp_the_wall_clock(self):
         started = []

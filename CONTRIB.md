@@ -767,7 +767,8 @@ address (`.testbed/inventory.json`). The trees sit on the router's legs, for the
 addresses only. `up` stops when a path goes around the router or the router already holds an impairment,
 and `run` when it does not carry 1.5x the suite's largest load both ways at once. Each run records the
 router's CPU and what it dropped outside its queues (`router` in `summary.json`), and is marked `ROUTER`
-when a core passed 70 % or anything was dropped. Captures are taken on the router.
+when a core averaged over 70 % for the run, or it dropped more than a stray packet. A router carries one
+deployment at a time: `up` stops when another's lane is on it. Captures are taken on the router.
 
 **What each node needs.**
 
