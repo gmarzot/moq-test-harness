@@ -1,5 +1,5 @@
 """VM provider for contribution runs: src and dst are two VMs reached over ssh, and the real path
-between them is the WAN.
+between them is the WAN. A third VM, wan, may route between them and carry the impairment.
 
 Each node runs the same images as the Docker provider with host networking, pinned to the node's
 cpus, under its own work folder. A holder container per node (host network, NET_ADMIN) runs the
@@ -14,6 +14,7 @@ import shlex
 import time
 
 from fabric.docker import Host, FabricError
+import router
 from contrib import emu, topology
 from contrib.docker import BIN, LABEL, run_argv, run_parallel, stack_work
 
@@ -52,11 +53,11 @@ class Node:
     def __init__(self, ns, spec, dep, prefix):
         self.ns, self.dep = ns, dep
         self.host = Host(spec['host'])
-        self.address = spec['address']
+        self.address = spec.get('address')
         self.cpus = spec.get('cpus')
         self.holder = f'{prefix}-{ns}'
         self._work = None
-        self._nic = None
+        self._nics = {}
         self.user = None
 
     def sh(self, script, check=True, timeout=300, input=None):
@@ -81,14 +82,14 @@ class Node:
         return self.user
 
     def nic(self, peer_address):
-        """The interface this node reaches its peer on."""
-        if self._nic is None:
+        """The interface this node reaches an address on."""
+        if peer_address not in self._nics:
             out = self.sh(f'ip -o route get {shlex.quote(peer_address)}').stdout
             m = re.search(r'\bdev (\S+)', out)
             if not m:
                 raise FabricError(f'{self.ns}: no route to {peer_address}: {out.strip()}')
-            self._nic = m[1]
-        return self._nic
+            self._nics[peer_address] = m[1]
+        return self._nics[peer_address]
 
     def mtu(self, nic):
         text = self.sh(f'cat /sys/class/net/{shlex.quote(nic)}/mtu', check=False).stdout.strip()
@@ -109,13 +110,25 @@ class VmContrib:
     def __init__(self, dep, dual=False):
         self.dep = dep
         self.prefix = f'mbc-{dep.name}'.lower()
-        self.nodes = {ns: Node(ns, dep.nodes[ns], dep, self.prefix) for ns in ('src', 'dst')}
-        self.paths = topology.VmPaths(self.nodes['src'].address, self.nodes['dst'].address, self.nic)
+        self.nodes = {ns: Node(ns, dep.nodes[ns], dep, self.prefix) for ns in ('src', 'wan', 'dst') if ns in dep.nodes}
+        ends = self.nodes['src'].address, self.nodes['dst'].address
+        self.paths = topology.RouterPaths(*ends, self.nic, self.leg) if self.routed else topology.VmPaths(*ends, self.nic)
         self.where = {}
         self.user = None
 
+    @property
+    def routed(self):
+        return 'wan' in self.nodes
+
     def nic(self, ns):
         return self.nodes[ns].nic(self.nodes[topology.VmPaths.peer(ns)].address)
+
+    def leg(self, ns):
+        """The router's interface toward an endpoint."""
+        dev, other = (self.nodes['wan'].nic(self.nodes[n].address) for n in (ns, topology.VmPaths.peer(ns)))
+        if dev == other:
+            raise FabricError(f'wan reaches src and dst on one interface, {dev}: a router needs one toward each')
+        return dev
 
     @property
     def work(self):
@@ -155,10 +168,13 @@ class VmContrib:
         return self.nodes[ns].exec(cmd, check=check, timeout=timeout)
 
     def wan_exec(self, cmd):
-        raise FabricError('a VM deployment has no wan namespace')
+        if not self.routed:
+            raise FabricError('this VM deployment has no wan node')
+        return self.exec('wan', cmd)
 
     def emulator(self, mux_bps):
-        return emu.VmEmulator(self.paths, self.exec, mux_bps)
+        return (emu.RouterEmulator(self.paths, self.wan_exec, mux_bps) if self.routed
+                else emu.VmEmulator(self.paths, self.exec, mux_bps))
 
     def pending(self, lane, test, features):
         """Why a lane cannot run on two VMs, or None."""
@@ -181,7 +197,8 @@ class VmContrib:
         if r.returncode:
             problems.append(f'docker: {(r.stderr or r.stdout).strip()[-200:]}')
         else:
-            images = ' '.join(shlex.quote(i) for i in sorted(set(self.dep.images.values())))
+            needed = [self.image('tools')] if node.ns == 'wan' else self.dep.images.values()
+            images = ' '.join(shlex.quote(i) for i in sorted(set(needed)))
             r = node.sh(f'for i in {images}; do docker image inspect "$i" >/dev/null 2>&1 || echo "$i"; done',
                         check=False, timeout=120)
             problems += [f'image {i}' for i in r.stdout.split()]
@@ -192,14 +209,22 @@ class VmContrib:
             raise FabricError(f'{node.ns} ({node.host.target}): ' + '; '.join(problems))
 
     def up(self):
-        """Holders, multicast loopback and the ifb on both nodes; idempotent (rebuilds from scratch)."""
+        """Holders, multicast loopback, and the ifb on both nodes or the lane's classes on the router;
+        idempotent (rebuilds from scratch)."""
         self.down()
+        other = self.other_lane()
+        if other:
+            raise FabricError(f'wan carries another deployment\'s lane, between {" and ".join(other)}: bring that down first')
         for ns, node in self.nodes.items():
             self.preflight(node)
-            nic = self.nic(ns)
-            path = shlex.quote(node.interface_file(nic))
-            node.sh(f'mkdir -p "$(dirname {path})" && cat > {path}', input=json.dumps(self.interface(node, nic)) + '\n')
-            node.sh('sudo -n modprobe ifb numifbs=0', check=False)
+            for nic in self.paths.nics(ns):
+                held = router.impairment(node.sh(f'tc qdisc show dev {nic}', check=False).stdout.splitlines())
+                if ns == 'wan' and held:
+                    raise FabricError(f'wan: {nic} already holds {"; ".join(held)}: moqbench router clear')
+                path = shlex.quote(node.interface_file(nic))
+                node.sh(f'mkdir -p "$(dirname {path})" && cat > {path}', input=json.dumps(self.interface(node, nic)) + '\n')
+            if not self.routed:
+                node.sh('sudo -n modprobe ifb numifbs=0', check=False)
             node.sh(' '.join(shlex.quote(a) for a in self.holder_argv(node)))
             rc, out = node.exec('set -e; ' + '; '.join(self.paths.setup_cmds(ns)))
             if rc:
@@ -207,20 +232,72 @@ class VmContrib:
         return self.check()
 
     def check(self):
-        """Ping each way, offloads, clock sync and the deployment's network state on both nodes (what
-        up made, or what down left); raises when a node cannot reach the other. Runs without up."""
+        """Ping each way, offloads, clock sync and the deployment's network state on every node (what
+        up made, or what down left); raises when a node cannot reach the other, or reaches it around the
+        router. Runs without up."""
         out = dict(nodes={})
         for ns, node in self.nodes.items():
+            if ns == 'wan':
+                out['nodes'][ns] = dict(host=node.host.target, chrony=node.chrony(), legs=[dict(
+                    nic=nic, mtu=node.mtu(nic), offloads=' '.join(f'{k} {v}' for k, v in self.interface(node, nic)['offloads'].items()),
+                    state=self.oneshot(node, self.paths.leftover_cmd(nic)).splitlines()) for nic in self.paths.nics(ns)])
+                continue
             peer = self.nodes[topology.VmPaths.peer(ns)].address
             nic = self.nic(ns)
             text = self.oneshot(node, f'ping -c 3 -i 0.2 -W 1 {peer} && echo PING-OK')
             if 'PING-OK' not in text:
                 raise FabricError(f'{ns} cannot reach {peer}:\n{text[-800:]}')
+            if self.routed and not self.passes_router(node, peer):
+                raise FabricError(f'{ns} reaches {peer} around the router (wan): moqbench router setup')
             off = topology.offload_state(self.oneshot(node, f'ethtool -k {nic}'))
             state = self.oneshot(node, self.paths.leftover_cmd(nic))
             out['nodes'][ns] = dict(host=node.host.target, nic=nic, mtu=node.mtu(nic), ping=ping_stats(text),
                                     offloads=' '.join(f'{k} {v}' for k, v in off.items()),
                                     chrony=node.chrony(), state=[ln.strip() for ln in state.splitlines() if ln.strip()])
+        return out
+
+    def other_lane(self):
+        """The addresses of another deployment's lane on the router, or None."""
+        if not self.routed:
+            return None
+        ours = set(self.paths.addr.values())
+        for nic in self.paths.nics('wan'):
+            held = set(self.oneshot(self.nodes['wan'], self.paths.lane_cmd(nic)).split())
+            if held and held != ours:
+                return sorted(held)
+        return None
+
+    def passes_router(self, node, address):
+        """Whether the router is among the first hops from a node to an address."""
+        legs = self.nodes['wan'].sh('; '.join(f'ip -o -4 addr show dev {d}' for d in self.paths.nics('wan'))).stdout
+        text = self.oneshot(node, f'for t in 1 2 3; do ping -c 1 -W 1 -t $t {address}; done')
+        return any(f'From {ip} ' in text for ip in re.findall(r'inet ([0-9.]+)/', legs))
+
+    def router_sample(self):
+        return json.loads(self.nodes['wan'].sh(router.sample_cmd(self.paths.nics('wan'))).stdout)
+
+    def capacity(self, need_bps, seconds=3):
+        """Both directions at once through the router, unimpaired, at router.HEADROOM x need_bps each; raises
+        when it loses any."""
+        rate = need_bps * router.HEADROOM * 1400 / router.LINE
+        self.nodes['dst'].sh(f'docker exec -d {self.nodes["dst"].holder} iperf3 -s -1 -p 5201')
+        time.sleep(1)
+        ends = self.nodes['dst'], self.nodes['src']
+        spilt = [int(n.sh(router.OVERFLOWS).stdout) for n in ends]
+        before = self.router_sample()
+        rc, text = self.nodes['src'].exec(f'iperf3 -c {self.paths.dst_ip()} -p 5201 -u -l 1400 -b {rate:.0f} -t {seconds} --bidir -J')
+        after = self.router_sample()
+        spilt = [int(n.sh(router.OVERFLOWS).stdout) - was for n, was in zip(ends, spilt)]
+        try:
+            flows = router.iperf_result(json.loads(text), spilt)
+        except ValueError:
+            raise FabricError(f'wan: iperf3 gave no result: {text[-400:]}') from None
+        use = router.usage(before, after)
+        out = dict(offered_mbit=round(need_bps * router.HEADROOM / 1e6, 1), router=use, flows={
+            k: dict(mbit=round(1000 * g, 1), loss_pct=round(x, 4)) for k, (g, x, _) in flows.items()})
+        why = router.judge(need_bps / 1e9, flows, use)
+        if why:
+            raise FabricError(f"{router.HEADROOM}x the suite's largest load both ways not shown: {why}: {json.dumps(out)}")
         return out
 
     def interface(self, node, nic):
@@ -239,6 +316,8 @@ class VmContrib:
         saved = json.loads(text)
         self.oneshot(node, '; '.join(topology.interface_cmds(nic, saved)))
         now = self.interface(node, nic)
+        # A record from an earlier version may know fewer offloads.
+        now['offloads'] = {k: v for k, v in now['offloads'].items() if k in saved['offloads']}
         if now != saved:
             raise FabricError(f'{node.ns}: {nic} is at {now}, not back at {saved}; the record stays in {path}')
         node.sh(f'rm -f {path}')
@@ -252,18 +331,25 @@ class VmContrib:
 
     def down(self):
         """Every container of the deployment, then the ifb, filter, dummy and nft table; offloads and MTU as
-        up found them. Raises, both nodes done, when an interface could not be set back."""
+        up found them. A router that carries another deployment's lane is left alone. Raises, every node
+        done, when an interface could not be set back."""
         failed = []
         for ns, node in self.nodes.items():
             r = node.sh(f'docker ps -aq --filter label={LABEL}={self.dep.name}', check=False)
             ids = r.stdout.split()
             if ids:
                 node.sh(f'docker rm -f {" ".join(ids)} >/dev/null', check=False)
-            self.oneshot(node, '; '.join(self.paths.teardown_cmds(self.nic(ns))) + '; true')
             try:
-                self.restore(node, self.nic(ns))
+                nics = [] if ns == 'wan' and self.other_lane() else self.paths.nics(ns)
             except FabricError as e:
                 failed.append(str(e))
+                continue
+            for nic in nics:
+                self.oneshot(node, '; '.join(self.paths.teardown_cmds(nic)) + '; true')
+                try:
+                    self.restore(node, nic)
+                except FabricError as e:
+                    failed.append(str(e))
         if failed:
             raise FabricError('\n'.join(failed))
 
@@ -381,8 +467,10 @@ class VmContrib:
         return r.stdout + r.stderr
 
     def cell_meta(self):
-        """Each node's chrony tracking and MTU, and the unimpaired RTT src to dst, for a run's meta."""
+        """Each node's chrony tracking and MTU, the unimpaired RTT src to dst, and the router's counters, for a
+        run's meta."""
         rc, text = self.nodes['src'].exec(f'ping -c 5 -i 0.2 -W 1 {self.paths.dst_ip()}')
         return dict(clock={ns: node.chrony() for ns, node in self.nodes.items()},
-                    mtu={ns: node.mtu(self.nic(ns)) for ns, node in self.nodes.items()},
+                    mtu={ns: min(node.mtu(nic) or 0 for nic in self.paths.nics(ns)) for ns, node in self.nodes.items()},
+                    **({'router': self.router_sample()} if self.routed else {}),
                     base_rtt_ms=ping_stats(text) if rc == 0 else None, t=time.time())

@@ -111,7 +111,9 @@ def loss_periods(received, sent):
     return lengths, [b - a for a, b in zip(starts, starts[1:])]
 
 
-def analyse(run, prof, pps, seconds):
+def analyse(run, prof, pps, seconds, base_ms=0.0, one_clock=True):
+    """The probe against the profile; base_ms is the real path's own one-way delay. Between two hosts' clocks
+    the one-way delay is reported, and the RTT, on the sender's clock, is what counts."""
     echo = report.rows(run / 'probe-echo.csv')
     back = report.rows(run / 'probe-send.csv')
     tail = [ln for ln in (run / 'probe-send.csv').read_text().splitlines() if ln.startswith('# sent ')]
@@ -135,7 +137,7 @@ def analyse(run, prof, pps, seconds):
     owd50 = pct(owd, 50)
     ok_loss = all(abs(m - e) <= 3 * s + 0.01 for m, e, s in ((fwd_loss, exp_f, sig_f), (rev_loss, exp_r, sig_r))
                   if m is not None)
-    ok_delay = owd50 is not None and prof.forward.delay_ms <= owd50 <= prof.forward.delay_ms + slot_f + 2
+    ok_delay = owd50 is not None and (not one_clock or 0 <= owd50 - prof.forward.delay_ms - base_ms <= slot_f + 2)
     rtt50 = pct(rtt, 50)
     rtt_cmd = prof.forward.delay_ms + prof.reverse.delay_ms
     lengths, distances = loss_periods(got, sent)
@@ -144,7 +146,7 @@ def analyse(run, prof, pps, seconds):
                    mean_ms=r3(1000 * sum(lengths) / len(lengths) / pps) if lengths and pps else None,
                    distance_mean_pkts=r3(sum(distances) / len(distances)) if distances else None)
     burst = prof.forward.burst_pkts()
-    ok_rtt = rtt50 is not None and rtt_cmd <= rtt50 <= rtt_cmd + 2 * slot_f + 3
+    ok_rtt = rtt50 is not None and rtt_cmd <= rtt50 <= rtt_cmd + 2 * base_ms + 2 * slot_f + 3
     return dict(profile=prof.id, packets=sent, fwd_loss_pct=r3(fwd_loss), fwd_expected_pct=r3(exp_f),
                 fwd_sigma_pct=r3(sig_f), rev_loss_pct=r3(rev_loss), rev_expected_pct=r3(exp_r),
                 rev_sigma_pct=r3(sig_r), owd_ms=dict(p1=r3(pct(owd, 1)), p50=r3(owd50), p99=r3(pct(owd, 99))),
@@ -175,8 +177,10 @@ def cap_plan(side, mux_bps):
                 burst=min(BURST_MAX, limit // FRAME - 1), idle_s=1.0 + drain)
 
 
-def analyse_cap(run, side, mux_bps, plan):
-    """What the bottleneck did under the overload probe and its burst, against its settings."""
+def analyse_cap(run, prof, mux_bps, plan, base_ms=0.0):
+    """What the forward bottleneck did under the overload probe and its burst, against its settings. The queue's
+    delay comes from the round trip, whose way back is not loaded: one clock, whichever hosts run the probe."""
+    side = prof.forward
     got = sorted((int(r['t_recv_ns']), int(r['seq']), int(r['t_send_ns'])) for r in report.rows(run / 'cap-echo.csv'))
     tail = [ln for ln in (run / 'cap-send.csv').read_text().splitlines() if ln.startswith('# sent ')]
     sent = int(tail[-1].split()[-1]) if tail else int(plan['pps'] * plan['seconds']) + plan['burst']
@@ -185,9 +189,11 @@ def analyse_cap(run, side, mux_bps, plan):
     paced, burst = [r for r in got if r[1] < first], [r for r in got if r[1] >= first]
     t0 = min((s for _, _, s in paced), default=0)
     full = [r for r in paced if plan['fill_s'] <= (r[2] - t0) / 1e9 and (r[0] - t0) / 1e9 <= plan['seconds']]
+    held = {seq for _, seq, _ in full}
+    rtt = [(int(r['t_echo_ns']) - int(r['t_send_ns'])) / 1e6 for r in report.rows(run / 'cap-send.csv') if int(r['seq']) in held]
     rate = (len(full) - 1) * FRAME * 8 / ((full[-1][0] - full[0][0]) / 1e9) if len(full) > 1 else None
-    depth = pct([(tr - ts) / 1e6 for tr, _, ts in full], 50)
-    depth = depth - side.delay_ms if depth is not None else None
+    depth = pct(rtt, 50)
+    depth = depth - side.delay_ms - prof.reverse.delay_ms - 2 * base_ms if depth is not None else None
     fifo = side.cap_aqm == 'fifo'
     want = side.queue_ms(mux_bps) if fifo else None
     span = (burst[-1][0] - burst[0][0]) / 1e6 if burst else None
@@ -206,14 +212,14 @@ def analyse_cap(run, side, mux_bps, plan):
 
 def probe(prov, run_dir, bin_dir, cell, name, pps, seconds, extra=''):
     """One echo and one sender through the emulator as it is built; returns both containers' names."""
-    out = f'/out/{name}'
+    out, wall = f'/out/{name}', ' --wall' if prov.paths.wall_clock else ''
     names = [prov.start(Proc(f'{name}-echo', 'dst', 'tools',
-                             f'python3 /contrib/bin/probe.py echo --bind 0.0.0.0:{PROBE_PORT} --out {out}-echo.csv'),
+                             f'python3 /contrib/bin/probe.py echo --bind 0.0.0.0:{PROBE_PORT}{wall} --out {out}-echo.csv'),
                         run_dir, bin_dir, f'{cell}-{name}-echo')]
     time.sleep(1)
     names.append(prov.start(Proc(f'{name}-send', 'src', 'tools',
                                  f'python3 /contrib/bin/probe.py send --to {prov.paths.dst_ip()}:{PROBE_PORT} '
-                                 f'--pps {pps:.0f} --size {profiles.DATAGRAM} --seconds {seconds:g}{extra} --out {out}-send.csv'),
+                                 f'--pps {pps:.0f} --size {profiles.DATAGRAM} --seconds {seconds:g}{extra}{wall} --out {out}-send.csv'),
                             run_dir, bin_dir, f'{cell}-{name}-send'))
     end = time.time() + seconds + 15
     while time.time() < end and prov.state(names[-1]).get('Running'):
@@ -234,6 +240,7 @@ def run(prov, profile_ids, seconds, root, tier):
         out.mkdir(parents=True, exist_ok=True)
         run_dir = prov.run_dir(label, out)
         emu = prov.emulator(tier.mux_bps)
+        path = prov.cell_meta() if hasattr(prov, 'cell_meta') else None
         emu.build(prof)
         names, plan = [], None
         try:
@@ -248,9 +255,12 @@ def run(prov, profile_ids, seconds, root, tier):
             emu.clear()
             prov.remove(names)
         prov.collect(run_dir, out)
-        row = analyse(out, prof, tier.pps, seconds)
+        base_ms = (((path or {}).get('base_rtt_ms') or {}).get('min') or 0.0) / 2
+        row = analyse(out, prof, tier.pps, seconds, base_ms, one_clock=not prov.paths.wall_clock)
+        if path:
+            row['path'] = path
         if plan:
-            row['cap'] = analyse_cap(out, prof.forward, tier.mux_bps, plan)
+            row['cap'] = analyse_cap(out, bottleneck_only(prof), tier.mux_bps, plan, base_ms)
             row['ok'] = row['ok'] and row['cap']['ok']
         row['netem'] = {f"{q['dev']}:{q['handle']}": dict(packets=q['packets'], drops=q['drops'])
                         for q in final['qdisc']}

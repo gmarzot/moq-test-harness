@@ -628,8 +628,8 @@ class Delivered(unittest.TestCase):
         self.assertIsNone(profiles.load('clean-50').forward.burst_pkts())
 
     def test_the_overload_probe_reads_rate_queue_and_burst(self):
-        side = profiles.load('transcontinental').forward
-        mux = 2.2e6
+        prof = profiles.load('transcontinental')
+        side, mux = prof.forward, 2.2e6
         plan = calibrate.cap_plan(side, mux)
         cap, limit = side.cap_bps(mux), side.tbf_bytes(mux)[1]
 
@@ -653,10 +653,10 @@ class Delivered(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             for bucket, depth, ok in ((3028, limit, True), (65536, limit, False), (3028, 3 * limit, False)):
                 sent, got = bottleneck(bucket, depth)
-                (Path(d) / 'cap-send.csv').write_text(f'seq,t_send_ns,t_echo_ns\n# sent {sent}\n')
+                (Path(d) / 'cap-send.csv').write_text('seq,t_send_ns,t_echo_ns\n' + ''.join(f'{s},{a},{b + 40_000_000}\n' for s, a, b in got) + f'# sent {sent}\n')
                 (Path(d) / 'cap-echo.csv').write_text('seq,t_send_ns,t_recv_ns,t_user_ns\n' + ''.join(
                     f'{s},{a},{b},{b}\n' for s, a, b in got))
-                r = calibrate.analyse_cap(Path(d), side, mux, plan)
+                r = calibrate.analyse_cap(Path(d), prof, mux, plan)
                 with self.subTest(bucket=bucket, depth=depth):
                     self.assertEqual(r['ok'], ok, r)
                     self.assertTrue(r['ok_rate'], r)

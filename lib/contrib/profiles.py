@@ -137,10 +137,10 @@ class Side:
     def tbf_parent(self):
         return '10:1' if self.reorder_pct else '1:1'
 
-    def build(self, dev, mux_bps, seed=None):
-        """Commands that build this side's tree on dev from nothing."""
-        cmds = [f'tc qdisc del dev {dev} root 2>/dev/null; true',
-                f'tc qdisc add dev {dev} root handle 1: netem {self.netem_args(seed=seed)}']
+    def build(self, dev, mux_bps, seed=None, at='root'):
+        """Commands that build this side's tree on dev from nothing, as its root or under the class at names."""
+        cmds = [f'tc qdisc del dev {dev} {at} 2>/dev/null; true',
+                f'tc qdisc add dev {dev} {at} handle 1: netem {self.netem_args(seed=seed)}']
         if self.reorder_pct:
             cmds.append(f'tc qdisc add dev {dev} parent 1:1 handle 10: netem limit {self.limit} delay 1ms '
                         f'reorder {fmt(self.reorder_pct)}%')
@@ -150,8 +150,8 @@ class Side:
                 cmds.append(f'tc qdisc add dev {dev} parent 20:1 handle 30: fq_codel')
         return cmds
 
-    def change_delay(self, dev, delay_ms, seed=None):
-        return f'tc qdisc change dev {dev} root handle 1: netem {self.netem_args(delay_ms, seed)}'
+    def change_delay(self, dev, delay_ms, seed=None, at='root'):
+        return f'tc qdisc change dev {dev} {at} handle 1: netem {self.netem_args(delay_ms, seed)}'
 
     def change_rate(self, dev, mux_bps, factor):
         return f'tc qdisc change dev {dev} parent {self.tbf_parent()} handle 20: tbf {self.tbf_args(mux_bps, factor)}'

@@ -1,7 +1,8 @@
 """Contribution deployments, suites and scenarios: load and validate.
 
 A contribution deployment names a provider and its nodes: three namespaces (src, wan, dst) on one
-Docker host, or two VMs (src, dst) reached over ssh, each with the address its peer dials; a suite lists
+Docker host, or two VMs (src, dst) reached over ssh, each with the address its peer dials, and optionally
+a third (wan) that routes between them; a suite lists
 lanes, profiles and the parameters to sweep, and may declare file sources (recorded TS files) by name;
 a scenario sets the run shape (length, join window, source mode). Each file is found over the
 MOQBENCH_CONFIG folders, like every other config.
@@ -83,9 +84,13 @@ class Deployment:
         self.region = data.get('region')
 
     def vm_nodes(self, where):
-        """A VM deployment: exactly src and dst, each an ssh host with the IPv4 address its peer dials."""
-        if set(self.nodes) != set(VM_NODES):
-            raise config.ConfigError(f'{where}: a VM deployment lists src and dst nodes only; the path between them is the WAN')
+        """A VM deployment: src and dst, each an ssh host with the IPv4 address its peer dials, and a wan node
+        when a router between them carries the impairment."""
+        if set(self.nodes) - {'wan'} != set(VM_NODES):
+            raise config.ConfigError(f'{where}: a VM deployment lists src and dst nodes, and wan when a router carries '
+                                     'the impairment')
+        if 'wan' in self.nodes and not self.nodes['wan'].get('host'):
+            raise config.ConfigError(f'{where}: node wan needs host, an ssh target')
         for ns in VM_NODES:
             node = self.nodes[ns]
             if not node.get('host'):

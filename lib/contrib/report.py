@@ -29,6 +29,7 @@ import time
 
 from contrib import capture, cpu
 from fabric.report import pct, r3
+import router
 
 SKMEM_DROPS = re.compile(r'skmem:\([^)]*\bd(\d+)\)')
 NS = 1_000_000_000
@@ -695,8 +696,8 @@ def joins_text(j, d):
 def impairment(meta, run):
     """What the emulator applied: per qdisc packets and drops, and outage drops."""
     final = meta.get('emulator_final') or {}
-    devs = {ln['wan_b']: 'fwd' for ln in meta['topology']['links']}
-    devs.update({ln['wan_a']: 'rev' for ln in meta['topology']['links']})
+    devs = {ln['wan_b']: f'fwd{ln["k"]}' for ln in meta['topology']['links']}
+    devs.update({ln['wan_a']: f'rev{ln["k"]}' for ln in meta['topology']['links']})
     out = {}
     by_dev = {}
     for q in final.get('qdisc', []):
@@ -704,7 +705,7 @@ def impairment(meta, run):
         if d:
             by_dev.setdefault(q['dev'], {})[q['handle']] = q
     for dev, qs in sorted(by_dev.items()):
-        name = f'{devs[dev]}{dev[-1]}'
+        name = devs[dev]
         root, cap = qs.get('1:'), qs.get('20:')
         if not root:
             continue
@@ -990,6 +991,13 @@ def clock_sync(meta):
                 disturbed=disturbed)
 
 
+def router_use(meta):
+    """What the router did over a run whose impairment sat on one: its busiest CPU, and what it dropped
+    outside its qdiscs; limited when either could have shaped the result."""
+    start, end = ((meta.get('path') or {}).get(k) or {} for k in ('start', 'end'))
+    return router.usage(start['router'], end['router']) if start.get('router') and end.get('router') else None
+
+
 def analyser(run):
     p = run / 'analyser.log'
     if not p.is_file():
@@ -1064,6 +1072,9 @@ def analyze(run_dir):
     if sync:
         out['clock_sync'] = sync
         out['clock_disturbed'] = out['clock_disturbed'] or sync['disturbed']
+    used = router_use(meta)
+    if used:
+        out['router'] = used
     out['analyser'] = analyser(run)
     if (meta.get('viewers') or {}).get('n'):
         out['viewers'] = viewer_stats(run, meta, w0, w1, out.get('frames'))
@@ -1135,6 +1146,7 @@ def line(s):
     wire_txt = f", wire fwd/rev {w['fwd_ratio']}/{w['rev_ratio']}x src" if w else ''
     flags = f"{'  CLOCK' if s.get('clock_disturbed') else ''}{'  SHORT' if s.get('short_run') else ''}"
     flags += '  EVENTS' if s.get('missed_events') else ''
+    flags += '  ROUTER' if (s.get('router') or {}).get('limited') else ''
     if 'joins' in s:
         d = v.get('lat', v.get('D'))
         return (f"{head} {joins_text(s['joins'], d)}{viewers_text(s.get('viewers'))}{cpu.text(s.get('cpu'))}  "

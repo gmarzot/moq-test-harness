@@ -9,7 +9,8 @@ datagram meets the emulator as its own packet.
 
 VmPaths is the same interface for two VMs: the real path between their addresses is the WAN, each
 direction impaired on its receiver's ingress through an ifb, and the multicast groups looped back on
-a dummy interface on each VM.
+a dummy interface on each VM. RouterPaths puts the impairment on a third VM that routes between them,
+each direction on the leg it leaves by, and leaves the endpoints' offloads alone.
 """
 import ipaddress
 
@@ -86,6 +87,10 @@ class Paths:
             return 'src', '127.0.0.1', self.src_ip()
         return 'dst', self.dst_ip(), '127.0.0.1'
 
+    def captures(self):
+        """[(end, namespace, device)] where each end's packets are captured, per link."""
+        return [[(ns, ns, ln[f'{ns}_if']) for ns in ('src', 'dst')] for ln in self.links]
+
     def qdisc_samplers(self):
         """[(namespace, sampler name, [(side, device)])] for the 100 ms qdisc samplers."""
         return [('wan', 'qdisc-wan', [('fwd', self.fwd_dev[0]), ('rev', self.rev_dev[0])])]
@@ -96,7 +101,8 @@ MC_DEV = 'mbcmc0'
 IFB_PREF = 300
 VM_OFFLOADS = 'gro off lro off ' + OFFLOADS
 OFFLOAD_FLAGS = {'generic-receive-offload': 'gro', 'large-receive-offload': 'lro', 'generic-segmentation-offload': 'gso',
-                 'tcp-segmentation-offload': 'tso', 'tx-udp-segmentation': 'tx-udp-segmentation'}
+                 'tcp-segmentation-offload': 'tso', 'tx-udp-segmentation': 'tx-udp-segmentation',
+                 'rx-udp-gro-forwarding': 'rx-udp-gro-forwarding'}
 
 
 def offload_state(text):
@@ -133,6 +139,12 @@ class VmPaths:
         self.addr = {'src': src_addr, 'dst': dst_addr}
         self.nic = nic
 
+    captures = Paths.captures
+
+    def nics(self, ns):
+        """The interfaces setup_cmds changes on a node."""
+        return [self.nic(ns)]
+
     @property
     def links(self):
         """The one path, keyed as Paths.links: captures on src's interface and on dst's ifb (after
@@ -163,15 +175,18 @@ class VmPaths:
         """Commands on a node (host network namespace) that bring the path to MTU 1500, loop multicast
         back locally and send everything from the peer through the node's ifb."""
         nic, ifb, peer = self.nic(ns), self.ifb(ns), self.addr[self.peer(ns)]
-        return [f'ethtool -K {nic} {VM_OFFLOADS} >/dev/null 2>&1 || true',
-                mtu_cmd(nic),
-                f'ip link add {MC_DEV} type dummy 2>/dev/null || true', f'ip link set {MC_DEV} multicast on up',
-                f'ip addr replace 169.254.79.1/32 dev {MC_DEV}', f'ip route replace {MCAST} dev {MC_DEV}',
+        return [f'ethtool -K {nic} {VM_OFFLOADS} >/dev/null 2>&1 || true', *self.endpoint_cmds(nic),
                 f'ip link add {ifb} type ifb 2>/dev/null || true', f'ip link set {ifb} up',
                 f'tc qdisc add dev {nic} clsact 2>/dev/null || true',
                 f'tc filter del dev {nic} ingress pref {IFB_PREF} 2>/dev/null || true',
                 f'tc filter add dev {nic} ingress pref {IFB_PREF} protocol ip flower src_ip {peer} '
                 f'action mirred egress redirect dev {ifb}']
+
+    @staticmethod
+    def endpoint_cmds(nic):
+        return [mtu_cmd(nic),
+                f'ip link add {MC_DEV} type dummy 2>/dev/null || true', f'ip link set {MC_DEV} multicast on up',
+                f'ip addr replace 169.254.79.1/32 dev {MC_DEV}', f'ip route replace {MCAST} dev {MC_DEV}']
 
     def teardown_cmds(self, nic):
         """Commands that remove everything setup_cmds and the emulator leave on a node, apart from the
@@ -195,5 +210,68 @@ class VmPaths:
 
     def qdisc_samplers(self):
         return [('dst', 'qdisc-wan', [('fwd', FWD_IFB)]), ('src', 'qdisc-rev', [('rev', REV_IFB)])]
+
+
+LANE_ROOT = '100:'
+LANE_BAND = f'{LANE_ROOT}1'
+
+
+class RouterPaths(VmPaths):
+    """src and dst with a router VM between: leg(ns) is the router's interface toward an endpoint. Each leg
+    has a two-band root, so that only packets between src and dst pass the profile's tree and the router's
+    ssh does not."""
+
+    def __init__(self, src_addr, dst_addr, nic, leg):
+        super().__init__(src_addr, dst_addr, nic)
+        self.leg = leg
+
+    @property
+    def fwd_dev(self):
+        return [self.leg('dst')]
+
+    @property
+    def rev_dev(self):
+        return [self.leg('src')]
+
+    @property
+    def links(self):
+        return [dict(k=0, src_if=self.nic('src'), dst_if=self.nic('dst'), wan_a=self.leg('src'), wan_b=self.leg('dst'),
+                     src_ip=self.addr['src'], dst_ip=self.addr['dst'])]
+
+    def nics(self, ns):
+        return [self.leg('src'), self.leg('dst')] if ns == 'wan' else [self.nic(ns)]
+
+    def captures(self):
+        """Both ends on the router: what arrives from src, and what leaves for dst after the tree. The
+        endpoints' own interfaces show send and receive batches instead of packets."""
+        return [[('src', 'wan', self.leg('src')), ('dst', 'wan', self.leg('dst'))]]
+
+    def setup_cmds(self, ns):
+        if ns != 'wan':
+            return self.endpoint_cmds(self.nic(ns))
+        out = []
+        for a, b in (('src', 'dst'), ('dst', 'src')):
+            dev = self.leg(b)
+            out += [f'ethtool -K {dev} {VM_OFFLOADS} >/dev/null 2>&1 || true',
+                    f'ethtool -K {dev} rx-udp-gro-forwarding off >/dev/null 2>&1 || true', mtu_cmd(dev),
+                    f'tc qdisc replace dev {dev} root handle {LANE_ROOT} prio bands 2 priomap {" ".join(["1"] * 16)}',
+                    f'tc filter add dev {dev} parent {LANE_ROOT} protocol ip prio 1 flower src_ip {self.addr[a]} '
+                    f'dst_ip {self.addr[b]} classid {LANE_BAND}']
+        return out
+
+    def lane_cmd(self, nic):
+        """Shell that prints the addresses of the lane whose classes a leg has, if any."""
+        return f"tc filter show dev {nic} parent {LANE_ROOT} 2>/dev/null | awk '$1 ~ /^(src|dst)_ip$/ {{print $2}}'"
+
+    def teardown_cmds(self, nic):
+        """VmPaths' too: a run without a router may have left its ifb on an endpoint."""
+        return [*super().teardown_cmds(nic),
+                f"tc qdisc show dev {nic} | grep -q 'prio {LANE_ROOT} root' && tc qdisc del dev {nic} root"]
+
+    def leftover_cmd(self, nic):
+        return f"tc qdisc show dev {nic} | grep -E 'netem|tbf|fq_codel 30:|prio {LANE_ROOT}'; {super().leftover_cmd(nic)}"
+
+    def qdisc_samplers(self):
+        return [('wan', 'qdisc-wan', [('fwd', self.leg('dst')), ('rev', self.leg('src'))])]
 
 

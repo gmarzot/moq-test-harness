@@ -38,8 +38,12 @@ def provider(dep, dual=False):
 
 def render_vm(dep, nic='<nic>'):
     """{node: commands} up runs in each VM's holder, with the interface shown as nic."""
-    paths = topology.VmPaths(dep.nodes['src']['address'], dep.nodes['dst']['address'], lambda ns: nic)
-    return {ns: paths.setup_cmds(ns) for ns in ('src', 'dst')}
+    ends = dep.nodes['src']['address'], dep.nodes['dst']['address']
+    if 'wan' in dep.nodes:
+        paths = topology.RouterPaths(*ends, lambda ns: nic, lambda ns: f'<leg to {ns}>')
+    else:
+        paths = topology.VmPaths(*ends, lambda ns: nic)
+    return {ns: paths.setup_cmds(ns) for ns in ('src', 'wan', 'dst') if ns in dep.nodes}
 
 
 def stamp():
@@ -73,6 +77,16 @@ def cells(suite, a):
                             yield test, lane, prof, repeat, variant
 
 
+def largest_load(suite, a):
+    """The most any selected run puts on the wire one way, in bits per second: its profile's cap, or twice the
+    stream without one. A file source counts as the largest tier."""
+    top = 0.0
+    for test, _, prof, _, _ in cells(suite, a):
+        mux = sources.TIERS[test.source].mux_bps if test.source in sources.TIERS else max(t.mux_bps for t in sources.TIERS.values())
+        top = max(top, prof.forward.cap_bps(mux) or 2 * profiles.l2_bps(mux))
+    return top
+
+
 def cmd_run(a):
     dep = spec.load_deployment(a.deployment)
     suite = spec.load_suite(a.suite)
@@ -82,11 +96,13 @@ def cmd_run(a):
     root = ROOT / 'results' / 'contrib' / f'{dep.name}-{stamp()}'
     root.mkdir(parents=True, exist_ok=True)
     topo = prov.up()
-    host = dict(calibrate.host_info(prov), topology=topo)
-    (root / 'host.json').write_text(json.dumps(host, indent=1) + '\n')
-    print(f'host: {json.dumps(host)}', flush=True)
     feature_cache, source_cache, summaries, status = {}, {}, [], 0
     try:
+        host = dict(calibrate.host_info(prov), topology=topo)
+        if getattr(prov, 'routed', False):
+            host['router'] = prov.capacity(largest_load(suite, a))
+        (root / 'host.json').write_text(json.dumps(host, indent=1) + '\n')
+        print(f'host: {json.dumps(host)}', flush=True)
         for k, (test, lane, prof, repeat, variant) in enumerate(cells(suite, a), 1):
             scenario = spec.load_scenario(a.scenario or test.scenario)
             if a.seconds:
@@ -121,9 +137,6 @@ def cmd_run(a):
 
 def cmd_calibrate(a):
     dep = spec.load_deployment(a.deployment)
-    if dep.provider != 'docker':
-        raise config.ConfigError(f'{dep.name}: calibration measures one-way delay on one clock; it runs on '
-                                 'a docker deployment')
     prov = provider(dep)
     prov.ids()
     root = ROOT / 'results' / 'contrib' / f'{dep.name}-calibration-{stamp()}'
