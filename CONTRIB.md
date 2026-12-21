@@ -712,7 +712,9 @@ profile (events off) and echoes it back. It reports, against what the profile co
 A profile with a forward cap then gets a second pass over its bottleneck alone, without loss, jitter or
 reordering. A probe at 1.3x the cap must come out at the cap (within 1 %) and wait as long as the full
 queue is deep; under FQ-CoDel that wait is reported, not judged. A burst after an idle second must leave
-at the cap once the bucket is spent. A profile is `OK` when both passes hold.
+at the cap once the bucket is spent. A profile is `OK` when both passes hold. A rate short of the cap with
+the right queue means the host held the emulator up for longer than its bucket lasts: a busy or virtual
+machine.
 
 Calibration runs on a docker deployment only: its one-way delay needs one clock. It also records the
 host's socket buffer limits. `net.core.rmem_max` is global, not per namespace;
