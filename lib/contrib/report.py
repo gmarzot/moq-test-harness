@@ -27,7 +27,7 @@ import statistics
 import sys
 import time
 
-from contrib import capture, cpu
+from contrib import capture, cpu, pktsize
 from fabric.report import pct, r3
 import router
 
@@ -1062,6 +1062,10 @@ def analyze(run_dir):
     w = wire(meta, run, w0, w1, insum.get('first_ns'), (out.get('outputs') or {}).get('raw') or main)
     if w:
         out['wire'] = w
+    sizes = pktsize.packet_sizes(run, meta)
+    if sizes:
+        out['packets'] = sizes
+        out['packets_small'] = pktsize.small(meta, sizes)
     out['protocol'] = protocol_stats(run, meta['lane'])
     out['socket_drops'] = socket_drops(run)
     out['reconnections'] = reconnections(run)
@@ -1147,9 +1151,12 @@ def line(s):
     flags = f"{'  CLOCK' if s.get('clock_disturbed') else ''}{'  SHORT' if s.get('short_run') else ''}"
     flags += '  EVENTS' if s.get('missed_events') else ''
     flags += '  ROUTER' if (s.get('router') or {}).get('limited') else ''
+    flags += '  SMALLPKT' if s.get('packets_small') else ''
+    wire_txt += pktsize.text(s.get('packets'))
     if 'joins' in s:
         d = v.get('lat', v.get('D'))
-        return (f"{head} {joins_text(s['joins'], d)}{viewers_text(s.get('viewers'))}{cpu.text(s.get('cpu'))}  "
+        return (f"{head} {joins_text(s['joins'], d)}{pktsize.text(s.get('packets'))}{viewers_text(s.get('viewers'))}"
+                f"{cpu.text(s.get('cpu'))}  "
                 f"{s['verdict']}{flags}")
     main = None
     if 'outputs' in s:
