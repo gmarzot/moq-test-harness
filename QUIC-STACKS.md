@@ -89,6 +89,9 @@ Each at fixed offered loads below saturation, then at saturation. Run only those
 A driver per stack, server and client, speaking one minimal protocol so that the workload and the client side are
 the same shape for every stack. A stack's own perf tool measures that tool as much as the stack.
 
+The protocol in full, with the transport settings every driver applies, is `stacks/quic/PROTOCOL.md`; the drivers
+are in `stacks/quic/<stack>/`, each with its build script and README.
+
 - **Protocol:** QUIC, ALPN `moq-stack-bench`. The client opens a bidirectional control stream and sends one line of
   JSON: the tracks it wants and their shape. The server then opens one unidirectional stream per group per track and
   writes objects (id, send timestamp, payload) to it, ending the stream with FIN after the group's last object.
