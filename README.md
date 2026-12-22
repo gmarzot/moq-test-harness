@@ -65,6 +65,7 @@ export MOQBENCH_CONFIG=~/my-moqbench-configs
 | `PARITY.md` | What was equalised across relays. Read before comparing relays. |
 | `FABRIC.md` | Relay fabrics: several peered relays on one Docker host, their scenarios, faults and measurements (`moqbench fabric`). |
 | `CONTRIB.md` | Contribution transports: MoQT lanes against SRT and RIST over an emulated WAN, the profiles, taps and metrics (`moqbench contrib`). |
+| `QUIC-STACKS.md` | Grading QUIC implementations for MoQT: viewers per core inside a latency budget, the workloads behind it, network rules and the driver protocol. |
 | `MONITOR.md` | Long-running delivery monitors: subscribers through relays and point-to-point MoQT and SRT lanes on real paths, scored per second, with a dashboard (`moqbench monitor`). |
 
 ## The one rule
