@@ -250,6 +250,7 @@ async fn main(opt: Opt) -> Result<bool> {
     let mut summary = line(&ctx, viewers, &total, cpu(), worst_run, head);
     summary["socket_buffers"] = socket_buffers(buffers.0, buffers.1);
     if !ctx.bulk {
+        summary["worst_viewer_p90"] = (worst_run.0 as f64 / 1000.0).into();
         summary["worst_viewer_p95"] = (worst_run.1 as f64 / 1000.0).into();
         summary["missing_groups"] = total.missing_groups.into();
         summary["negative_delays"] = total.negative_delays.into();
