@@ -56,10 +56,12 @@ Both print the JSON lines of PROTOCOL.md. Notes on the values:
   track index or payload length, a stream that does not start at a group boundary, skips an object, or ends before
   the group's last object); it exits with status 1 on any error or if it received nothing.
 - Client `worst_viewer_p90` and `worst_viewer_p95`: per second, the largest p90 and p95 among the viewers' delays
-  that second; in the summary, the largest of any viewer over its whole connection. `late_500` and `late_200`: each
-  connection keeps its largest delay and counts once, in the second its first delay of 500 ms (200 ms) or more is
-  read; it stays connected. `missing_groups`: per connection and track, groups between the first and last seen that
-  never arrived, counted when the connection ends.
+  that second; in the summary, the largest of any viewer over its whole connection. `late_500` and `late_200`: a
+  connection counts once, when an object arrives 500 ms (200 ms) or more past due or is found missing that long
+  after its due time (checked at each report and when the connection ends); it stays connected. Per track it keeps
+  the lowest object id not yet completed and a window of 4,096 completed ids above it. `missing_groups`: per
+  connection and track, groups between the first and last seen that never arrived, counted when the connection
+  ends.
 
 ## Fanout
 
@@ -98,16 +100,17 @@ viewers from its packet loop, viewer i at i * `--ramp-s` / V.
 ## AF_XDP send path (`--af-xdp`)
 
 A server option of this driver only. It sets `use_af_xdp` in picoquic's packet loop parameters: picoquic opens an
-AF_XDP socket in copy mode for sending, while receiving stays on the UDP socket, and splits each GSO batch into one
-frame per packet. It needs root, or CAP_BPF, CAP_NET_ADMIN and CAP_NET_RAW, to attach picoquic's pass-through XDP
-program and open the socket. Without them, or on an interface that refuses it, picoquic sends with sendmsg as
-usual.
+AF_XDP socket in copy mode on the default route's interface (the driver does not set `dest_if`) and sends through
+it, while receiving stays on the UDP socket; each GSO batch becomes one frame per packet. `--af-xdp` also attaches
+a pass-through XDP program to that interface's receive path, so an on/off comparison measures both. It needs root,
+or CAP_BPF, CAP_NET_ADMIN and CAP_NET_RAW. Without them, or on an interface that refuses it, picoquic sends with
+sendmsg as usual.
 
-- The socket is on the interface of the default route (the driver does not set `dest_if`), bound to the first NIC
-  queue it can take, queue 0 unless another AF_XDP socket holds it; the queue cannot be chosen. Its frames go
-  straight to that queue, past the interface's qdisc.
-- A datagram AF_XDP cannot send goes by sendmsg alone: a loopback destination, a route through another interface,
-  a next hop with no neighbour entry, or a full TX ring. picoquic does not count these.
+- The socket takes the first NIC queue it can bind, queue 0 unless another AF_XDP socket holds it; the queue cannot
+  be chosen. Its frames go straight to that queue, past the interface's qdisc.
+- Datagrams to another interface, to loopback or to a destination without a neighbour entry, and any that meet a
+  full TX ring, go by sendmsg without being counted. `tx_method` reports only what opened at start, so check the
+  kernel's UDP counters (`nstat` UdpOutDatagrams) against the NIC's packet counters to see what AF_XDP carried.
 - The server summary has `af_xdp` under `settings`, and what picoquic reported when its loop started: `tx_method`
   (`AF_XDP copy (GSO as TX batch)` or `sendmsg`) and `tx_method_reason` (interface, queue and XDP mode, or why it
   fell back).

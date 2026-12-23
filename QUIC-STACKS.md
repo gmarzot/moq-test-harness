@@ -13,11 +13,11 @@ and a stack can be fastest there and still be a poor relay transport. Bulk trans
 load below, while every viewer's per-object delay stays inside the budget, divided by the server host's CPU in cores
 at that load.
 
-- **Budget:** no object of a counted viewer arrives 500 ms or more after its due time, the harness's relay bound,
-  from its first object on, joins included. The delay runs from the object's due time to its arrival, the path's
-  one-way delay included, as a player sees it; each run records the path's one-way delay beside its figures. A
-  viewer that gets one is late and does not count; a step passes with zero late viewers (`late_500` = 0) during
-  the whole step. The second figure, at 200 ms, is the highest step with zero `late_200`. p50, p90, p95 and max are
+- **Budget:** no viewer's object arrives 500 ms or more after its due time, or is still missing by then, the
+  harness's relay bound, from the viewer's request on, joins included. The delay runs from the object's due time to
+  its arrival, the path's one-way delay included, as a player sees it; each run records the path's one-way delay
+  beside its figures. A viewer that gets one is late, and a step with any late viewer fails (`late_500`). The second
+  figure, at 200 ms, is the highest step with no viewer late by 200 ms (`late_200`). p50, p90, p95 and max are
   reported at every load step; they are not the pass rule.
 - **Sustained:** the load is held 60 s at the step that is graded, with nothing lost and no viewer failing.
 - **Order of grades:** a stack that fails a run (lost objects, closed connections, a crash) is listed as failed at
@@ -100,7 +100,7 @@ are in `stacks/quic/<stack>/`, each with its build script and README.
   JSON: the tracks it wants and their shape. The server then opens one unidirectional stream per group per track and
   writes objects (id, send timestamp, payload) to it, ending the stream with FIN after the group's last object.
 - **Command line:** `server --port P --cert C --key K --cores N --cc NAME --max-udp-payload B` and
-  `client HOST P --viewers V --tracks SPEC --seconds S --ramp-s S --join-rate R --out FILE`.
+  `client HOST P --viewers V --request JSON --seconds S --ramp-s T --join-rate R --out FILE`.
 - **Output:** one JSON line per second per client process (viewers, objects, streams, handshakes, per-object delay
   percentiles, late viewers, errors) and a summary at the end; the server prints its CPU and the fanout method it
   used.

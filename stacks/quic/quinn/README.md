@@ -8,15 +8,15 @@ Server and client for the stack driver protocol ([`../PROTOCOL.md`](../PROTOCOL.
     ./build.sh        # cargo build --release --locked; prints the binary path
 
 Needs Rust 1.93 or later (`cargo` on `PATH` or in `~/.cargo/bin`). Versions are fixed by `Cargo.toml` and
-`Cargo.lock`: Quinn 0.11.12 with quinn-proto 0.11.19 and quinn-udp 0.5.16 (the workspace of the `quinn-proto-0.11.19`
-tag), rustls 0.23 with the ring provider, tokio 1.52. Release profile with thin LTO; no `target-cpu=native`.
+`Cargo.lock`: quinn 0.11.12, quinn-proto 0.11.19 and quinn-udp 0.5.16 from crates.io, rustls 0.23 with the ring
+provider, tokio 1.52. Release profile with thin LTO; no `target-cpu=native`.
 
 ## Run
 
 One binary, `target/release/quinn-driver`, with the protocol's command lines as subcommands:
 
     quinn-driver server --port P [--cert C --key K] [--cc cubic|newreno|bbr] [--max-udp-payload B] [--cores N] [--seconds S]
-    quinn-driver client HOST P [--viewers V] [--request JSON | --bulk] [--seconds S] [--ramp-s S]
+    quinn-driver client HOST P [--viewers V] [--request JSON | --bulk] [--seconds S] [--ramp-s T]
                        [--join-rate R] [--cc NAME] [--max-udp-payload B] [--out FILE]
 
 - Give `--cert`/`--key` the ECDSA P-256 files shared by all stacks. Without them the server makes a self-signed
@@ -96,9 +96,11 @@ When a connection ends, groups between the first and last seen of each track tha
 `missing_groups`, not as errors, so a late or retransmitted group is not a fault.
 
 Every second the client also reports its process CPU, and each viewer's p90 and p95 delay; the largest of these
-are `worst_viewer_p90` and `worst_viewer_p95`. The summary's are the largest any connection had over its life. Each
-connection keeps its largest delay and counts once in `late_500` (`late_200`), in the second its first delay of
-500 ms (200 ms) or more is read; it is not closed for it. A signal ends the run with a line for the partial second.
+are `worst_viewer_p90` and `worst_viewer_p95`. The summary's are the largest any connection had over its life. A
+connection counts once in `late_500` (`late_200`) when an object arrives 500 ms (200 ms) or more past due or is
+found missing that long after its due time, checked every second and when the connection ends; it is not closed for
+it. Per track it keeps the lowest object id not yet completed and a window of 4,096 completed ids above it. A
+signal ends the run with a line for the partial second.
 The client exits with status 1 after any error or if it received nothing.
 
 A viewer whose connection fails reconnects after 1 s. `--join-rate` closes viewers round-robin, the first half a
