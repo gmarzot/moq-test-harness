@@ -83,7 +83,7 @@ term). `server_time_ns` is the server's CLOCK_REALTIME when it answered.
 ## Bulk mode
 
 The server opens one unidirectional stream and writes bytes of any value to it as fast as the stack takes them (in
-64 KiB writes, or by filling each packet where the stack pulls data), until the client closes the connection. Nothing
+1 MiB writes, or by filling each packet where the stack pulls data), until the client closes the connection. Nothing
 is framed.
 
 ## Client measurements

@@ -54,7 +54,8 @@ any end other than the client's close with code 0. Its `udp_datagrams`, `udp_byt
   error 2 when the lag passes 30 s. So a slow viewer holds at most about 30 s of data on the server. A viewer that
   overflows the channel, which holds 31 s of objects, is closed the same way.
 
-Bulk mode writes one static 64 KiB `Bytes` repeatedly with `write_chunk` on one uni stream.
+Bulk mode writes one static 1 MiB `Bytes` repeatedly with `write_chunk` on one uni stream, the write size of
+quinn's own perf tool.
 
 ## Hot path
 

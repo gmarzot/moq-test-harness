@@ -115,7 +115,7 @@ discovery; check `max_mtu_sent` in its `-F` log before comparing.
 - Send time in an object header is the object's due time on the server's realtime clock (`t0 + i /
   objects_per_s`), so time lost while the server is late is counted in the delay.
 - Streams are served first in, first out; audio and video are not prioritised.
-- Bulk mode fills each packet the stack offers; there is no 64 KiB write unit with this API.
+- Bulk mode fills each packet the stack offers; there is no 1 MiB write unit with this API.
 - At most 16 track shapes in use at once per server process (a shape no viewer uses is dropped) and 4096 bytes per
   request line.
 - Socket buffers larger than the host's `wmem_max` and `rmem_max` are capped by the kernel (`HOST-TUNING.md`).

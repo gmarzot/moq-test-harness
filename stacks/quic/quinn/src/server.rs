@@ -511,7 +511,7 @@ fn fell_behind(conn: &Connection, failed: &AtomicBool) {
 }
 
 async fn bulk(conn: Connection) {
-    static CHUNK: [u8; 64 << 10] = [0; 64 << 10];
+    static CHUNK: [u8; 1 << 20] = [0; 1 << 20];
     let Ok(mut s) = conn.open_uni().await else {
         return;
     };
