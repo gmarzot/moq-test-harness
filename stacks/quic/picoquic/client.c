@@ -75,7 +75,7 @@ typedef struct {
     uint32_t sec_n;
     uint32_t sec_cap;
     drv_vhist_t life; /* delays over the connection */
-    uint64_t req_ns;  /* when the request was written */
+    uint64_t req_ns;  /* when the request went out (1-RTT ready); 0 before */
     front_t* front;   /* per track; NULL in bulk mode */
     int late;         /* 1: counted in late_500, 2: in late_200 */
 } conn_t;
@@ -185,7 +185,6 @@ static void new_conn(worker_t* w, int slot, uint64_t now)
     }
     c->w = w;
     c->slot = slot;
-    c->req_ns = drv_realtime_ns();
     if (!C.is_bulk && (c->front = (front_t*)calloc((size_t)C.req.nb_tracks, sizeof(front_t))) == NULL) {
         count_error(NULL);
         free(c);
@@ -248,7 +247,7 @@ static void front_complete(front_t* f, uint64_t id, uint64_t sent_ns)
  * the deadline is the request time plus one group. */
 static void check_overdue(conn_t* c, uint64_t now_ns)
 {
-    if (c->front == NULL || c->late == 3) {
+    if (c->front == NULL || c->late == 3 || c->req_ns == 0) {
         return;
     }
     for (int i = 0; i < C.req.nb_tracks; i++) {
@@ -491,6 +490,9 @@ static int client_cb(picoquic_cnx_t* cnx, uint64_t stream_id, uint8_t* bytes, si
             c->mtu = drv_packet_size_target(cnx, C.max_payload);
         }
         (void)drv_hold_packet_size(cnx, c->mtu);
+        if (c->req_ns == 0) {
+            c->req_ns = drv_realtime_ns();
+        }
         if (event == picoquic_callback_ready && !c->ready && !c->by_us) {
             c->ready = 1;
             atomic_fetch_add(&C.connected, 1);
