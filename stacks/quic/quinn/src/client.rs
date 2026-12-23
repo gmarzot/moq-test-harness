@@ -191,7 +191,8 @@ async fn main(opt: Opt) -> Result<bool> {
         let leaves = leaves.clone();
         let period = Duration::from_secs_f64(1.0 / opt.join_rate);
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval_at((Instant::now() + period).into(), period);
+            // Half a period in, as in the picoquic client: no replacement falls on a run's end.
+            let mut tick = tokio::time::interval_at((Instant::now() + period / 2).into(), period);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             for k in 0.. {
                 tick.tick().await;

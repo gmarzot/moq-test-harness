@@ -101,8 +101,8 @@ connection keeps its largest delay and counts once in `late_500` (`late_200`), i
 500 ms (200 ms) or more is read; it is not closed for it. A signal ends the run with a line for the partial second.
 The client exits with status 1 after any error or if it received nothing.
 
-A viewer whose connection fails reconnects after 1 s. `--join-rate` closes viewers round-robin and replaces each at
-once with a new connection; a viewer the ramp has not started yet is skipped.
+A viewer whose connection fails reconnects after 1 s. `--join-rate` closes viewers round-robin, the first half a
+period in, and replaces each at once with a new connection; a viewer the ramp has not started yet is skipped.
 
 ## Known limits
 
