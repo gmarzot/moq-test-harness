@@ -13,11 +13,12 @@ and a stack can be fastest there and still be a poor relay transport. Bulk trans
 load below, while every viewer's per-object delay stays inside the budget, divided by the server host's CPU in cores
 at that load.
 
-- **Budget:** no object of a counted viewer arrives 500 ms or more after its due time (over the path's one-way
-  delay), the harness's relay bound, from its first object on, joins included. A viewer that gets one is late and
-  does not count; a step passes with zero late viewers (`late_500` = 0) during the whole step. The second figure, at
-  200 ms, is the highest step with zero `late_200`. p50, p90, p95 and max are reported at every load step; they are
-  not the pass rule.
+- **Budget:** no object of a counted viewer arrives 500 ms or more after its due time, the harness's relay bound,
+  from its first object on, joins included. The delay runs from the object's due time to its arrival, the path's
+  one-way delay included, as a player sees it; each run records the path's one-way delay beside its figures. A
+  viewer that gets one is late and does not count; a step passes with zero late viewers (`late_500` = 0) during
+  the whole step. The second figure, at 200 ms, is the highest step with zero `late_200`. p50, p90, p95 and max are
+  reported at every load step; they are not the pass rule.
 - **Sustained:** the load is held 60 s at the step that is graded, with nothing lost and no viewer failing.
 - **Order of grades:** a stack that fails a run (lost objects, closed connections, a crash) is listed as failed at
   that load, whatever its cost. Among stacks that hold the budget, fewer cores per viewer is better; where two are
@@ -78,9 +79,9 @@ Each at fixed offered loads below saturation, then at saturation. Run only those
   and per handshake.
 - **Idle cost:** CPU with the audience connected and no data flowing, reported with every grade. A stack that polls
   in a loop while waiting looks expensive at low load and cheap at saturation; this figure tells the two apart.
-- **Object delay:** receive time minus the send timestamp in the object, per viewer. Clocks synchronised on every
-  host (chrony, offset under 0.1 ms recorded before and after each run), or the client and server on one host's
-  clock where the topology allows.
+- **Object delay:** receive time minus the send timestamp in the object (its due time), per viewer, the path's
+  one-way delay included. Clocks synchronised on every host (chrony, offset under 0.1 ms recorded before and after
+  each run), or the client and server on one host's clock where the topology allows.
 - **Datagram sizes:** from the server's capture or the stack's own report, as the contribution lab does
   (`packets` in `summary.json`).
 - **Runs:** two rounds per point, interleaved across stacks so a change on the host lands on all of them; a third
