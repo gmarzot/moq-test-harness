@@ -83,7 +83,7 @@ term). `server_time_ns` is the server's CLOCK_REALTIME when it answered.
 ## Bulk mode
 
 The server opens one unidirectional stream and writes bytes of any value to it as fast as the stack takes them (in
-64 KiB writes, or by filling each packet where the stack pulls data), until the client closes the connection. Nothing
+1 MiB writes, or by filling each packet where the stack pulls data), until the client closes the connection. Nothing
 is framed.
 
 ## Client measurements
@@ -94,18 +94,28 @@ is framed.
 
   ```json
   {"t": 12, "viewers": 100, "connected": 100, "objects": 9600, "bytes": 25600000, "streams": 400,
-   "handshakes": 2, "closed": 2, "errors": 0, "cpu_user_s": 0.41, "cpu_sys_s": 0.12,
-   "delay_ms": {"p50": 1.2, "p90": 2.0, "p99": 4.1, "max": 9.0, "worst_viewer_p90": 3.3}}
+   "handshakes": 2, "closed": 2, "errors": 0, "cpu_user_s": 0.41, "cpu_sys_s": 0.12, "late_500": 0, "late_200": 0,
+   "delay_ms": {"p50": 1.2, "p90": 2.0, "p99": 4.1, "max": 9.0, "worst_viewer_p90": 3.3, "worst_viewer_p95": 3.8}}
   ```
 
-  counts are for that second, `worst_viewer_p90` is the largest of the viewers' own p90 that second (the grade reads
-  it), `cpu_user_s` and `cpu_sys_s` are the client process's CPU in that second (a busy client must not pass for a
-  slow server), `streams` counts streams completed (FIN received), `bytes` counts headers and payload, and `delay_ms` covers the objects completed in it
-  (`null` when none were). In bulk mode `objects`, `streams` and `delay_ms` are omitted and `bytes` counts payload
-  received. A negative delay (clocks apart) is recorded as 0 and counted in the summary's `negative_delays`.
+  counts are for that second, `worst_viewer_p90` and `worst_viewer_p95` are the largest of the viewers' own p90 and
+  p95 that second, `cpu_user_s` and `cpu_sys_s` are the client process's CPU in that second (a busy client must not
+  pass for a slow server), `streams` counts streams completed (FIN received), `bytes` counts headers and payload, and
+  `delay_ms` covers the objects completed in it (`null` when none were). In bulk mode `objects`, `streams`,
+  `late_500`, `late_200` and `delay_ms` are omitted and `bytes` counts payload received. A negative delay (clocks
+  apart) is recorded as 0 and counted in the summary's `negative_delays`.
+- **Late viewers:** a connection is late once one of its objects is 500 ms or more past its due time: an object
+  that arrives that late, or one that has not arrived by then, which counts from its due time. Before a track's first
+  object the deadline is the request's send time plus one group of that track (`objects_per_group /
+  objects_per_s`), plus the threshold. The client checks for objects not yet arrived at every per-second line and
+  when a connection ends (churn, stop). `late_500` counts the connections that became late in that second (the
+  grade reads it); `late_200` is the same at 200 ms. A connection counts at most once in each, and a churn
+  replacement is a new connection. The client does not close a late connection. The thresholds are fixed and apply
+  to the delay as measured, the path's one-way delay included.
 - **At the end**, one line with `"summary": true`: `stack` (the client's own), optionally `server_stack` (from the answer), `seconds` (elapsed), the totals, delay percentiles over the
-  whole run, `worst_viewer_p90` over the run, the client's CPU (`cpu_user_s`, `cpu_sys_s`), `socket_buffers`
-  (`{"requested": B, "send": B, "recv": B}`, the sizes obtained), and `missing_groups`: groups that never arrived, judged when each connection ends. A late group is not an
+  whole run, `worst_viewer_p90` and `worst_viewer_p95` over the run (the largest any connection had over its life),
+  `late_500` and `late_200` over the run (distinct connections), the client's CPU (`cpu_user_s`, `cpu_sys_s`),
+  `socket_buffers` (`{"requested": B, "send": B, "recv": B}`, the sizes obtained), and `missing_groups`: groups that never arrived, judged when each connection ends. A late group is not an
   error; only a group still missing at the end is counted, and not as an error. The client exits with status 1 if it
   saw an error or received nothing.
 
@@ -113,8 +123,8 @@ is framed.
 
 ```
 server --port P --cert C --key K [--cc NAME] [--max-udp-payload B] [--cores N] [--seconds S]
-client HOST P [--viewers V] [--request JSON | --bulk] [--seconds S] [--join-rate R] [--cc NAME]
-       [--max-udp-payload B] [--out FILE]
+client HOST P [--viewers V] [--request JSON | --bulk] [--seconds S] [--ramp-s T] [--join-rate R]
+       [--cc NAME] [--max-udp-payload B] [--out FILE]
 ```
 
 - `--cc`: the congestion controller by the stack's own name (`bbr`, `cubic`, ...). Defaults differ between stacks, so
@@ -122,9 +132,15 @@ client HOST P [--viewers V] [--request JSON | --bulk] [--seconds S] [--join-rate
 - `--max-udp-payload`: the largest UDP payload the stack may send, in bytes. Default 1452.
 - `--cores`: how many cores the server may use, in whatever way the stack supports; a driver that supports only one
   says so and refuses more.
-- `--join-rate R`: viewers closed and replaced by new connections per second, spread evenly; each new one makes a
-  full handshake and sends a new request.
+- `--ramp-s T`: the initial `--viewers` connect evenly over the first T seconds, viewer i at i * T / V. Default 5,
+  at most 3600.
+  `--ramp-s 0` connects them all at once, the burst of the session-churn workload (W5).
+- `--join-rate R`: viewers closed and replaced by new connections per second, spread evenly from half a period in
+  (the first at 1 / (2R) seconds); each new one makes a
+  full handshake and sends a new request. A replacement that falls on a viewer the ramp has not started yet is
+  skipped.
 - With no `--seconds`, a server or client runs until SIGINT or SIGTERM.
+- A driver may add options specific to its stack, named in its README.
 - The server prints one JSON line a second: `t`, `viewers`, `objects_written` (objects handed to the stack in full),
   `streams_opened`, `bytes` (accepted by the stack for sending), `handshakes`, `errors` (refusals, lag closes and
   connections ending other than by the client's close with code 0, one per connection), and its process CPU for that

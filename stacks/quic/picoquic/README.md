@@ -30,13 +30,15 @@ ldd build/bin/server | grep -E 'libssl|libcrypto' # paths under OPENSSL_ROOT_DIR
 
 ```
 build/bin/server --port 4433 --cert cert.pem --key key.pem [--cc bbr] [--max-udp-payload 1452] [--seconds S]
-build/bin/client 127.0.0.1 4433 --viewers 10 --seconds 30 --join-rate 1 [--request JSON | --bulk] [--out FILE]
+    [--af-xdp]
+build/bin/client 127.0.0.1 4433 --viewers 10 --seconds 30 --join-rate 1 [--ramp-s 5] [--request JSON | --bulk]
+    [--out FILE]
 ```
 
 Use the shared ECDSA P-256 certificate (PROTOCOL.md). Defaults: `--cc bbr` (picoquic's own tools default to it;
 the library's built-in default is newreno; picoquic's `bbr` is BBRv3-like, `bbr1` is BBRv1), `--max-udp-payload
-1452`, client `--viewers 1` and the two-track request from PROTOCOL.md. Without `--seconds`, both run until SIGINT
-or SIGTERM.
+1452`, client `--viewers 1`, `--ramp-s 5` and the two-track request from PROTOCOL.md. Without `--seconds`, both
+run until SIGINT or SIGTERM.
 
 Both print the JSON lines of PROTOCOL.md. Notes on the values:
 
@@ -53,9 +55,13 @@ Both print the JSON lines of PROTOCOL.md. Notes on the values:
   closed by the peer or the stack, refused requests, reset streams, and objects that break the wire format (wrong
   track index or payload length, a stream that does not start at a group boundary, skips an object, or ends before
   the group's last object); it exits with status 1 on any error or if it received nothing.
-- Client `worst_viewer_p90`: per second, the largest p90 among the viewers' delays that second; in the summary,
-  the largest p90 of any viewer over its whole connection. `missing_groups`: per connection and track, groups
-  between the first and last seen that never arrived, counted when the connection ends.
+- Client `worst_viewer_p90` and `worst_viewer_p95`: per second, the largest p90 and p95 among the viewers' delays
+  that second; in the summary, the largest of any viewer over its whole connection. `late_500` and `late_200`: a
+  connection counts once, when an object arrives 500 ms (200 ms) or more past due or is found missing that long
+  after its due time (checked at each report and when the connection ends); it stays connected. Per track it keeps
+  the lowest object id not yet completed and a window of 4,096 completed ids above it. `missing_groups`: per
+  connection and track, groups between the first and last seen that never arrived, counted when the connection
+  ends.
 
 ## Fanout
 
@@ -72,13 +78,14 @@ connection (picoquic keeps the connection window 64 MiB ahead of what was receiv
 are consumed), 10,000 unidirectional streams, FIFO stream order (picoquic's default priority 9), no Retry and no
 address-validation tokens (cookie mode 0, half-open Retry threshold lifted), 8 MiB socket buffers requested, ACK
 delay and frequency as shipped. The client spreads its viewers over min(16, viewers) worker threads, each with its
-own QUIC context, packet loop and UDP socket; the main thread reports.
+own QUIC context, packet loop and UDP socket; the main thread reports. Each worker connects its share of the initial
+viewers from its packet loop, viewer i at i * `--ramp-s` / V.
 
 ## picoquic APIs on the hot path
 
 - `picoquic_packet_loop_v3`: picoquic's socket loop (UDP GSO, batched receive), one thread. The object clock and the
-  client's per-second and churn timers are `picoquic_packet_loop_time_check`: the loop sleeps until the next object
-  is due, with no busy loop.
+  client's ramp and churn timers are `picoquic_packet_loop_time_check`: the loop sleeps until the next object
+  is due, with no busy loop. A connection made there is sent at once (the loop sends only after its wait).
 - `picoquic_mark_active_stream`, `picoquic_callback_prepare_to_send`, `picoquic_provide_stream_data_buffer`: the
   just-in-time send path, which is also what picoquicdemo's perf server uses. FIN is set with the group's last byte.
 - `picoquic_get_next_local_stream_id`: a stream per group; marking it active creates it.
@@ -89,6 +96,24 @@ own QUIC context, packet loop and UDP socket; the main thread reports.
   when the handshake completes. picoquic drops a path back to 1252 bytes after a timer-based loss and, with
   discovery off, never raises it again, so the driver puts it back before each stream write (one comparison). There
   is no public setter: it is written through `picoquic_internal.h`, as aiopquic also does.
+
+## AF_XDP send path (`--af-xdp`)
+
+A server option of this driver only. It sets `use_af_xdp` in picoquic's packet loop parameters: picoquic opens an
+AF_XDP socket in copy mode on the default route's interface (the driver does not set `dest_if`) and sends through
+it, while receiving stays on the UDP socket; each GSO batch becomes one frame per packet. `--af-xdp` also attaches
+a pass-through XDP program to that interface's receive path, so an on/off comparison measures both. It needs root,
+or CAP_BPF, CAP_NET_ADMIN and CAP_NET_RAW. Without them, or on an interface that refuses it, picoquic sends with
+sendmsg as usual.
+
+- The socket takes the first NIC queue it can bind, queue 0 unless another AF_XDP socket holds it; the queue cannot
+  be chosen. Its frames go straight to that queue, past the interface's qdisc.
+- Datagrams to another interface, to loopback or to a destination without a neighbour entry, and any that meet a
+  full TX ring, go by sendmsg without being counted. `tx_method` reports only what opened at start, so check the
+  kernel's UDP counters (`nstat` UdpOutDatagrams) against the NIC's packet counters to see what AF_XDP carried.
+- The server summary has `af_xdp` under `settings`, and what picoquic reported when its loop started: `tx_method`
+  (`AF_XDP copy (GSO as TX batch)` or `sendmsg`) and `tx_method_reason` (interface, queue and XDP mode, or why it
+  fell back).
 
 ## Validation against picoquicdemo (W1)
 
@@ -115,7 +140,7 @@ discovery; check `max_mtu_sent` in its `-F` log before comparing.
 - Send time in an object header is the object's due time on the server's realtime clock (`t0 + i /
   objects_per_s`), so time lost while the server is late is counted in the delay.
 - Streams are served first in, first out; audio and video are not prioritised.
-- Bulk mode fills each packet the stack offers; there is no 64 KiB write unit with this API.
+- Bulk mode fills each packet the stack offers; there is no 1 MiB write unit with this API.
 - At most 16 track shapes in use at once per server process (a shape no viewer uses is dropped) and 4096 bytes per
   request line.
 - Socket buffers larger than the host's `wmem_max` and `rmem_max` are capped by the kernel (`HOST-TUNING.md`).

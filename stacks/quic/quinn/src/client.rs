@@ -42,6 +42,9 @@ pub struct Opt {
     /// Run time (default: until SIGINT or SIGTERM).
     #[arg(long)]
     seconds: Option<u64>,
+    /// Seconds over which the initial viewers connect, evenly (0: all at once).
+    #[arg(long, default_value_t = 5.0)]
+    ramp_s: f64,
     /// Viewers closed and replaced per second.
     #[arg(long, default_value_t = 0.0)]
     join_rate: f64,
@@ -60,6 +63,8 @@ struct Ctx {
     bulk: bool,
     /// Per track: (objects per group, payload bytes).
     tracks: Vec<(u64, u32)>,
+    /// Per track: objects a second.
+    rates: Vec<f64>,
     connected: AtomicI64,
     stack: OnceLock<String>,
     stop: watch::Receiver<bool>,
@@ -67,17 +72,117 @@ struct Ctx {
     viewers: Mutex<Vec<Arc<Viewer>>>,
 }
 
-/// One connection's group starts and delays.
-#[derive(Default)]
+/// One connection's group starts, delays and lateness.
 struct Viewer {
     /// Per track: the first object id of each group stream seen.
     groups: Mutex<Vec<Vec<u64>>>,
-    /// Delays in the current second, and over the connection's life.
-    delays: Mutex<(Hist, Hist)>,
+    state: Mutex<State>,
     done: AtomicBool,
 }
 
+#[derive(Default)]
+struct State {
+    /// Delays in the current second, and over the connection's life.
+    sec: Hist,
+    life: Hist,
+    fronts: Vec<Frontier>,
+    /// When the request was written.
+    req_ns: u64,
+    /// Counted in late_500, late_200.
+    late: (bool, bool),
+}
+
+impl State {
+    /// Counts the connection late, once per threshold, for a delay in us.
+    fn mark(&mut self, us: i64) -> (u64, u64) {
+        let new = (!self.late.0 && us >= 500_000, !self.late.1 && us >= 200_000);
+        self.late = (self.late.0 || new.0, self.late.1 || new.1);
+        (u64::from(new.0), u64::from(new.1))
+    }
+
+    /// Counts the connection late for an object not yet received, from its due time. Before a
+    /// track's first object the deadline is the request time plus one group.
+    fn overdue(&mut self, now: u64, ctx: &Ctx) -> (u64, u64) {
+        let mut age = i64::MIN;
+        for (f, (&(per_group, _), &rate)) in
+            self.fronts.iter().zip(ctx.tracks.iter().zip(&ctx.rates))
+        {
+            let due = if f.started {
+                f.ref_ns as f64 + (f.next as f64 - f.ref_id as f64) * 1e9 / rate
+            } else {
+                self.req_ns as f64 + per_group as f64 * 1e9 / rate
+            };
+            age = age.max(((now as f64 - due) / 1000.0) as i64);
+        }
+        self.mark(age)
+    }
+}
+
+/// Completed ids kept above a frontier. A gap this wide is already late at up to 8192 objects a
+/// second.
+const WINDOW: u64 = 4096;
+
+/// One track of a connection: the lowest object id not yet completed, and completions above it.
+struct Frontier {
+    started: bool,
+    next: u64,
+    /// First object completed, and its send time: due times follow from them.
+    ref_id: u64,
+    ref_ns: u64,
+    /// By id % WINDOW.
+    done: [u64; (WINDOW / 64) as usize],
+}
+
+impl Default for Frontier {
+    fn default() -> Self {
+        Self {
+            started: false,
+            next: 0,
+            ref_id: 0,
+            ref_ns: 0,
+            done: [0; (WINDOW / 64) as usize],
+        }
+    }
+}
+
+impl Frontier {
+    fn complete(&mut self, id: u64, send_ns: u64) {
+        if !self.started {
+            (self.started, self.next, self.ref_id, self.ref_ns) = (true, id, id, send_ns);
+        }
+        // Beyond the window the frontier stays where it is, stalled.
+        if id < self.next || id - self.next >= WINDOW {
+            return;
+        }
+        let bit = |id: u64| ((id % WINDOW / 64) as usize, 1u64 << (id % 64));
+        let (w, b) = bit(id);
+        self.done[w] |= b;
+        loop {
+            let (w, b) = bit(self.next);
+            if self.done[w] & b == 0 {
+                break;
+            }
+            self.done[w] &= !b;
+            self.next += 1;
+        }
+    }
+}
+
 impl Viewer {
+    fn new(tracks: usize) -> Self {
+        Self {
+            groups: Mutex::new(vec![Vec::new(); tracks]),
+            state: Mutex::new(State {
+                fronts: std::iter::repeat_with(Frontier::default)
+                    .take(tracks)
+                    .collect(),
+                req_ns: now_ns(),
+                ..Default::default()
+            }),
+            done: AtomicBool::new(false),
+        }
+    }
+
     /// Groups between the first and last seen of each track that never arrived.
     fn missing_groups(&self, tracks: &[(u64, u32)]) -> u64 {
         let mut groups = self.groups.lock().unwrap();
@@ -126,6 +231,9 @@ async fn main(opt: Opt) -> Result<bool> {
         .next()
         .context("host has no address")?;
     let viewers = opt.viewers.max(1);
+    if !(0.0..=3600.0).contains(&opt.ramp_s) {
+        bail!("--ramp-s must be 0 to 3600");
+    }
 
     // Viewers spread over 16 UDP sockets, one per viewer below 16.
     let local = match addr {
@@ -158,6 +266,7 @@ async fn main(opt: Opt) -> Result<bool> {
             .iter()
             .map(|t| (t.objects_per_group.max(1), t.payload()))
             .collect(),
+        rates: req.tracks.iter().map(|t| t.objects_per_s).collect(),
         connected: AtomicI64::new(0),
         stack: OnceLock::new(),
         stop,
@@ -165,6 +274,10 @@ async fn main(opt: Opt) -> Result<bool> {
     });
 
     let leaves: Arc<Vec<Notify>> = Arc::new((0..viewers).map(|_| Notify::new()).collect());
+    let start = Instant::now();
+    let ramp = Duration::from_secs_f64(opt.ramp_s);
+    // When initial viewer i connects.
+    let joins_at = move |i: usize| start + ramp.mul_f64(i as f64 / viewers as f64);
     let mut slots = JoinSet::new();
     for i in 0..viewers {
         slots.spawn(slot(
@@ -172,30 +285,35 @@ async fn main(opt: Opt) -> Result<bool> {
             ctx.clone(),
             leaves.clone(),
             i,
+            joins_at(i),
         ));
     }
     if opt.join_rate > 0.0 {
         let leaves = leaves.clone();
         let period = Duration::from_secs_f64(1.0 / opt.join_rate);
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval_at((Instant::now() + period).into(), period);
+            // Half a period in, as in the picoquic client: no replacement falls on a run's end.
+            let mut tick = tokio::time::interval_at((Instant::now() + period / 2).into(), period);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             for k in 0.. {
                 tick.tick().await;
-                leaves[k % leaves.len()].notify_one();
+                let i = k % leaves.len();
+                // A slot not yet started has no viewer to replace.
+                if Instant::now() >= joins_at(i) {
+                    leaves[i].notify_one();
+                }
             }
         });
     }
 
     let mut out = Out::open(opt.out.as_deref())?;
-    let start = Instant::now();
     let mut tick = tokio::time::interval_at(
         (start + Duration::from_secs(1)).into(),
         Duration::from_secs(1),
     );
     let stopped = signalled();
     tokio::pin!(stopped);
-    let (mut total, mut t, mut last_cpu, mut worst_run) = (Counts::default(), 0u64, cpu(), 0);
+    let (mut total, mut t, mut last_cpu, mut worst_run) = (Counts::default(), 0u64, cpu(), (0, 0));
     loop {
         // A signal ends the run with a line for the partial second.
         let last = tokio::select! {
@@ -223,9 +341,12 @@ async fn main(opt: Opt) -> Result<bool> {
         while slots.join_next().await.is_some() {}
     })
     .await;
-    // Only the missing groups of connections closed at the end count after the last line.
+    // Only the missing groups and late viewers of connections closed at the end count after the
+    // last line.
     let mut tail = take();
     total.missing_groups += tail.missing_groups;
+    total.late_500 += tail.late_500;
+    total.late_200 += tail.late_200;
     collect(&ctx, &mut tail, &mut worst_run, true);
 
     let server_stack = ctx.stack.get().cloned().unwrap_or_default();
@@ -234,6 +355,8 @@ async fn main(opt: Opt) -> Result<bool> {
     let mut summary = line(&ctx, viewers, &total, cpu(), worst_run, head);
     summary["socket_buffers"] = socket_buffers(buffers.0, buffers.1);
     if !ctx.bulk {
+        summary["worst_viewer_p90"] = (worst_run.0 as f64 / 1000.0).into();
+        summary["worst_viewer_p95"] = (worst_run.1 as f64 / 1000.0).into();
         summary["missing_groups"] = total.missing_groups.into();
         summary["negative_delays"] = total.negative_delays.into();
     }
@@ -245,27 +368,41 @@ async fn main(opt: Opt) -> Result<bool> {
     Ok(total.errors == 0 && received > 0)
 }
 
-/// Merges each viewer's delays of the second into `c` and returns the worst viewer p90 of the
-/// second. Viewers that ended (all of them when `all`) leave the list and count in `worst_run`.
-fn collect(ctx: &Ctx, c: &mut Counts, worst_run: &mut u64, all: bool) -> u64 {
-    let mut worst = 0;
+/// Merges each viewer's delays of the second into `c` and returns the worst viewer p90 and p95 of
+/// the second. Viewers that ended (all of them when `all`) leave the list and count in `worst_run`.
+fn collect(ctx: &Ctx, c: &mut Counts, worst_run: &mut (u64, u64), all: bool) -> (u64, u64) {
+    let mut worst = (0, 0);
+    let now = now_ns();
     ctx.viewers.lock().unwrap().retain(|v| {
-        let mut d = v.delays.lock().unwrap();
-        if !d.0.is_empty() {
-            worst = worst.max(d.0.quantile(0.9));
-            c.delay.merge(&d.0);
-            d.0 = Hist::default();
+        let mut d = v.state.lock().unwrap();
+        if !d.sec.is_empty() {
+            worst.0 = worst.0.max(d.sec.quantile(0.9));
+            worst.1 = worst.1.max(d.sec.quantile(0.95));
+            c.delay.merge(&d.sec);
+            d.sec = Hist::default();
         }
         let keep = !all && !v.done.load(Relaxed);
-        if !keep && !d.1.is_empty() {
-            *worst_run = (*worst_run).max(d.1.quantile(0.9));
+        if keep {
+            let late = d.overdue(now, ctx);
+            c.late_500 += late.0;
+            c.late_200 += late.1;
+        } else if !d.life.is_empty() {
+            worst_run.0 = worst_run.0.max(d.life.quantile(0.9));
+            worst_run.1 = worst_run.1.max(d.life.quantile(0.95));
         }
         keep
     });
     worst
 }
 
-fn line(ctx: &Ctx, viewers: usize, c: &Counts, cpu: (f64, f64), worst: u64, mut v: Value) -> Value {
+fn line(
+    ctx: &Ctx,
+    viewers: usize,
+    c: &Counts,
+    cpu: (f64, f64),
+    worst: (u64, u64),
+    mut v: Value,
+) -> Value {
     v["viewers"] = viewers.into();
     if v.get("summary").is_none() {
         v["connected"] = ctx.connected.load(Relaxed).into();
@@ -283,14 +420,20 @@ fn line(ctx: &Ctx, viewers: usize, c: &Counts, cpu: (f64, f64), worst: u64, mut 
     v["cpu_user_s"] = round3(cpu.0).into();
     v["cpu_sys_s"] = round3(cpu.1).into();
     if !ctx.bulk {
+        v["late_500"] = c.late_500.into();
+        v["late_200"] = c.late_200.into();
         v["delay_ms"] = c.delay.json(worst);
     }
     v
 }
 
-/// Keeps one viewer connected: reconnects after a churn leave, or after 1 s on an error.
-async fn slot(ep: Endpoint, ctx: Arc<Ctx>, leaves: Arc<Vec<Notify>>, i: usize) {
+/// Keeps one viewer connected from `at`: reconnects after a churn leave, or after 1 s on an error.
+async fn slot(ep: Endpoint, ctx: Arc<Ctx>, leaves: Arc<Vec<Notify>>, i: usize, at: Instant) {
     let mut stop = ctx.stop.clone();
+    tokio::select! {
+        _ = tokio::time::sleep_until(at.into()) => {}
+        _ = stop.changed() => return,
+    }
     while !*stop.borrow() {
         if let Err(e) = viewer(&ep, &ctx, &leaves[i], &mut stop).await {
             if *stop.borrow() {
@@ -323,13 +466,19 @@ impl Drop for Live<'_> {
     }
 }
 
-/// When a connection ends: counts its missing groups and hands its delays to the reporter.
-struct Ended<'a>(&'a Viewer, &'a [(u64, u32)]);
+/// When a connection ends: counts its missing groups and lateness, and hands its delays to the
+/// reporter.
+struct Ended<'a>(&'a Viewer, &'a Ctx);
 
 impl Drop for Ended<'_> {
     fn drop(&mut self) {
-        let missing = self.0.missing_groups(self.1);
-        record(|c| c.missing_groups += missing);
+        let missing = self.0.missing_groups(&self.1.tracks);
+        let late = self.0.state.lock().unwrap().overdue(now_ns(), self.1);
+        record(|c| {
+            c.missing_groups += missing;
+            c.late_500 += late.0;
+            c.late_200 += late.1;
+        });
         self.0.done.store(true, Relaxed);
     }
 }
@@ -346,6 +495,9 @@ async fn viewer(
     record(|c| c.handshakes += 1);
     let _live = Live::new(&ctx.connected);
     let (mut send, mut recv) = conn.open_bi().await?;
+    let v = Arc::new(Viewer::new(ctx.tracks.len()));
+    ctx.viewers.lock().unwrap().push(v.clone());
+    let _ended = Ended(&v, ctx);
     send.write_all(&ctx.line).await?;
     let answer: Value = serde_json::from_slice(&read_line(&mut recv).await?)?;
     if answer["ok"] != true {
@@ -355,12 +507,6 @@ async fn viewer(
     ctx.stack
         .get_or_init(|| answer["stack"].as_str().unwrap_or_default().to_string());
 
-    let v = Arc::new(Viewer {
-        groups: Mutex::new(vec![Vec::new(); ctx.tracks.len()]),
-        ..Default::default()
-    });
-    ctx.viewers.lock().unwrap().push(v.clone());
-    let _ended = Ended(&v, &ctx.tracks);
     let accept = async {
         loop {
             match conn.accept_uni().await {
@@ -412,19 +558,25 @@ async fn read_stream(mut s: RecvStream, ctx: Arc<Ctx>, v: Arc<Viewer>) {
         }
         let ok = bufs[..n].iter().all(|b| p.feed(b, &ctx, &v, &mut delays));
         let negative = std::mem::take(&mut p.negative);
+        let mut late = (0, 0);
+        {
+            let mut d = v.state.lock().unwrap();
+            for &(track, id, send_ns, us) in &delays {
+                d.sec.record(us);
+                d.life.record(us);
+                d.fronts[track].complete(id, send_ns);
+                let new = d.mark(us as i64);
+                late = (late.0 + new.0, late.1 + new.1);
+            }
+        }
         record(|c| {
             c.bytes += bytes as u64;
             c.objects += delays.len() as u64;
             c.negative_delays += negative;
             c.errors += u64::from(!ok);
+            c.late_500 += late.0;
+            c.late_200 += late.1;
         });
-        {
-            let mut d = v.delays.lock().unwrap();
-            for &us in &delays {
-                d.0.record(us);
-                d.1.record(us);
-            }
-        }
         delays.clear();
         if !ok {
             eprintln!("stream {}: malformed object", s.id());
@@ -450,7 +602,14 @@ struct Parser {
 
 impl Parser {
     /// Returns false on a framing error.
-    fn feed(&mut self, mut b: &[u8], ctx: &Ctx, v: &Viewer, delays: &mut Vec<u64>) -> bool {
+    /// Pushes (track, id, send time, delay in us) for each object completed.
+    fn feed(
+        &mut self,
+        mut b: &[u8],
+        ctx: &Ctx,
+        v: &Viewer,
+        delays: &mut Vec<(usize, u64, u64, u64)>,
+    ) -> bool {
         while !b.is_empty() {
             if self.have < 24 {
                 let k = (24 - self.have).min(b.len());
@@ -471,7 +630,8 @@ impl Parser {
             if self.left == 0 {
                 let now = now_ns();
                 self.negative += u64::from(now < self.send_ns);
-                delays.push(now.saturating_sub(self.send_ns) / 1000);
+                let us = now.saturating_sub(self.send_ns) / 1000;
+                delays.push((self.track, self.id, self.send_ns, us));
                 self.have = 0;
                 self.count += 1;
             }

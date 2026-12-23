@@ -7,10 +7,10 @@ publish = false
 description = "Quinn driver for the moq-stack-bench protocol (stacks/quic/PROTOCOL.md)"
 
 [dependencies]
-# Stack under test, pinned to the quinn-0.11.12 tag's workspace versions.
+# Stack under test, pinned; quinn-proto 0.11.19 for the RUSTSEC-2026-0523 and -0524 fixes.
 quinn = "=0.11.12"
-quinn-proto = "=0.11.18"
-quinn-udp = "=0.5.15"
+quinn-proto = "=0.11.19"
+quinn-udp = "=0.5.16"
 rustls = { version = "0.23.5", default-features = false, features = ["std", "ring"] }
 tokio = { version = "1.28", features = ["rt", "rt-multi-thread", "time", "net", "sync", "macros", "signal"] }
 anyhow = "1"

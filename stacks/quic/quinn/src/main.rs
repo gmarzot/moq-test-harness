@@ -26,7 +26,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 pub const ALPN: &[u8] = b"moq-stack-bench";
 pub const STACK: &str = "quinn";
 pub const VERSION: &str = concat!(
-    "quinn 0.11.12 (quinn-proto 0.11.18, quinn-udp 0.5.15, rustls 0.23.40 ring); quinn-driver ",
+    "quinn 0.11.12 (quinn-proto 0.11.19, quinn-udp 0.5.16, rustls 0.23.40 ring); quinn-driver ",
     env!("CARGO_PKG_VERSION"),
     ", release, thin LTO"
 );
@@ -314,15 +314,15 @@ impl Hist {
         self.max
     }
 
-    /// `{"p50", "p90", "p99", "max", "worst_viewer_p90"}` in ms, or null when empty.
-    pub fn json(&self, worst_viewer_p90: u64) -> Value {
+    /// `delay_ms`: p50, p90, p99, max, worst_viewer_p90 and worst_viewer_p95 in ms; null if empty.
+    pub fn json(&self, worst_viewer: (u64, u64)) -> Value {
         if self.n == 0 {
             return Value::Null;
         }
         let ms = |us: u64| us as f64 / 1000.0;
         json!({"p50": ms(self.quantile(0.5)), "p90": ms(self.quantile(0.9)),
                "p99": ms(self.quantile(0.99)), "max": ms(self.max),
-               "worst_viewer_p90": ms(worst_viewer_p90)})
+               "worst_viewer_p90": ms(worst_viewer.0), "worst_viewer_p95": ms(worst_viewer.1)})
     }
 }
 
@@ -342,6 +342,9 @@ pub struct Counts {
     pub below_payload: u64,
     pub negative_delays: u64,
     pub missing_groups: u64,
+    /// Connections whose delay first reached 500 ms, and 200 ms.
+    pub late_500: u64,
+    pub late_200: u64,
     pub delay: Hist,
 }
 
@@ -360,6 +363,8 @@ impl Counts {
         self.below_payload += o.below_payload;
         self.negative_delays += o.negative_delays;
         self.missing_groups += o.missing_groups;
+        self.late_500 += o.late_500;
+        self.late_200 += o.late_200;
         self.delay.merge(&o.delay);
     }
 }

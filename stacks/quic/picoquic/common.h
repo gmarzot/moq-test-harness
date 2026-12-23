@@ -58,8 +58,8 @@ typedef struct {
 
 void drv_hist_add(drv_hist_t* h, uint64_t us);
 void drv_hist_merge(drv_hist_t* dst, const drv_hist_t* src);
-/* Prints the "delay_ms" value: p50, p90, p99, max and worst_viewer_p90 in ms, or null if empty. */
-void drv_hist_print(FILE* f, const drv_hist_t* h, double worst_viewer_p90_ms);
+/* Prints "delay_ms": p50, p90, p99, max, worst_viewer_p90 and worst_viewer_p95 in ms, or null if empty. */
+void drv_hist_print(FILE* f, const drv_hist_t* h, double worst_viewer_p90_ms, double worst_viewer_p95_ms);
 
 /* Compact per-viewer delay histogram: exact below 64 us, then 16 bins per octave (< 4 % error). */
 #define DRV_VHIST_BINS (64 + 32 * 16)
@@ -69,7 +69,8 @@ typedef struct {
 } drv_vhist_t;
 
 void drv_vhist_add(drv_vhist_t* h, uint64_t us);
-double drv_vhist_p90_ms(const drv_vhist_t* h);
+/* Percentile p (0..1) in ms. */
+double drv_vhist_pct_ms(const drv_vhist_t* h, double p);
 
 struct st_picoquic_quic_t;
 struct st_picoquic_cnx_t;
