@@ -688,7 +688,7 @@ class AiomoqtMsfts(AiomoqtLoc):
         """sub_media holds its output D behind live and drops what is late, as SRT does."""
         d = ctx.variant['D']
         cmd = (f'{self.sub_cmd(self.urls(ctx)[1], ctx)} --ts-out udp://{OUT}:{{port}} --ts-playout {d} --deadline {d} '
-               '--arrival-log /out/join-{k}.jsonl --log-level INFO')
+               '--arrival-log /out/join-{k}.jsonl --log-level INFO --log control=debug')
         return joiner(ctx, 'aiomoqt', cmd, dict(AIOPQUIC_GSO='0'))
 
 

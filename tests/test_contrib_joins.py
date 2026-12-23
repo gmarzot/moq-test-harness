@@ -74,6 +74,7 @@ class Setup(unittest.TestCase):
         cmd = shlex.split(lane.joiner(ctx).cmd)[-1]
         self.assertIn(f'sub_media moqt://{SRC}:4433/moq-relay -k --draft 22 -N test/msfts -t 0 --ts-out udp://239.79.0.2:{{port}} '
                       '--ts-playout 300 --deadline 300 --arrival-log /out/join-{k}.jsonl', cmd)
+        self.assertIn('--log-level INFO --log control=debug', cmd)
         self.assertNotIn('--delivery-timeout', cmd)
         self.assertEqual(list(lane.taps(ctx)), ['burst', 'j1', 'j2', 'j3'])
         first, other = lane.viewer_procs(ctx)
@@ -198,8 +199,8 @@ class Case(unittest.TestCase):
         ok = T0 // report.NS + (live * self.STEP + self.OWD) // report.NS
         stamp = time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(ok)) + f'.{(live * self.STEP + self.OWD) % report.NS // MS:03d}'
         (self.run / f'join-{k}.log').write_text(''.join(
-            f'{stamp} INFO : MOQT send: Subscribe(request_id={r}, track_namespace=["a"], track_name="{name}", priority=None)\n'
-            f'{stamp} INFO : MOQT event: control message parsed: SubscribeOk(request_id={r}, track_alias=1, content_exists=1, '
+            f'{stamp} DEBUG: MOQT send: Subscribe(request_id={r}, track_namespace=["a"], track_name="{name}", priority=None)\n'
+            f'{stamp} DEBUG: MOQT event: control message parsed: SubscribeOk(request_id={r}, track_alias=1, content_exists=1, '
             f'largest_group_id={g}, largest_object_id={o}, parameters={{}})\n'
             for r, name, g, o in ((0, 'catalog', 99, 0), (2, 'program-1', group, obj), (4, 'program-1.timeline', group, 0))))
         ev = [dict(event='received', track='program-1', group=live // 25, object=live % 25, src='live',
