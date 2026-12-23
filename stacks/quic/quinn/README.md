@@ -8,8 +8,8 @@ Server and client for the stack driver protocol ([`../PROTOCOL.md`](../PROTOCOL.
     ./build.sh        # cargo build --release --locked; prints the binary path
 
 Needs Rust 1.93 or later (`cargo` on `PATH` or in `~/.cargo/bin`). Versions are fixed by `Cargo.toml` and
-`Cargo.lock`: Quinn 0.11.12 with quinn-proto 0.11.18 and quinn-udp 0.5.15 (the `quinn-0.11.12` tag's workspace),
-rustls 0.23 with the ring provider, tokio 1.52. Release profile with thin LTO; no `target-cpu=native`.
+`Cargo.lock`: Quinn 0.11.12 with quinn-proto 0.11.19 and quinn-udp 0.5.16 (the workspace of the `quinn-proto-0.11.19`
+tag), rustls 0.23 with the ring provider, tokio 1.52. Release profile with thin LTO; no `target-cpu=native`.
 
 ## Run
 

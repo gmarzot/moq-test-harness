@@ -26,7 +26,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 pub const ALPN: &[u8] = b"moq-stack-bench";
 pub const STACK: &str = "quinn";
 pub const VERSION: &str = concat!(
-    "quinn 0.11.12 (quinn-proto 0.11.18, quinn-udp 0.5.15, rustls 0.23.40 ring); quinn-driver ",
+    "quinn 0.11.12 (quinn-proto 0.11.19, quinn-udp 0.5.16, rustls 0.23.40 ring); quinn-driver ",
     env!("CARGO_PKG_VERSION"),
     ", release, thin LTO"
 );
