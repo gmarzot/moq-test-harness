@@ -104,11 +104,14 @@ is framed.
   `delay_ms` covers the objects completed in it (`null` when none were). In bulk mode `objects`, `streams`,
   `late_500`, `late_200` and `delay_ms` are omitted and `bytes` counts payload received. A negative delay (clocks
   apart) is recorded as 0 and counted in the summary's `negative_delays`.
-- **Late viewers:** each connection keeps the largest object delay it has seen, from its first object on. A
-  connection is late once an object's delay is 500 ms or more; `late_500` counts the connections that became late in
-  that second (the grade reads it). `late_200` is the same at 200 ms. A connection counts at most once in each, and a
-  churn replacement is a new connection. The client does not close a late connection. The thresholds are fixed and
-  apply to the delay as measured, the path's one-way delay included.
+- **Late viewers:** a connection is late once one of its objects is 500 ms or more past its due time: an object
+  that arrives that late, or one that has not arrived by then, which counts from its due time. Before a track's first
+  object the deadline is the request's send time plus one group of that track (`objects_per_group /
+  objects_per_s`), plus the threshold. The client checks for objects not yet arrived at every per-second line and
+  when a connection ends (churn, stop). `late_500` counts the connections that became late in that second (the
+  grade reads it); `late_200` is the same at 200 ms. A connection counts at most once in each, and a churn
+  replacement is a new connection. The client does not close a late connection. The thresholds are fixed and apply
+  to the delay as measured, the path's one-way delay included.
 - **At the end**, one line with `"summary": true`: `stack` (the client's own), optionally `server_stack` (from the answer), `seconds` (elapsed), the totals, delay percentiles over the
   whole run, `worst_viewer_p90` and `worst_viewer_p95` over the run (the largest any connection had over its life),
   `late_500` and `late_200` over the run (distinct connections), the client's CPU (`cpu_user_s`, `cpu_sys_s`),
@@ -120,7 +123,7 @@ is framed.
 
 ```
 server --port P --cert C --key K [--cc NAME] [--max-udp-payload B] [--cores N] [--seconds S]
-client HOST P [--viewers V] [--request JSON | --bulk] [--seconds S] [--ramp-s S] [--join-rate R]
+client HOST P [--viewers V] [--request JSON | --bulk] [--seconds S] [--ramp-s T] [--join-rate R]
        [--cc NAME] [--max-udp-payload B] [--out FILE]
 ```
 
@@ -129,9 +132,11 @@ client HOST P [--viewers V] [--request JSON | --bulk] [--seconds S] [--ramp-s S]
 - `--max-udp-payload`: the largest UDP payload the stack may send, in bytes. Default 1452.
 - `--cores`: how many cores the server may use, in whatever way the stack supports; a driver that supports only one
   says so and refuses more.
-- `--ramp-s S`: the initial `--viewers` connect evenly over the first S seconds, viewer i at i * S / V. Default 5.
+- `--ramp-s T`: the initial `--viewers` connect evenly over the first T seconds, viewer i at i * T / V. Default 5,
+  at most 3600.
   `--ramp-s 0` connects them all at once, the burst of the session-churn workload (W5).
-- `--join-rate R`: viewers closed and replaced by new connections per second, spread evenly; each new one makes a
+- `--join-rate R`: viewers closed and replaced by new connections per second, spread evenly from half a period in
+  (the first at 1 / (2R) seconds); each new one makes a
   full handshake and sends a new request. A replacement that falls on a viewer the ramp has not started yet is
   skipped.
 - With no `--seconds`, a server or client runs until SIGINT or SIGTERM.

@@ -27,9 +27,21 @@
 /* Delays at which a connection counts as late, once each. */
 #define LATE_500_US 500000
 #define LATE_200_US 200000
+/* Completed ids kept above a track's frontier. A gap this wide is already late at up to 8192 objects a second. */
+#define FRONT_WINDOW 4096
+#define MAX_RAMP_S 3600
 #define ADD(counter, n) atomic_fetch_add_explicit(&(counter), (n), memory_order_relaxed)
 
 typedef struct st_worker_t worker_t;
+
+/* One track of a connection: the lowest object id not yet completed, and completions above it. */
+typedef struct {
+    int started;
+    uint64_t next;
+    uint64_t ref_id; /* first object completed, and its send time: due times follow from them */
+    uint64_t ref_ns;
+    uint64_t done[FRONT_WINDOW / 64]; /* by id % FRONT_WINDOW */
+} front_t;
 
 /* Receive state of one data stream: the object header being read, then the payload left. */
 typedef struct st_istream_t {
@@ -63,7 +75,9 @@ typedef struct {
     uint32_t sec_n;
     uint32_t sec_cap;
     drv_vhist_t life; /* delays over the connection */
-    uint64_t max_us;  /* largest delay over the connection */
+    uint64_t req_ns;  /* when the request was written */
+    front_t* front;   /* per track; NULL in bulk mode */
+    int late;         /* 1: counted in late_500, 2: in late_200 */
 } conn_t;
 
 struct st_worker_t {
@@ -171,10 +185,17 @@ static void new_conn(worker_t* w, int slot, uint64_t now)
     }
     c->w = w;
     c->slot = slot;
+    c->req_ns = drv_realtime_ns();
+    if (!C.is_bulk && (c->front = (front_t*)calloc((size_t)C.req.nb_tracks, sizeof(front_t))) == NULL) {
+        count_error(NULL);
+        free(c);
+        return;
+    }
     c->cnx = picoquic_create_cnx(w->quic, picoquic_null_connection_id, picoquic_null_connection_id,
         (struct sockaddr*)&C.addr, now, DRV_QUIC_V1, C.sni, DRV_ALPN, 1);
     if (c->cnx == NULL) {
         count_error(NULL);
+        free(c->front);
         free(c);
         return;
     }
@@ -193,6 +214,54 @@ static void new_conn(worker_t* w, int slot, uint64_t now)
     pthread_mutex_unlock(&w->lock);
 }
 
+static void mark_late(conn_t* c, int64_t age_us)
+{
+    if (age_us >= LATE_500_US && !(c->late & 1)) {
+        c->late |= 1;
+        ADD(C.sec.late_500, 1);
+    }
+    if (age_us >= LATE_200_US && !(c->late & 2)) {
+        c->late |= 2;
+        ADD(C.sec.late_200, 1);
+    }
+}
+
+static void front_complete(front_t* f, uint64_t id, uint64_t sent_ns)
+{
+    if (!f->started) {
+        f->started = 1;
+        f->next = f->ref_id = id;
+        f->ref_ns = sent_ns;
+    }
+    /* Beyond the window the frontier stays where it is, stalled. */
+    if (id < f->next || id - f->next >= FRONT_WINDOW) {
+        return;
+    }
+    f->done[(id % FRONT_WINDOW) / 64] |= 1ull << (id % 64);
+    while (f->done[(f->next % FRONT_WINDOW) / 64] & (1ull << (f->next % 64))) {
+        f->done[(f->next % FRONT_WINDOW) / 64] &= ~(1ull << (f->next % 64));
+        f->next++;
+    }
+}
+
+/* Counts a connection late for an object not yet received, from its due time. Before a track's first object
+ * the deadline is the request time plus one group. */
+static void check_overdue(conn_t* c, uint64_t now_ns)
+{
+    if (c->front == NULL || c->late == 3) {
+        return;
+    }
+    for (int i = 0; i < C.req.nb_tracks; i++) {
+        const front_t* f = &c->front[i];
+        const drv_track_spec_t* t = &C.req.tracks[i];
+        double due_ns = f->started ? (double)f->ref_ns + ((double)f->next - (double)f->ref_id) * 1e9 / t->objects_per_s
+                                   : (double)c->req_ns + (double)t->objects_per_group * 1e9 / t->objects_per_s;
+        if ((double)now_ns > due_ns) {
+            mark_late(c, (int64_t)(((double)now_ns - due_ns) / 1000));
+        }
+    }
+}
+
 /* Missing groups and the viewer's p90 and p95, judged when the connection ends. */
 static void conn_end(conn_t* c)
 {
@@ -201,6 +270,7 @@ static void conn_end(conn_t* c)
         return;
     }
     c->ended = 1;
+    check_overdue(c, drv_realtime_ns());
     for (int i = 0; i < C.req.nb_tracks; i++) {
         if (c->g_seen[i] > 0) {
             missing += c->g_max[i] - c->g_min[i] + 1 - c->g_seen[i];
@@ -285,10 +355,14 @@ static void on_answer(conn_t* c, const uint8_t* bytes, size_t len)
     }
 }
 
-static void record_delay(conn_t* c, uint64_t d_us)
+static void record_object(conn_t* c, int track, uint64_t id, uint64_t sent_ns, uint64_t d_us)
 {
     worker_t* w = c->w;
     pthread_mutex_lock(&w->lock);
+    if (track >= 0) {
+        front_complete(&c->front[track], id, sent_ns);
+    }
+    mark_late(c, (int64_t)d_us);
     drv_hist_add(w->hsec, d_us);
     if (c->sec_n == c->sec_cap) {
         uint32_t cap = (c->sec_cap == 0) ? 128 : 2 * c->sec_cap;
@@ -303,15 +377,6 @@ static void record_delay(conn_t* c, uint64_t d_us)
     }
     pthread_mutex_unlock(&w->lock);
     drv_vhist_add(&c->life, d_us);
-    if (d_us > c->max_us) {
-        if (c->max_us < LATE_500_US && d_us >= LATE_500_US) {
-            ADD(C.sec.late_500, 1);
-        }
-        if (c->max_us < LATE_200_US && d_us >= LATE_200_US) {
-            ADD(C.sec.late_200, 1);
-        }
-        c->max_us = d_us;
-    }
 }
 
 /* A stream's first object starts its group; checks the header against the request. */
@@ -391,7 +456,7 @@ static void on_data(conn_t* c, uint64_t stream_id, istream_t* s, const uint8_t* 
             if (now_ns < sent_ns) {
                 ADD(C.negative_delays, 1);
             }
-            record_delay(c, (now_ns > sent_ns) ? (now_ns - sent_ns) / 1000 : 0);
+            record_object(c, s->track, drv_get_be64(s->hdr), sent_ns, (now_ns > sent_ns) ? (now_ns - sent_ns) / 1000 : 0);
             ADD(C.sec.objects, 1);
             s->hdr_len = 0;
         }
@@ -480,6 +545,7 @@ static int client_cb(picoquic_cnx_t* cnx, uint64_t stream_id, uint8_t* bytes, si
             free(s);
         }
         free(c->sec_us);
+        free(c->front);
         free(c);
         picoquic_set_callback(cnx, NULL, NULL);
         break;
@@ -612,6 +678,7 @@ static void report(int t, double cpu_u, double cpu_s)
     FILE* f = C.out;
     double worst = 0;
     double worst95 = 0;
+    uint64_t now_ns = drv_realtime_ns();
     totals_t sec;
 
     memset(C.hsec, 0, sizeof(drv_hist_t));
@@ -622,6 +689,9 @@ static void report(int t, double cpu_u, double cpu_s)
         memset(w->hsec, 0, sizeof(drv_hist_t));
         for (int k = w->index; k < C.nb_viewers; k += C.nb_workers) {
             conn_t* c = C.slots[k];
+            if (c != NULL) {
+                check_overdue(c, now_ns);
+            }
             if (c != NULL && c->sec_n > 0) {
                 double p90, p95;
                 qsort(c->sec_us, c->sec_n, sizeof(uint32_t), cmp_u32);
@@ -658,7 +728,7 @@ static void report(int t, double cpu_u, double cpu_s)
 
 static void usage(void)
 {
-    fprintf(stderr, "usage: client HOST P [--viewers V] [--request JSON | --bulk] [--seconds S] [--ramp-s S]\n"
+    fprintf(stderr, "usage: client HOST P [--viewers V] [--request JSON | --bulk] [--seconds S] [--ramp-s T]\n"
                     "              [--join-rate R] [--cc NAME] [--max-udp-payload B] [--out FILE]\n");
     exit(2);
 }
@@ -727,7 +797,7 @@ int main(int argc, char** argv)
         }
     }
     if (host == NULL || port <= 0 || port > 65535 || C.nb_viewers < 1 || C.nb_viewers > DRV_MAX_CNX / 2 ||
-        seconds < 0 || join_rate < 0 || ramp_s < 0) {
+        seconds < 0 || join_rate < 0 || !(ramp_s >= 0 && ramp_s <= MAX_RAMP_S)) {
         usage();
     }
     if (C.max_payload < 1200 || C.max_payload > PICOQUIC_MAX_PACKET_SIZE) {
