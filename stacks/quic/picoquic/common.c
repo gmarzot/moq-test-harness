@@ -396,15 +396,17 @@ void drv_hist_merge(drv_hist_t* dst, const drv_hist_t* src)
     }
 }
 
-void drv_hist_print(FILE* f, const drv_hist_t* h, double worst_viewer_p90_ms)
+void drv_hist_print(FILE* f, const drv_hist_t* h, double worst_viewer_p90_ms, double worst_viewer_p95_ms)
 {
     if (h->n == 0) {
         fputs("null", f);
         return;
     }
-    fprintf(f, "{\"p50\": %.3f, \"p90\": %.3f, \"p99\": %.3f, \"max\": %.3f, \"worst_viewer_p90\": %.3f}",
+    fprintf(f,
+        "{\"p50\": %.3f, \"p90\": %.3f, \"p99\": %.3f, \"max\": %.3f, \"worst_viewer_p90\": %.3f"
+        ", \"worst_viewer_p95\": %.3f}",
         hist_pct_ms(h, 0.50), hist_pct_ms(h, 0.90), hist_pct_ms(h, 0.99), (double)h->max_us / 1000.0,
-        worst_viewer_p90_ms);
+        worst_viewer_p90_ms, worst_viewer_p95_ms);
 }
 
 void drv_vhist_add(drv_vhist_t* h, uint64_t us)
@@ -425,9 +427,9 @@ void drv_vhist_add(drv_vhist_t* h, uint64_t us)
     h->n++;
 }
 
-double drv_vhist_p90_ms(const drv_vhist_t* h)
+double drv_vhist_pct_ms(const drv_vhist_t* h, double p)
 {
-    uint64_t rank = (uint64_t)ceil(0.9 * (double)h->n);
+    uint64_t rank = (uint64_t)ceil(p * (double)h->n);
     uint64_t sum = 0;
     for (size_t i = 0; i < DRV_VHIST_BINS; i++) {
         sum += h->bins[i];

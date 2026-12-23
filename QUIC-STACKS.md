@@ -13,8 +13,11 @@ and a stack can be fastest there and still be a poor relay transport. Bulk trans
 load below, while every viewer's per-object delay stays inside the budget, divided by the server host's CPU in cores
 at that load.
 
-- **Budget:** the worst viewer's p90 object delay at most 500 ms over the path's one-way delay, the harness's relay
-  bound. Report the same at 200 ms as a second figure, and p50, p90 and max at every load step.
+- **Budget:** no object of a counted viewer arrives 500 ms or more after its due time (over the path's one-way
+  delay), the harness's relay bound, from its first object on, joins included. A viewer that gets one is late and
+  does not count; a step passes with zero late viewers (`late_500` = 0) during the whole step. The second figure, at
+  200 ms, is the highest step with zero `late_200`. p50, p90, p95 and max are reported at every load step; they are
+  not the pass rule.
 - **Sustained:** the load is held 60 s at the step that is graded, with nothing lost and no viewer failing.
 - **Order of grades:** a stack that fails a run (lost objects, closed connections, a crash) is listed as failed at
   that load, whatever its cost. Among stacks that hold the budget, fewer cores per viewer is better; where two are
@@ -33,7 +36,7 @@ One server (the stack under test, as a relay would run it), one or more client h
 | Object | an 8-byte object id, an 8-byte send timestamp, then payload to the object's size | delay measured per object, same framing for every stack |
 | Joins and leaves | 2 % of viewers replaced every 10 s: close, then a new connection and handshake | session churn under load, as on a live relay |
 | Fanout | every viewer gets the same object sequence from the server | the relay pattern; no per-viewer content |
-| Steps | viewers raised in steps of 10 % until the budget is missed, the step below held 60 s | finds the sustained level, not a burst |
+| Steps | viewers raised in steps of 10 % until the budget is missed, the step below held 60 s; a step's viewers connect evenly over its first 5 s | finds the sustained level, not a burst |
 
 A stack's driver may fan out however the stack is meant to be used (one write per viewer, a batch API, a thread per
 core), and says which in its output.
@@ -48,7 +51,7 @@ Each at fixed offered loads below saturation, then at saturation. Run only those
 | W2 | Stream churn: a new stream per group, 1 to 50 a second per track, many tracks per connection | streams a second per core at a fixed byte rate |
 | W3 | Concurrent streams: 10, 100 and 1,000 open at once on one connection | cores per Gb/s against stream count; per-stream delay under loss |
 | W4 | Fanout alone: one object sequence to 10, 100, 1,000 and 3,000 connections at 2 Mb/s | cores per 1,000 viewers; object delay p50, p90 and max across viewers |
-| W5 | Session churn: new connections a second (full handshake, resumed, 0-RTT), one small fetch, close, beside a held audience | handshakes a second per core; time to first byte p50 and p99 |
+| W5 | Session churn: new connections a second (full handshake, resumed, 0-RTT), one small fetch, close, beside a held audience; an audience that connects all at once (`--ramp-s 0`) | handshakes a second per core; time to first byte p50 and p99 |
 | W6 | Many cores: the grade load on 1, 2, 4 and 8 server cores, with the stack's own threading or a process per core | efficiency at N cores against one core |
 | W7 | Bottleneck: W2 and W4 through 1 Gb/s with one round trip and 1 s of buffer, random and bursty loss | object delay p50, p90 and max including repair and head-of-line blocking, beside the router's queue delay |
 
@@ -96,9 +99,10 @@ are in `stacks/quic/<stack>/`, each with its build script and README.
   JSON: the tracks it wants and their shape. The server then opens one unidirectional stream per group per track and
   writes objects (id, send timestamp, payload) to it, ending the stream with FIN after the group's last object.
 - **Command line:** `server --port P --cert C --key K --cores N --cc NAME --max-udp-payload B` and
-  `client HOST P --viewers V --tracks SPEC --seconds S --join-rate R --out FILE`.
+  `client HOST P --viewers V --tracks SPEC --seconds S --ramp-s S --join-rate R --out FILE`.
 - **Output:** one JSON line per second per client process (viewers, objects, streams, handshakes, per-object delay
-  percentiles, errors) and a summary at the end; the server prints its CPU and the fanout method it used.
+  percentiles, late viewers, errors) and a summary at the end; the server prints its CPU and the fanout method it
+  used.
 - **Validation:** before a driver's figures count, its W1 result must be within 5 % of the stack's own perf tool on
   the same path, and the driver's code is reviewed against the stack's documented API by someone who did not write it.
   A driver that misuses an API makes a stack look slow.

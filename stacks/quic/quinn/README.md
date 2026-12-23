@@ -16,13 +16,15 @@ rustls 0.23 with the ring provider, tokio 1.52. Release profile with thin LTO; n
 One binary, `target/release/quinn-driver`, with the protocol's command lines as subcommands:
 
     quinn-driver server --port P [--cert C --key K] [--cc cubic|newreno|bbr] [--max-udp-payload B] [--cores N] [--seconds S]
-    quinn-driver client HOST P [--viewers V] [--request JSON | --bulk] [--seconds S] [--join-rate R]
-                       [--cc NAME] [--max-udp-payload B] [--out FILE]
+    quinn-driver client HOST P [--viewers V] [--request JSON | --bulk] [--seconds S] [--ramp-s S]
+                       [--join-rate R] [--cc NAME] [--max-udp-payload B] [--out FILE]
 
 - Give `--cert`/`--key` the ECDSA P-256 files shared by all stacks. Without them the server makes a self-signed
   ECDSA P-256 certificate.
 - Without `--seconds` either side runs until SIGINT or SIGTERM, then prints its summary.
 - Without `--request` or `--bulk` the client sends the two-track media request from PROTOCOL.md.
+- `--ramp-s` (default 5) spreads the initial viewers' connects evenly over that many seconds; 0 connects them all
+  at once.
 - `--cc` defaults to Quinn's default, `cubic`. `bbr` is Quinn's experimental BBR (a BBRv1 port), so compare stacks
   on `cubic` or `newreno`.
 
@@ -93,13 +95,14 @@ end with FIN after the full group. Each failed check, stream reset or unexpected
 When a connection ends, groups between the first and last seen of each track that never arrived count in
 `missing_groups`, not as errors, so a late or retransmitted group is not a fault.
 
-Every second the client also reports its process CPU, and each viewer's p90 delay; the largest of these is
-`worst_viewer_p90`. The summary's `worst_viewer_p90` is the largest p90 any connection had over its life. A signal
-ends the run with a line for the partial second. The client exits with status 1 after any error or if it received
-nothing.
+Every second the client also reports its process CPU, and each viewer's p90 and p95 delay; the largest of these
+are `worst_viewer_p90` and `worst_viewer_p95`. The summary's are the largest any connection had over its life. Each
+connection keeps its largest delay and counts once in `late_500` (`late_200`), in the second its first delay of
+500 ms (200 ms) or more is read; it is not closed for it. A signal ends the run with a line for the partial second.
+The client exits with status 1 after any error or if it received nothing.
 
 A viewer whose connection fails reconnects after 1 s. `--join-rate` closes viewers round-robin and replaces each at
-once with a new connection.
+once with a new connection; a viewer the ramp has not started yet is skipped.
 
 ## Known limits
 

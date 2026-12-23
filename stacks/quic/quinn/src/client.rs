@@ -2,7 +2,7 @@ use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicI64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed},
         Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
@@ -42,6 +42,9 @@ pub struct Opt {
     /// Run time (default: until SIGINT or SIGTERM).
     #[arg(long)]
     seconds: Option<u64>,
+    /// Seconds over which the initial viewers connect, evenly (0: all at once).
+    #[arg(long, default_value_t = 5.0)]
+    ramp_s: f64,
     /// Viewers closed and replaced per second.
     #[arg(long, default_value_t = 0.0)]
     join_rate: f64,
@@ -74,6 +77,8 @@ struct Viewer {
     groups: Mutex<Vec<Vec<u64>>>,
     /// Delays in the current second, and over the connection's life.
     delays: Mutex<(Hist, Hist)>,
+    /// Largest delay over the connection, in us.
+    max_us: AtomicU64,
     done: AtomicBool,
 }
 
@@ -126,6 +131,9 @@ async fn main(opt: Opt) -> Result<bool> {
         .next()
         .context("host has no address")?;
     let viewers = opt.viewers.max(1);
+    if !(opt.ramp_s >= 0.0 && opt.ramp_s.is_finite()) {
+        bail!("--ramp-s must be 0 or more");
+    }
 
     // Viewers spread over 16 UDP sockets, one per viewer below 16.
     let local = match addr {
@@ -165,6 +173,10 @@ async fn main(opt: Opt) -> Result<bool> {
     });
 
     let leaves: Arc<Vec<Notify>> = Arc::new((0..viewers).map(|_| Notify::new()).collect());
+    let start = Instant::now();
+    let ramp = Duration::from_secs_f64(opt.ramp_s);
+    // When initial viewer i connects.
+    let joins_at = move |i: usize| start + ramp.mul_f64(i as f64 / viewers as f64);
     let mut slots = JoinSet::new();
     for i in 0..viewers {
         slots.spawn(slot(
@@ -172,6 +184,7 @@ async fn main(opt: Opt) -> Result<bool> {
             ctx.clone(),
             leaves.clone(),
             i,
+            joins_at(i),
         ));
     }
     if opt.join_rate > 0.0 {
@@ -182,20 +195,23 @@ async fn main(opt: Opt) -> Result<bool> {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             for k in 0.. {
                 tick.tick().await;
-                leaves[k % leaves.len()].notify_one();
+                let i = k % leaves.len();
+                // A slot not yet started has no viewer to replace.
+                if Instant::now() >= joins_at(i) {
+                    leaves[i].notify_one();
+                }
             }
         });
     }
 
     let mut out = Out::open(opt.out.as_deref())?;
-    let start = Instant::now();
     let mut tick = tokio::time::interval_at(
         (start + Duration::from_secs(1)).into(),
         Duration::from_secs(1),
     );
     let stopped = signalled();
     tokio::pin!(stopped);
-    let (mut total, mut t, mut last_cpu, mut worst_run) = (Counts::default(), 0u64, cpu(), 0);
+    let (mut total, mut t, mut last_cpu, mut worst_run) = (Counts::default(), 0u64, cpu(), (0, 0));
     loop {
         // A signal ends the run with a line for the partial second.
         let last = tokio::select! {
@@ -234,6 +250,7 @@ async fn main(opt: Opt) -> Result<bool> {
     let mut summary = line(&ctx, viewers, &total, cpu(), worst_run, head);
     summary["socket_buffers"] = socket_buffers(buffers.0, buffers.1);
     if !ctx.bulk {
+        summary["worst_viewer_p95"] = (worst_run.1 as f64 / 1000.0).into();
         summary["missing_groups"] = total.missing_groups.into();
         summary["negative_delays"] = total.negative_delays.into();
     }
@@ -245,27 +262,36 @@ async fn main(opt: Opt) -> Result<bool> {
     Ok(total.errors == 0 && received > 0)
 }
 
-/// Merges each viewer's delays of the second into `c` and returns the worst viewer p90 of the
-/// second. Viewers that ended (all of them when `all`) leave the list and count in `worst_run`.
-fn collect(ctx: &Ctx, c: &mut Counts, worst_run: &mut u64, all: bool) -> u64 {
-    let mut worst = 0;
+/// Merges each viewer's delays of the second into `c` and returns the worst viewer p90 and p95 of
+/// the second. Viewers that ended (all of them when `all`) leave the list and count in `worst_run`.
+fn collect(ctx: &Ctx, c: &mut Counts, worst_run: &mut (u64, u64), all: bool) -> (u64, u64) {
+    let mut worst = (0, 0);
     ctx.viewers.lock().unwrap().retain(|v| {
         let mut d = v.delays.lock().unwrap();
         if !d.0.is_empty() {
-            worst = worst.max(d.0.quantile(0.9));
+            worst.0 = worst.0.max(d.0.quantile(0.9));
+            worst.1 = worst.1.max(d.0.quantile(0.95));
             c.delay.merge(&d.0);
             d.0 = Hist::default();
         }
         let keep = !all && !v.done.load(Relaxed);
         if !keep && !d.1.is_empty() {
-            *worst_run = (*worst_run).max(d.1.quantile(0.9));
+            worst_run.0 = worst_run.0.max(d.1.quantile(0.9));
+            worst_run.1 = worst_run.1.max(d.1.quantile(0.95));
         }
         keep
     });
     worst
 }
 
-fn line(ctx: &Ctx, viewers: usize, c: &Counts, cpu: (f64, f64), worst: u64, mut v: Value) -> Value {
+fn line(
+    ctx: &Ctx,
+    viewers: usize,
+    c: &Counts,
+    cpu: (f64, f64),
+    worst: (u64, u64),
+    mut v: Value,
+) -> Value {
     v["viewers"] = viewers.into();
     if v.get("summary").is_none() {
         v["connected"] = ctx.connected.load(Relaxed).into();
@@ -283,14 +309,20 @@ fn line(ctx: &Ctx, viewers: usize, c: &Counts, cpu: (f64, f64), worst: u64, mut 
     v["cpu_user_s"] = round3(cpu.0).into();
     v["cpu_sys_s"] = round3(cpu.1).into();
     if !ctx.bulk {
+        v["late_500"] = c.late_500.into();
+        v["late_200"] = c.late_200.into();
         v["delay_ms"] = c.delay.json(worst);
     }
     v
 }
 
-/// Keeps one viewer connected: reconnects after a churn leave, or after 1 s on an error.
-async fn slot(ep: Endpoint, ctx: Arc<Ctx>, leaves: Arc<Vec<Notify>>, i: usize) {
+/// Keeps one viewer connected from `at`: reconnects after a churn leave, or after 1 s on an error.
+async fn slot(ep: Endpoint, ctx: Arc<Ctx>, leaves: Arc<Vec<Notify>>, i: usize, at: Instant) {
     let mut stop = ctx.stop.clone();
+    tokio::select! {
+        _ = tokio::time::sleep_until(at.into()) => {}
+        _ = stop.changed() => return,
+    }
     while !*stop.borrow() {
         if let Err(e) = viewer(&ep, &ctx, &leaves[i], &mut stop).await {
             if *stop.borrow() {
@@ -423,6 +455,17 @@ async fn read_stream(mut s: RecvStream, ctx: Arc<Ctx>, v: Arc<Viewer>) {
             for &us in &delays {
                 d.0.record(us);
                 d.1.record(us);
+            }
+        }
+        if let Some(&max) = delays.iter().max() {
+            let before = v.max_us.fetch_max(max, Relaxed);
+            let crossed = |limit| u64::from(before < limit && max >= limit);
+            let (late_500, late_200) = (crossed(500_000), crossed(200_000));
+            if late_500 + late_200 > 0 {
+                record(|c| {
+                    c.late_500 += late_500;
+                    c.late_200 += late_200;
+                });
             }
         }
         delays.clear();

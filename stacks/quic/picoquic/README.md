@@ -30,13 +30,14 @@ ldd build/bin/server | grep -E 'libssl|libcrypto' # paths under OPENSSL_ROOT_DIR
 
 ```
 build/bin/server --port 4433 --cert cert.pem --key key.pem [--cc bbr] [--max-udp-payload 1452] [--seconds S]
-build/bin/client 127.0.0.1 4433 --viewers 10 --seconds 30 --join-rate 1 [--request JSON | --bulk] [--out FILE]
+build/bin/client 127.0.0.1 4433 --viewers 10 --seconds 30 --join-rate 1 [--ramp-s 5] [--request JSON | --bulk]
+    [--out FILE]
 ```
 
 Use the shared ECDSA P-256 certificate (PROTOCOL.md). Defaults: `--cc bbr` (picoquic's own tools default to it;
 the library's built-in default is newreno; picoquic's `bbr` is BBRv3-like, `bbr1` is BBRv1), `--max-udp-payload
-1452`, client `--viewers 1` and the two-track request from PROTOCOL.md. Without `--seconds`, both run until SIGINT
-or SIGTERM.
+1452`, client `--viewers 1`, `--ramp-s 5` and the two-track request from PROTOCOL.md. Without `--seconds`, both
+run until SIGINT or SIGTERM.
 
 Both print the JSON lines of PROTOCOL.md. Notes on the values:
 
@@ -53,9 +54,11 @@ Both print the JSON lines of PROTOCOL.md. Notes on the values:
   closed by the peer or the stack, refused requests, reset streams, and objects that break the wire format (wrong
   track index or payload length, a stream that does not start at a group boundary, skips an object, or ends before
   the group's last object); it exits with status 1 on any error or if it received nothing.
-- Client `worst_viewer_p90`: per second, the largest p90 among the viewers' delays that second; in the summary,
-  the largest p90 of any viewer over its whole connection. `missing_groups`: per connection and track, groups
-  between the first and last seen that never arrived, counted when the connection ends.
+- Client `worst_viewer_p90` and `worst_viewer_p95`: per second, the largest p90 and p95 among the viewers' delays
+  that second; in the summary, the largest of any viewer over its whole connection. `late_500` and `late_200`: each
+  connection keeps its largest delay and counts once, in the second its first delay of 500 ms (200 ms) or more is
+  read; it stays connected. `missing_groups`: per connection and track, groups between the first and last seen that
+  never arrived, counted when the connection ends.
 
 ## Fanout
 
@@ -72,13 +75,14 @@ connection (picoquic keeps the connection window 64 MiB ahead of what was receiv
 are consumed), 10,000 unidirectional streams, FIFO stream order (picoquic's default priority 9), no Retry and no
 address-validation tokens (cookie mode 0, half-open Retry threshold lifted), 8 MiB socket buffers requested, ACK
 delay and frequency as shipped. The client spreads its viewers over min(16, viewers) worker threads, each with its
-own QUIC context, packet loop and UDP socket; the main thread reports.
+own QUIC context, packet loop and UDP socket; the main thread reports. Each worker connects its share of the initial
+viewers from its packet loop, viewer i at i * `--ramp-s` / V.
 
 ## picoquic APIs on the hot path
 
 - `picoquic_packet_loop_v3`: picoquic's socket loop (UDP GSO, batched receive), one thread. The object clock and the
-  client's per-second and churn timers are `picoquic_packet_loop_time_check`: the loop sleeps until the next object
-  is due, with no busy loop.
+  client's ramp and churn timers are `picoquic_packet_loop_time_check`: the loop sleeps until the next object
+  is due, with no busy loop. A connection made there is sent at once (the loop sends only after its wait).
 - `picoquic_mark_active_stream`, `picoquic_callback_prepare_to_send`, `picoquic_provide_stream_data_buffer`: the
   just-in-time send path, which is also what picoquicdemo's perf server uses. FIN is set with the group's last byte.
 - `picoquic_get_next_local_stream_id`: a stream per group; marking it active creates it.

@@ -24,6 +24,9 @@
 #define BULK_REQUEST "{\"version\": 1, \"mode\": \"bulk\"}"
 #define MAX_WORKERS 16
 #define DRAIN_US 300000
+/* Delays at which a connection counts as late, once each. */
+#define LATE_500_US 500000
+#define LATE_200_US 200000
 #define ADD(counter, n) atomic_fetch_add_explicit(&(counter), (n), memory_order_relaxed)
 
 typedef struct st_worker_t worker_t;
@@ -60,6 +63,7 @@ typedef struct {
     uint32_t sec_n;
     uint32_t sec_cap;
     drv_vhist_t life; /* delays over the connection */
+    uint64_t max_us;  /* largest delay over the connection */
 } conn_t;
 
 struct st_worker_t {
@@ -69,9 +73,11 @@ struct st_worker_t {
     picoquic_packet_loop_param_t param;
     pthread_mutex_t lock; /* hsec, the worker's slots and their delays, shared with the reporter */
     drv_hist_t* hsec;
+    int next_start;      /* next initial viewer slot this worker connects */
     uint64_t next_churn; /* next churn event this worker handles */
     uint64_t drain_until_us;
     double worst_p90_ms; /* over the connections that ended */
+    double worst_p95_ms;
     drv_cnx_counts_t counts;
     atomic_int finished;
 };
@@ -83,6 +89,8 @@ typedef struct {
     _Atomic uint64_t handshakes;
     _Atomic uint64_t closed;
     _Atomic uint64_t errors;
+    _Atomic uint64_t late_500; /* connections that first reached the threshold */
+    _Atomic uint64_t late_200;
 } counters_t;
 
 typedef struct {
@@ -92,6 +100,8 @@ typedef struct {
     uint64_t handshakes;
     uint64_t closed;
     uint64_t errors;
+    uint64_t late_500;
+    uint64_t late_200;
 } totals_t;
 
 static struct {
@@ -108,6 +118,7 @@ static struct {
     conn_t** slots;
     worker_t workers[MAX_WORKERS];
     uint64_t t0_us;
+    uint64_t ramp_us;  /* initial viewers connect evenly over this */
     uint64_t churn_us; /* interval between replacements, 0 for none */
     atomic_int connected;
     atomic_int stopping;
@@ -182,7 +193,7 @@ static void new_conn(worker_t* w, int slot, uint64_t now)
     pthread_mutex_unlock(&w->lock);
 }
 
-/* Missing groups and the viewer's p90, judged when the connection ends. */
+/* Missing groups and the viewer's p90 and p95, judged when the connection ends. */
 static void conn_end(conn_t* c)
 {
     uint64_t missing = 0;
@@ -196,8 +207,11 @@ static void conn_end(conn_t* c)
         }
     }
     ADD(C.missing_groups, missing);
-    if (c->life.n > 0 && drv_vhist_p90_ms(&c->life) > c->w->worst_p90_ms) {
-        c->w->worst_p90_ms = drv_vhist_p90_ms(&c->life);
+    if (c->life.n > 0) {
+        double p90 = drv_vhist_pct_ms(&c->life, 0.90);
+        double p95 = drv_vhist_pct_ms(&c->life, 0.95);
+        c->w->worst_p90_ms = (p90 > c->w->worst_p90_ms) ? p90 : c->w->worst_p90_ms;
+        c->w->worst_p95_ms = (p95 > c->w->worst_p95_ms) ? p95 : c->w->worst_p95_ms;
     }
 }
 
@@ -289,6 +303,15 @@ static void record_delay(conn_t* c, uint64_t d_us)
     }
     pthread_mutex_unlock(&w->lock);
     drv_vhist_add(&c->life, d_us);
+    if (d_us > c->max_us) {
+        if (c->max_us < LATE_500_US && d_us >= LATE_500_US) {
+            ADD(C.sec.late_500, 1);
+        }
+        if (c->max_us < LATE_200_US && d_us >= LATE_200_US) {
+            ADD(C.sec.late_200, 1);
+        }
+        c->max_us = d_us;
+    }
 }
 
 /* A stream's first object starts its group; checks the header against the request. */
@@ -466,6 +489,11 @@ static int client_cb(picoquic_cnx_t* cnx, uint64_t stream_id, uint8_t* bytes, si
     return 0;
 }
 
+static uint64_t start_time(int slot)
+{
+    return C.t0_us + (uint64_t)slot * C.ramp_us / (uint64_t)C.nb_viewers;
+}
+
 static uint64_t churn_time(uint64_t n)
 {
     return C.t0_us + C.churn_us / 2 + n * C.churn_us;
@@ -485,6 +513,7 @@ static int loop_cb(picoquic_quic_t* quic, picoquic_packet_loop_cb_enum mode, voi
     worker_t* w = (worker_t*)ctx;
     uint64_t now;
     uint64_t next = UINT64_MAX;
+    int made = 0;
 
     if (mode == picoquic_packet_loop_ready) {
         ((picoquic_packet_loop_options_t*)arg)->do_time_check = 1;
@@ -510,20 +539,35 @@ static int loop_cb(picoquic_quic_t* quic, picoquic_packet_loop_cb_enum mode, voi
         w->drain_until_us = now + DRAIN_US;
         next = now;
     }
-    else if (C.churn_us != 0) {
-        while (now >= churn_time(w->next_churn)) {
+    else {
+        while (w->next_start < C.nb_viewers && now >= start_time(w->next_start)) {
+            new_conn(w, w->next_start, now);
+            w->next_start += C.nb_workers;
+            made = 1;
+        }
+        if (w->next_start < C.nb_viewers) {
+            next = start_time(w->next_start);
+        }
+        while (C.churn_us != 0 && now >= churn_time(w->next_churn)) {
             int k = (int)(w->next_churn % (uint64_t)C.nb_viewers);
-            if (C.slots[k] != NULL) {
-                retire_conn(C.slots[k], 1);
+            /* A slot not yet started has no viewer to replace. */
+            if (k < w->next_start) {
+                if (C.slots[k] != NULL) {
+                    retire_conn(C.slots[k], 1);
+                }
+                new_conn(w, k, now);
+                made = 1;
             }
-            new_conn(w, k, now);
             w->next_churn = next_churn_for(w, w->next_churn + 1);
         }
-        next = churn_time(w->next_churn);
+        if (C.churn_us != 0 && churn_time(w->next_churn) < next) {
+            next = churn_time(w->next_churn);
+        }
     }
     if (mode == picoquic_packet_loop_time_check) {
         packet_loop_time_check_arg_t* tc = (packet_loop_time_check_arg_t*)arg;
-        if (next <= now) {
+        /* The loop sends only after its wait: don't hold a new connection's first packet. */
+        if (made || next <= now) {
             tc->delta_t = 0;
         }
         else if (next != UINT64_MAX && (int64_t)(next - now) < tc->delta_t) {
@@ -550,12 +594,16 @@ static totals_t take_second(void)
     sec.handshakes = atomic_exchange(&C.sec.handshakes, 0);
     sec.closed = atomic_exchange(&C.sec.closed, 0);
     sec.errors = atomic_exchange(&C.sec.errors, 0);
+    sec.late_500 = atomic_exchange(&C.sec.late_500, 0);
+    sec.late_200 = atomic_exchange(&C.sec.late_200, 0);
     C.tot.objects += sec.objects;
     C.tot.bytes += sec.bytes;
     C.tot.streams += sec.streams;
     C.tot.handshakes += sec.handshakes;
     C.tot.closed += sec.closed;
     C.tot.errors += sec.errors;
+    C.tot.late_500 += sec.late_500;
+    C.tot.late_200 += sec.late_200;
     return sec;
 }
 
@@ -563,6 +611,7 @@ static void report(int t, double cpu_u, double cpu_s)
 {
     FILE* f = C.out;
     double worst = 0;
+    double worst95 = 0;
     totals_t sec;
 
     memset(C.hsec, 0, sizeof(drv_hist_t));
@@ -574,10 +623,12 @@ static void report(int t, double cpu_u, double cpu_s)
         for (int k = w->index; k < C.nb_viewers; k += C.nb_workers) {
             conn_t* c = C.slots[k];
             if (c != NULL && c->sec_n > 0) {
-                double p90;
+                double p90, p95;
                 qsort(c->sec_us, c->sec_n, sizeof(uint32_t), cmp_u32);
                 p90 = c->sec_us[(c->sec_n * 9 + 9) / 10 - 1] / 1000.0;
+                p95 = c->sec_us[(c->sec_n * 95 + 99) / 100 - 1] / 1000.0;
                 worst = (p90 > worst) ? p90 : worst;
+                worst95 = (p95 > worst95) ? p95 : worst95;
                 c->sec_n = 0;
             }
         }
@@ -597,8 +648,9 @@ static void report(int t, double cpu_u, double cpu_s)
                ", \"cpu_user_s\": %.3f, \"cpu_sys_s\": %.3f",
         sec.handshakes, sec.closed, sec.errors, cpu_u, cpu_s);
     if (!C.is_bulk) {
-        fputs(", \"delay_ms\": ", f);
-        drv_hist_print(f, C.hsec, worst);
+        fprintf(f, ", \"late_500\": %" PRIu64 ", \"late_200\": %" PRIu64 ", \"delay_ms\": ", sec.late_500,
+            sec.late_200);
+        drv_hist_print(f, C.hsec, worst, worst95);
     }
     fputs("}\n", f);
     fflush(f);
@@ -606,8 +658,8 @@ static void report(int t, double cpu_u, double cpu_s)
 
 static void usage(void)
 {
-    fprintf(stderr, "usage: client HOST P [--viewers V] [--request JSON | --bulk] [--seconds S] [--join-rate R]\n"
-                    "              [--cc NAME] [--max-udp-payload B] [--out FILE]\n");
+    fprintf(stderr, "usage: client HOST P [--viewers V] [--request JSON | --bulk] [--seconds S] [--ramp-s S]\n"
+                    "              [--join-rate R] [--cc NAME] [--max-udp-payload B] [--out FILE]\n");
     exit(2);
 }
 
@@ -620,12 +672,14 @@ int main(int argc, char** argv)
     const char* out = NULL;
     double seconds = 0;
     double join_rate = 0;
+    double ramp_s = 5;
     int is_name = 0;
     char err[128];
     uint64_t now, end_us, next_report_us, stop_us;
     double u0 = 0, s0 = 0, u, s;
     int t = 0, ret = 0, loop_status = 0, sndbuf, rcvbuf, nb_pos = 0;
     double worst_run = 0;
+    double worst95_run = 0;
     drv_cnx_counts_t counts = { 0 };
     sigset_t sigs;
     struct sigaction sa;
@@ -644,6 +698,9 @@ int main(int argc, char** argv)
         }
         else if (strcmp(argv[i], "--seconds") == 0) {
             seconds = atof(drv_optarg(argc, argv, &i));
+        }
+        else if (strcmp(argv[i], "--ramp-s") == 0) {
+            ramp_s = atof(drv_optarg(argc, argv, &i));
         }
         else if (strcmp(argv[i], "--join-rate") == 0) {
             join_rate = atof(drv_optarg(argc, argv, &i));
@@ -670,7 +727,7 @@ int main(int argc, char** argv)
         }
     }
     if (host == NULL || port <= 0 || port > 65535 || C.nb_viewers < 1 || C.nb_viewers > DRV_MAX_CNX / 2 ||
-        seconds < 0 || join_rate < 0) {
+        seconds < 0 || join_rate < 0 || ramp_s < 0) {
         usage();
     }
     if (C.max_payload < 1200 || C.max_payload > PICOQUIC_MAX_PACKET_SIZE) {
@@ -717,6 +774,7 @@ int main(int argc, char** argv)
     picoquic_register_all_congestion_control_algorithms();
     now = picoquic_current_time();
     C.t0_us = now;
+    C.ramp_us = (uint64_t)(ramp_s * 1e6);
     if (join_rate > 0) {
         C.churn_us = (uint64_t)(1e6 / join_rate);
     }
@@ -740,11 +798,8 @@ int main(int argc, char** argv)
         pthread_mutex_init(&w->lock, NULL);
         w->param.local_af = C.addr.ss_family;
         w->param.socket_buffer_size = DRV_SOCKET_BUFFER;
+        w->next_start = i;
         w->next_churn = next_churn_for(w, 0);
-    }
-    /* Contexts are not shared yet, so the first connections are made from here. */
-    for (int i = 0; i < C.nb_viewers; i++) {
-        new_conn(&C.workers[i % C.nb_workers], i, now);
     }
 
     sigemptyset(&sigs);
@@ -808,6 +863,7 @@ int main(int argc, char** argv)
         picoquic_free(w->quic);
         drv_hist_merge(C.hall, w->hsec);
         worst_run = (w->worst_p90_ms > worst_run) ? w->worst_p90_ms : worst_run;
+        worst95_run = (w->worst_p95_ms > worst95_run) ? w->worst_p95_ms : worst95_run;
         counts.max_received = (w->counts.max_received > counts.max_received) ? w->counts.max_received
                                                                               : counts.max_received;
     }
@@ -826,10 +882,13 @@ int main(int argc, char** argv)
     fprintf(C.out, ", \"handshakes\": %" PRIu64 ", \"closed\": %" PRIu64 ", \"errors\": %" PRIu64, C.tot.handshakes,
         C.tot.closed, C.tot.errors);
     if (!C.is_bulk) {
-        fputs(", \"delay_ms\": ", C.out);
-        drv_hist_print(C.out, C.hall, worst_run);
-        fprintf(C.out, ", \"worst_viewer_p90\": %.3f, \"negative_delays\": %" PRIu64 ", \"missing_groups\": %" PRIu64,
-            worst_run, atomic_load(&C.negative_delays), atomic_load(&C.missing_groups));
+        fprintf(C.out, ", \"late_500\": %" PRIu64 ", \"late_200\": %" PRIu64 ", \"delay_ms\": ", C.tot.late_500,
+            C.tot.late_200);
+        drv_hist_print(C.out, C.hall, worst_run, worst95_run);
+        fprintf(C.out,
+            ", \"worst_viewer_p90\": %.3f, \"worst_viewer_p95\": %.3f, \"negative_delays\": %" PRIu64
+            ", \"missing_groups\": %" PRIu64,
+            worst_run, worst95_run, atomic_load(&C.negative_delays), atomic_load(&C.missing_groups));
     }
     fprintf(C.out, ", \"cpu_user_s\": %.3f, \"cpu_sys_s\": %.3f, \"socket_buffers\": {\"requested\": %d, \"send\": %d, \"recv\": %d}"
                    ", \"below_payload\": %" PRIu64 ", \"max_packet_received\": %zu, \"loop_status\": %d}\n",
