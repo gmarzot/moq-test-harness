@@ -435,13 +435,13 @@ class Announce(unittest.TestCase):
         self.assertIn('--pub-ns', d['pub-namespace'])
         self.assertNotIn('--pub-ns', d['pub-track'])
         self.assertEqual(arg(d['pub-track'], '-N'), f'{run.ns}/track')
-        self.assertIn('control=info', d['pub-track'])
+        self.assertIn('control=debug', d['pub-track'])
 
     def write(self, folder, late_left=False):
         spec = {'namespace': dict(namespace='fab-x/namespace', track='probe', pub_ns=True),
                 'track': dict(namespace='fab-x/track', track='probe', pub_ns=False)}
         write_meta(folder, announce=spec, scenario={'publisher': 'ingest', 'mode': 'announce'})
-        log(folder / 'pub-namespace.log', [(10.0, 'x INFO MOQT send: PublishNamespace(request_id=1)'),
+        log(folder / 'pub-namespace.log', [(10.0, 'x DEBUG: MOQT send: PublishNamespace(request_id=1)'),
                                            (10.2, "  Published 'fab-x/namespace/probe', waiting for subscriber...")])
         log(folder / 'pub-track.log', [(10.5, "  Published 'fab-x/track/probe', waiting for subscriber...")])
         for n, extra in (('r1', [(10.003, ev('namespace', namespace='fab-x/namespace', via='NAMESPACE')),

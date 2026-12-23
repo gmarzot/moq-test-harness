@@ -185,11 +185,11 @@ class Telemetry(unittest.TestCase):
     def test_fetch_and_media_outcomes(self):
         with tempfile.TemporaryDirectory() as tmp:
             run = Path(tmp)
-            (run / 'fetch-r1.log').write_text('1.0 x INFO: MOQT send: Fetch(request_id=4)\n'
-                                              '1.1 x INFO: MOQT event: control message parsed: FetchOk(request_id=4)\n'
+            (run / 'fetch-r1.log').write_text('1.0 x DEBUG: MOQT send: Fetch(request_id=4)\n'
+                                              '1.1 x DEBUG: MOQT event: control message parsed: FetchOk(request_id=4)\n'
                                               '1.2 x DEBUG: MOQT stream(9): FetchHeader(request_id=4)\n')
-            (run / 'fetch-r3.log').write_text('1.0 x INFO: MOQT send: Fetch(request_id=4)\n'
-                                              '1.1 x INFO: MOQT event: control message parsed: RequestError(code=3)\n')
+            (run / 'fetch-r3.log').write_text('1.0 x DEBUG: MOQT send: Fetch(request_id=4)\n'
+                                              '1.1 x DEBUG: MOQT event: control message parsed: RequestError(code=3)\n')
             self.assertEqual(report.fetched(run, 'fetch-r1')['outcome'], 'ok')
             self.assertTrue(report.fetched(run, 'fetch-r1')['stream'])
             self.assertEqual(report.fetched(run, 'fetch-r3')['outcome'], 'error')

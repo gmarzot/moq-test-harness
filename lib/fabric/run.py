@@ -522,7 +522,7 @@ class Run:
         time.sleep(settle)
         for key, a in self.announce_spec().items():
             self.launch(f'pub-{key}', self.pub_argv(warm, a['pub_ns'], ns=a['namespace'],
-                                                    extra=['--log', 'control=info']))
+                                                    extra=['--log', 'control=debug']))
         time.sleep(warm + gap)
         for n in nodes:
             self.launch(f'late-{n}', self.discover_argv(n, late))
