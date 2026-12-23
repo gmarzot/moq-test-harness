@@ -105,6 +105,8 @@ static struct {
     drv_cnx_counts_t cnx_counts;
     double cpu_u;
     double cpu_s;
+    int tx_method;      /* as picoquic reports it when the loop is ready */
+    char tx_reason[160];
 } S;
 
 static volatile sig_atomic_t stop_flag;
@@ -564,7 +566,10 @@ static void report(void)
 static int loop_cb(picoquic_quic_t* quic, picoquic_packet_loop_cb_enum mode, void* ctx, void* arg)
 {
     if (mode == picoquic_packet_loop_ready) {
+        picoquic_network_thread_ctx_t* thread = (picoquic_network_thread_ctx_t*)ctx;
         ((picoquic_packet_loop_options_t*)arg)->do_time_check = 1;
+        S.tx_method = thread->tx_method;
+        snprintf(S.tx_reason, sizeof(S.tx_reason), "%s", thread->tx_method_reason);
     }
     else if (mode == picoquic_packet_loop_time_check) {
         packet_loop_time_check_arg_t* tc = (packet_loop_time_check_arg_t*)arg;
@@ -607,8 +612,19 @@ static int loop_cb(picoquic_quic_t* quic, picoquic_packet_loop_cb_enum mode, voi
 
 static void usage(void)
 {
-    fprintf(stderr, "usage: server --port P --cert C --key K [--cc NAME] [--max-udp-payload B] [--cores N] [--seconds S]\n");
+    fprintf(stderr, "usage: server --port P --cert C --key K [--cc NAME] [--max-udp-payload B] [--cores N] [--seconds S]\n"
+                    "              [--af-xdp]\n");
     exit(2);
+}
+
+/* JSON string of text, with quotes, backslashes and control characters replaced by '?'. */
+static void print_json_string(const char* text)
+{
+    putchar('"');
+    for (const char* c = text; *c != 0; c++) {
+        putchar((*c == '"' || *c == '\\' || (unsigned char)*c < 0x20) ? '?' : *c);
+    }
+    putchar('"');
 }
 
 int main(int argc, char** argv)
@@ -619,6 +635,7 @@ int main(int argc, char** argv)
     const char* cc = DRV_DEFAULT_CC;
     long cores = 1;
     double seconds = 0;
+    int af_xdp = 0;
     picoquic_packet_loop_param_t param = { 0 };
     picoquic_network_thread_ctx_t thread = { 0 };
     int sndbuf, rcvbuf;
@@ -647,6 +664,9 @@ int main(int argc, char** argv)
         }
         else if (strcmp(argv[i], "--seconds") == 0) {
             seconds = atof(drv_optarg(argc, argv, &i));
+        }
+        else if (strcmp(argv[i], "--af-xdp") == 0) {
+            af_xdp = 1;
         }
         else {
             usage();
@@ -689,9 +709,12 @@ int main(int argc, char** argv)
     param.local_port = (uint16_t)port;
     param.local_af = 0;
     param.socket_buffer_size = DRV_SOCKET_BUFFER;
+    /* picoquic's AF_XDP send path; sendmsg where it cannot open or send. */
+    param.use_af_xdp = af_xdp;
     thread.quic = S.quic;
     thread.param = &param;
     thread.loop_callback = loop_cb;
+    thread.loop_callback_ctx = &thread;
     (void)picoquic_packet_loop_v3((void*)&thread);
 
     /* Freeing the context closes the remaining connections, which adds their packet counts. */
@@ -701,15 +724,21 @@ int main(int argc, char** argv)
     printf("{\"summary\": true, \"stack\": \"picoquic\", \"version\": \"picoquic %s; %s\", \"fanout\": \"%s\""
            ", \"seconds\": %.3f, \"objects_written\": %" PRIu64 ", \"streams_opened\": %" PRIu64 ", \"bytes\": %" PRIu64
            ", \"handshakes\": %" PRIu64 ", \"errors\": %" PRIu64 ", \"cpu_user_s\": %.3f, \"cpu_sys_s\": %.3f"
-           ", \"settings\": {\"port\": %d, \"cc\": \"%s\", \"max_udp_payload\": %zu, \"cores\": %ld, \"seconds\": %g}"
+           ", \"settings\": {\"port\": %d, \"cc\": \"%s\", \"max_udp_payload\": %zu, \"cores\": %ld, \"seconds\": %g"
+           ", \"af_xdp\": %s}"
            ", \"socket_buffers\": {\"requested\": %d, \"send\": %d, \"recv\": %d}, \"below_payload\": %" PRIu64
            ", \"udp_datagrams\": %" PRIu64 ", \"udp_bytes\": %" PRIu64 ", \"lost_packets\": %" PRIu64
-           ", \"udp_max_payload_sent\": %zu, \"loop_status\": %d}\n",
+           ", \"udp_max_payload_sent\": %zu, \"loop_status\": %d, \"tx_method\": ",
         PICOQUIC_VERSION, DRV_BUILD, FANOUT, (double)(picoquic_current_time() - S.t0_us) / 1e6,
         S.tot.objects + S.sec.objects, S.tot.streams + S.sec.streams, S.tot.bytes + S.sec.bytes,
         S.tot.handshakes + S.sec.handshakes, S.tot.errors + S.sec.errors, u, s,
-        port, cc, S.max_payload, cores, seconds, DRV_SOCKET_BUFFER, sndbuf, rcvbuf, S.below_payload,
-        S.cnx_counts.datagrams, S.cnx_counts.bytes, S.cnx_counts.lost, S.cnx_counts.max_sent, thread.return_code);
+        port, cc, S.max_payload, cores, seconds, af_xdp ? "true" : "false", DRV_SOCKET_BUFFER, sndbuf, rcvbuf,
+        S.below_payload, S.cnx_counts.datagrams, S.cnx_counts.bytes, S.cnx_counts.lost, S.cnx_counts.max_sent,
+        thread.return_code);
+    print_json_string(picoquic_tx_method_to_string(S.tx_method));
+    fputs(", \"tx_method_reason\": ", stdout);
+    print_json_string(S.tx_reason);
+    fputs("}\n", stdout);
     fflush(stdout);
     return (thread.return_code == 0) ? 0 : 1;
 }

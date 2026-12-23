@@ -135,6 +135,7 @@ client HOST P [--viewers V] [--request JSON | --bulk] [--seconds S] [--ramp-s S]
   full handshake and sends a new request. A replacement that falls on a viewer the ramp has not started yet is
   skipped.
 - With no `--seconds`, a server or client runs until SIGINT or SIGTERM.
+- A driver may add options specific to its stack, named in its README.
 - The server prints one JSON line a second: `t`, `viewers`, `objects_written` (objects handed to the stack in full),
   `streams_opened`, `bytes` (accepted by the stack for sending), `handshakes`, `errors` (refusals, lag closes and
   connections ending other than by the client's close with code 0, one per connection), and its process CPU for that

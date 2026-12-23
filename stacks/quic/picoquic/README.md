@@ -30,6 +30,7 @@ ldd build/bin/server | grep -E 'libssl|libcrypto' # paths under OPENSSL_ROOT_DIR
 
 ```
 build/bin/server --port 4433 --cert cert.pem --key key.pem [--cc bbr] [--max-udp-payload 1452] [--seconds S]
+    [--af-xdp]
 build/bin/client 127.0.0.1 4433 --viewers 10 --seconds 30 --join-rate 1 [--ramp-s 5] [--request JSON | --bulk]
     [--out FILE]
 ```
@@ -93,6 +94,23 @@ viewers from its packet loop, viewer i at i * `--ramp-s` / V.
   when the handshake completes. picoquic drops a path back to 1252 bytes after a timer-based loss and, with
   discovery off, never raises it again, so the driver puts it back before each stream write (one comparison). There
   is no public setter: it is written through `picoquic_internal.h`, as aiopquic also does.
+
+## AF_XDP send path (`--af-xdp`)
+
+A server option of this driver only. It sets `use_af_xdp` in picoquic's packet loop parameters: picoquic opens an
+AF_XDP socket in copy mode for sending, while receiving stays on the UDP socket, and splits each GSO batch into one
+frame per packet. It needs root, or CAP_BPF, CAP_NET_ADMIN and CAP_NET_RAW, to attach picoquic's pass-through XDP
+program and open the socket. Without them, or on an interface that refuses it, picoquic sends with sendmsg as
+usual.
+
+- The socket is on the interface of the default route (the driver does not set `dest_if`), bound to the first NIC
+  queue it can take, queue 0 unless another AF_XDP socket holds it; the queue cannot be chosen. Its frames go
+  straight to that queue, past the interface's qdisc.
+- A datagram AF_XDP cannot send goes by sendmsg alone: a loopback destination, a route through another interface,
+  a next hop with no neighbour entry, or a full TX ring. picoquic does not count these.
+- The server summary has `af_xdp` under `settings`, and what picoquic reported when its loop started: `tx_method`
+  (`AF_XDP copy (GSO as TX batch)` or `sendmsg`) and `tx_method_reason` (interface, queue and XDP mode, or why it
+  fell back).
 
 ## Validation against picoquicdemo (W1)
 
