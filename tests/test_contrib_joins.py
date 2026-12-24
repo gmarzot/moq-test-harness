@@ -33,6 +33,16 @@ def make_test(**over):
     return spec.Test(data, 'test', {})
 
 
+class ReceiveTags(unittest.TestCase):
+    def test_subscribe_ok_reads_the_old_and_new_receive_tags(self):
+        for tag in ('MOQT event: control message parsed:', 'MOQT recv:'):
+            log = ('2026-12-24 10:00:00.100 DEBUG: MOQT send: Subscribe(request_id=2, track_namespace=["a"], '
+                   'track_name="program-1", priority=None)\n'
+                   f'2026-12-24 10:00:00.250 DEBUG: {tag} SubscribeOk(request_id=2, track_alias=1, content_exists=1, '
+                   'largest_group_id=7, largest_object_id=3, parameters={})\n')
+            self.assertEqual(report.subscribe_ok(log, 'program-1')[1:], (7, 3), tag)
+
+
 class Setup(unittest.TestCase):
     def test_off_by_default_and_rejects(self):
         self.assertFalse(spec.Test(dict(type='contribution', lanes=['srt'], profiles=['lan']), 't', {}).joins)

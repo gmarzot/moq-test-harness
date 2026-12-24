@@ -18,7 +18,7 @@ import telemetry
 
 SEND = re.compile(r'TRACE: MOQT send: object (\d+)\.(\d+) alias=\d+ (\d+) bytes')
 RECV = re.compile(r'TRACE: MOQT stream\(\d+\): object (\d+)\.(\d+) alias=\d+ \d+ bytes status=(\S+)')
-DGRAM = re.compile(r'TRACE: MOQT event: (?:d\d+ )?ObjectDatagram: (\d+)\.(\d+) size: \d+ bytes(?: status: (\S+))?')
+DGRAM = re.compile(r'TRACE: MOQT (?:event|recv): (?:d\d+ )?ObjectDatagram: (\d+)\.(\d+) size: \d+ bytes(?: status: (\S+))?')
 NORMAL = {None, '0', 'None', 'NORMAL', 'ObjectStatus.NORMAL'}
 SIZED = re.compile(r'TRACE: MOQT stream\(\d+\): object \d+\.\d+ alias=\d+ (\d+) bytes status=(\S+)')
 SUMMARY = {

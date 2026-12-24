@@ -209,7 +209,7 @@ class FollowUps(unittest.TestCase):
                                          '1.1 x TRACE: MOQT send: object 0.1 alias=0 1000 bytes (datagram)\n')
             self.assertEqual(set(report.sends(run / 'pub.log')), {(0, 0), (0, 1)})
             (run / 'sub-moqx-b.log').write_text('1.2 x TRACE: MOQT event: d18 ObjectDatagram: 0.1 size: 1013 bytes status: 0\n'
-                                                '1.3 x TRACE: MOQT event: d18 ObjectDatagram: 0.1 size: 1013 bytes status: 0\n')
+                                                '1.3 x TRACE: MOQT recv: d18 ObjectDatagram: 0.1 size: 1013 bytes status: 0\n')
             self.assertEqual(report.subscriber(run / 'sub-moqx-b.log')['arrivals'], [(1.2, 0, 1), (1.3, 0, 1)])
             self.assertEqual(report.phase(report.sends(run / 'pub.log'), 1.05, 30), 'object 1 of 30 (group 0)')
             bench = {'role': 'sub', 'sub': {'node': {'id': 'x'}, 'nodes': [{'contact': 'moqx-b', 'path': []}],

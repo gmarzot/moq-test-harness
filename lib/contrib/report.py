@@ -518,7 +518,7 @@ def spread(values):
 def subscribe_ok(log, track):
     """(time ns, group, object) of the Largest Object in sub_media's SUBSCRIBE_OK for a track, or None."""
     ask = re.search(rf'send: Subscribe\(request_id=(\d+),.* track_name="{re.escape(track)}"', log)
-    ok = ask and re.search(rf'^(\S+ [\d:]+)\.(\d+) .*parsed: SubscribeOk\(request_id={ask[1]},.*content_exists=1, '
+    ok = ask and re.search(rf'^(\S+ [\d:]+)\.(\d+) .*(?:parsed|MOQT recv): SubscribeOk\(request_id={ask[1]},.*content_exists=1, '
                            r'largest_group_id=(\d+), largest_object_id=(\d+)', log, re.M)
     if not ok:
         return None
