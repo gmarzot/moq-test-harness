@@ -167,7 +167,7 @@ class SpecTest(unittest.TestCase):
         self.assertIn('ip 127.0.0.1:5000', tx['source'])
         self.assertIn('--fetch-history', tx['moqt-tuned-120'])
         self.assertNotIn('--fetch-history', tx['moqt'])
-        self.assertIn('--deadline 120 --delivery-timeout 120', deploy.rx_lane_script(mon, 3, mon.lanes[3], '/home/u'))
+        self.assertIn('--playout-deadline 120 --delivery-timeout 120', deploy.rx_lane_script(mon, 3, mon.lanes[3], '/home/u'))
         files, units = deploy.receiver_files(mon, '/home/u', 'u')
         self.assertIn('moqmon-bakeoff-rx-ha-merge-500.service', units)
         self.assertEqual(json.loads(files['monitor.json'])['budgets'], [120, 500])
@@ -370,7 +370,7 @@ class ScriptTest(unittest.TestCase):
         self.assertIn('--msfts-packets 348 --msfts-subgroup-ms 100 --timestamp-mapping --fetch-history ', tx['pub'])
         self.assertIn('/srv/p2p/bin/clock.py busy --cmd \'~/busy.sh --why\' --to 192.0.2.10:4449\n', tx['busy'])
         rx = deploy.rx_lane_script(mon, 2, mon.lanes[2], '/home/u')
-        self.assertIn('--repair 500 --deadline 500 --delivery-timeout 500 --log-level warning', rx)
+        self.assertIn('--repair 500 --playout-deadline 500 --delivery-timeout 500 --log-level warning', rx)
         self.assertNotIn('arrival', rx)
         ha = deploy.rx_lane_script(mon, 5, mon.lanes[5], '/home/u')
         self.assertIn('--ha failover --ts-out udp://127.0.0.1:6050 --analyze -i 1 --report - -t 0 --repair 500 '

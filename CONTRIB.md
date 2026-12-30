@@ -110,7 +110,7 @@ path is the impaired one. `suites/example-joins.toml` is an example.
 - When the window opens, one viewer joins every 6.05 s until it closes, so each join falls 50 ms later in a 1 s
   group. Each is stopped with SIGTERM after 4.8 s, and killed 1.2 s later if it is still running. The first 4 s
   from its first datagram are scored.
-- **MoQT:** `sub_media --ts-playout D --deadline D` holds its output D behind live and drops what is late, as
+- **MoQT:** `sub_media --ts-playout D --playout-deadline D` holds its output D behind live and drops what is late, as
   SRT does. It asks for the open group from its start: by a joining FETCH on draft 18, a fill on draft 22.
 - **SRT:** the sender listens and the viewer calls it, latency D. It starts where the stream is. One sender
   serves one viewer.
