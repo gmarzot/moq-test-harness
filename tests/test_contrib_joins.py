@@ -83,7 +83,7 @@ class Setup(unittest.TestCase):
         self.assertTrue(lane.procs(alone)[0].cmd.endswith(' --pause-after 0.5'))
         cmd = shlex.split(lane.joiner(ctx).cmd)[-1]
         self.assertIn(f'sub_media moqt://{SRC}:4433/moq-relay -k --draft 22 -N test/msfts -t 0 --ts-out udp://239.79.0.2:{{port}} '
-                      '--ts-playout 300 --deadline 300 --arrival-log /out/join-{k}.jsonl', cmd)
+                      '--ts-playout 300 --playout-deadline 300 --arrival-log /out/join-{k}.jsonl', cmd)
         self.assertIn('--log-level INFO --log control=debug', cmd)
         self.assertNotIn('--delivery-timeout', cmd)
         self.assertEqual(list(lane.taps(ctx)), ['burst', 'j1', 'j2', 'j3'])

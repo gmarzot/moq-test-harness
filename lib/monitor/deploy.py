@@ -70,7 +70,7 @@ def checks_frames(mon, lane):
 
 def sub_options(lane):
     """sub_media's repair, playout and logging options for a moqt or relay lane."""
-    out = ''.join(f' --{flag} {v}' for flag, v in (('repair', lane.repair_ms), ('deadline', lane.deadline_ms),
+    out = ''.join(f' --{flag} {v}' for flag, v in (('repair', lane.repair_ms), ('playout-deadline', lane.deadline_ms),
                                                     ('delivery-timeout', lane.delivery_timeout_ms)) if v)
     if lane.arrival_log:
         out += ' --arrival-log arrival/$(date -u +%Y%m%dT%H%M%SZ).jsonl'

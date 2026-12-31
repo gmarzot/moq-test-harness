@@ -32,7 +32,7 @@ relay, `ha = "merge"` keeps the first copy of each object from either path.
 
 A `moqt` lane with `repair_ms` runs `sub_media --repair` against a publisher that keeps 30 s of history; a
 `[[publisher]]` always keeps it. `moqt` and `relay` lanes also take `deadline_ms` and `delivery_timeout_ms`
-(`sub_media --deadline`, `--delivery-timeout`), `log_level`, and `arrival_log = true` (`sub_media --arrival-log`,
+(`sub_media --playout-deadline`, `--delivery-timeout`), `log_level`, and `arrival_log = true` (`sub_media --arrival-log`,
 a file per start under `lanes/<lane>/arrival/`). A `moqt` lane or a `[[publisher]]` takes `subgroup_ms`
 (`pub_media --msfts-subgroup-ms`) and `log_level`.
 

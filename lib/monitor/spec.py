@@ -37,7 +37,7 @@ monitors/<name>.local.toml (or any path):
   [[lane]]                               # kind = moqt: pub_media dials sub_media on the receiver
   name = "moqt"; kind = "moqt"; port = 4440; repair_ms = 0; msfts_packets = 348; cc = "bbr"
   subgroup_ms = 100                      # moqt lanes, optional: as [[publisher]]; repair_ms also keeps FETCH history
-  deadline_ms = 500                      # moqt and relay lanes, optional: sub_media --deadline
+  deadline_ms = 500                      # moqt and relay lanes, optional: sub_media --playout-deadline
   delivery_timeout_ms = 500              # moqt and relay lanes, optional: sub_media --delivery-timeout
   arrival_log = true                     # moqt and relay lanes, optional: sub_media --arrival-log under arrival/
   [[lane]]                               # kind = srt: an SRT caller to a listener on the receiver
